@@ -39,6 +39,7 @@ COMMANDS = [("status", "状态"), ("check", "体检"), ("probe", "只读探测�
             ("days", "每日盈亏：/days、/days 7（最近 7 天）、/days btc、/days 11-18 11-28"),
             ("deposits", "充值提现记录：/deposits、/deposits 7（最近 7 天）、/deposits 11-29"), ("help", "说明和按钮")]
 CONFIRM_PAUSE = "pause!"  # callback data of the inline 确认 button: the handler is asked "/pause!"
+CONFIRM_RESUME = "resume!"  # ...and of resuming (the web page asks first too)
 REPORT_BUTTONS = ("set_", "chk_", "exp_", "rev_", "day_")   # buttons under a report: the report stays, the answer comes after it
 CANCEL = "cancel"
 

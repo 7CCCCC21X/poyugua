@@ -306,10 +306,9 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>预挂控制台</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root { --bg:#f6f7f9; --card:#fff; --text:#16181d; --muted:#6b7280; --line:#e5e7eb; --accent:#2563eb; --good:#15803d; --bad:#b91c1c; --warn:#b45309; --chip:#eef2ff; --series2:#f47230; }
-@media (prefers-color-scheme: dark) { :root { --bg:#0f1115; --card:#181b21; --text:#e8eaee; --muted:#9aa1ad; --line:#2a2f38; --accent:#5b8cff; --good:#4ade80; --bad:#f87171; --warn:#fbbf24; --chip:#1f2a44; --series2:#e76624; } }
+:root { --bg:#f6f7f9; --card:#fff; --text:#16181d; --muted:#6b7280; --line:#e5e7eb; --accent:#2563eb; --good:#15803d; --bad:#b91c1c; --warn:#b45309; --chip:#eef2ff; --series2:#f47230; --fill-accent:#2563eb; --fill-good:#15803d; --fill-bad:#b91c1c; --fill-warn:#b45309; --fill-muted:#6b7280; }
+@media (prefers-color-scheme: dark) { :root { --bg:#0f1115; --card:#181b21; --text:#e8eaee; --muted:#9aa1ad; --line:#2a2f38; --accent:#5b8cff; --good:#4ade80; --bad:#f87171; --warn:#fbbf24; --chip:#1f2a44; --series2:#e76624; --fill-accent:#2563eb; --fill-good:#15803d; --fill-bad:#b91c1c; --fill-warn:#b45309; --fill-muted:#4b5563; } }
 * { box-sizing:border-box; }
 [hidden] { display:none !important; }
 body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; }
@@ -318,11 +317,11 @@ main { max-width:1080px; margin:0 auto; padding:0 16px 24px; }
 .title { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
 h1 { font-size:17px; margin:0 6px 0 0; }
 .badge { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; background:var(--line); color:var(--text); }
-.badge.live { background:var(--bad); color:#fff; } .badge.paper { background:var(--accent); color:#fff; } .badge.pause { background:var(--warn); color:#fff; } .badge.run { background:var(--good); color:#fff; }
+.badge.live, .badge.stop { background:var(--fill-bad); color:#fff; } .badge.paper { background:var(--fill-accent); color:#fff; } .badge.pause, .badge.hold { background:var(--fill-warn); color:#fff; } .badge.run { background:var(--fill-good); color:#fff; } .badge.stale { background:var(--fill-muted); color:#fff; }
 .bar { display:flex; flex-wrap:wrap; gap:4px 14px; font-size:12px; color:var(--muted); margin-top:4px; } .bar b { color:var(--text); font-weight:600; }
 nav { display:flex; gap:6px; margin-top:8px; overflow-x:auto; }
 nav a { padding:6px 14px; border-radius:999px; text-decoration:none; color:var(--text); background:var(--card); border:1px solid var(--line); white-space:nowrap; }
-nav a.on { background:var(--accent); color:#fff; border-color:var(--accent); }
+nav a.on { background:var(--fill-accent); color:#fff; border-color:var(--fill-accent); }
 .ops { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
 .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:10px; margin-bottom:12px; }
 .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; }
@@ -334,10 +333,11 @@ table { width:100%; border-collapse:collapse; font-size:13px; white-space:nowrap
 th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
 th { color:var(--muted); font-weight:500; }
 .good { color:var(--good); } .bad { color:var(--bad); } .warn { color:var(--warn); } .muted { color:var(--muted); } .small { font-size:12px; }
-button { font:inherit; border:0; border-radius:10px; padding:8px 14px; cursor:pointer; background:var(--accent); color:#fff; }
-button.secondary { background:var(--line); color:var(--text); } button.danger { background:var(--bad); } button.small { padding:3px 10px; font-size:12px; border-radius:8px; }
+button { font:inherit; border:0; border-radius:10px; padding:8px 14px; cursor:pointer; background:var(--fill-accent); color:#fff; }
+button.secondary { background:var(--line); color:var(--text); } button.danger { background:var(--fill-bad); } button.small { padding:3px 10px; font-size:12px; border-radius:8px; }
 button:disabled { opacity:.5; cursor:default; }
-.notice { padding:10px 12px; border-radius:10px; margin-bottom:12px; background:var(--card); border:1px solid var(--warn); }
+.notice { padding:10px 12px; border-radius:10px; margin-bottom:12px; background:var(--card); border:1px solid var(--warn); overflow-wrap:anywhere; }
+#errors, #pending, .orow .l2, .toast, #jChanges { overflow-wrap:anywhere; } td.small { white-space:normal; overflow-wrap:anywhere; min-width:120px; max-width:320px; }
 .kv { display:grid; grid-template-columns:max-content 1fr; gap:4px 12px; font-size:13px; } .kv div:nth-child(odd) { color:var(--muted); }
 .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:12px; }
 .setting { border:1px solid var(--line); border-radius:12px; padding:12px; background:var(--card); }
@@ -346,13 +346,17 @@ button:disabled { opacity:.5; cursor:default; }
 .setting .help { color:var(--muted); font-size:12px; margin:4px 0 8px; }
 .chips { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px; }
 .chip { padding:4px 10px; border-radius:999px; border:1px solid var(--line); background:var(--card); color:var(--text); font-size:13px; cursor:pointer; }
-.chip.on { background:var(--accent); color:#fff; border-color:var(--accent); }
+.chip.on { background:var(--fill-accent); color:#fff; border-color:var(--fill-accent); }
+button.chip { font:inherit; font-size:13px; line-height:1.4; }
+button.link { background:none; border:0; padding:0; border-radius:4px; color:var(--accent); font:inherit; font-size:12px; cursor:pointer; }
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.top .notice { margin:6px 0 0; padding:6px 10px; font-size:13px; } .notice.bad { border-color:var(--bad); }
 .custom { display:flex; gap:6px; } .custom input { flex:1; min-width:0; padding:6px 8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); font:inherit; }
 .src { font-size:11px; padding:0 6px; border-radius:6px; background:var(--chip); color:var(--muted); }
-.src.web { background:var(--accent); color:#fff; }
+.src.web { background:var(--fill-accent); color:#fff; }
 a.link { color:var(--accent); cursor:pointer; font-size:12px; }
 .toast { position:fixed; left:50%; bottom:20px; transform:translateX(-50%); max-width:92vw; padding:10px 14px; border-radius:10px; background:var(--text); color:var(--bg); font-size:13px; z-index:9; box-shadow:0 4px 20px rgba(0,0,0,.2); }
-.toast.err { background:var(--bad); color:#fff; }
+.toast.err { background:var(--fill-bad); color:#fff; }
 details summary { cursor:pointer; color:var(--muted); margin:8px 0; }
 select { font:inherit; padding:5px 8px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--text); }
 .frow { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
@@ -410,15 +414,17 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
     <section>
       <h2>预挂控制台</h2>
       <p class="muted" id="loginHint">输入 Railway 里设置的 WEB_KEY（或从 Telegram 机器人的菜单按钮打开，免密码）。</p>
-      <input id="key" type="password" placeholder="WEB_KEY" autocomplete="current-password">
-      <button id="loginBtn">登录</button> <span id="loginMsg" class="bad"></span>
+      <input id="key" type="password" placeholder="WEB_KEY" aria-label="WEB_KEY" autocomplete="current-password">
+      <button id="loginBtn">登录</button> <span id="loginMsg" class="bad" role="alert"></span>
     </section>
   </div>
   <div id="app" hidden>
     <div class="top">
       <div class="title"><h1>Polymarket 涨跌预挂</h1><span id="mode" class="badge"></span><span id="runstate" class="badge"></span></div>
       <div class="bar" id="bar"></div>
-      <nav id="nav"><a data-tab="overview">概览</a><a data-tab="settings">参数</a><a data-tab="orders">订单</a><a data-tab="journal">复盘</a></nav>
+      <nav id="nav" aria-label="页面"><a href="#overview" data-tab="overview">概览</a><a href="#settings" data-tab="settings">参数</a><a href="#orders" data-tab="orders">订单</a><a href="#journal" data-tab="journal">复盘</a></nav>
+      <div id="staleNote" class="notice bad" role="alert" hidden></div>
+      <div id="topWarn" class="notice" role="status" hidden></div>
     </div>
     <div class="ops"><button id="pauseBtn" class="secondary">⏸ 暂停并撤单</button><button id="resumeBtn">▶️ 恢复挂单</button><button id="emergencyBtn" class="danger">🛑 紧急停止</button></div>
 
@@ -430,8 +436,8 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
         <section><h2>运行情况</h2><div class="kv" id="info"></div></section>
         <section><h2>待处理</h2><div id="pending"></div></section>
       </div>
-      <section><h2>挂着的单（开场最近的 40 档）<a class="link" data-goto="orders">全部订单 →</a></h2><div class="scroll"><table id="upcoming"></table></div></section>
-      <section><h2>有成交的场次<a class="link" data-goto="journal">复盘 →</a></h2><div class="scroll"><table id="fills"></table></div></section>
+      <section><h2>挂着的单（开场最近的 40 档）<a class="link" href="#orders" data-goto="orders">全部订单 →</a></h2><div class="scroll"><table id="upcoming"></table></div></section>
+      <section><h2>有成交的场次<a class="link" href="#journal" data-goto="journal">复盘 →</a></h2><div class="scroll"><table id="fills"></table></div></section>
       <section><h2>最近的问题</h2><div id="errors" class="muted"></div></section>
     </div>
 
@@ -443,7 +449,7 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
 
     <div id="tab-orders" hidden>
       <section>
-        <h2><span class="chips" id="orderTabs"></span><select id="coinFilter"><option value="">全部市场</option></select></h2>
+        <h2><span class="chips" id="orderTabs"></span><select id="coinFilter" aria-label="按市场筛选订单"><option value="">全部市场</option></select></h2>
         <div class="scroll"><table id="orderTable"></table></div><div id="orderList" hidden></div>
         <p class="muted small" id="orderMore"></p>
       </section>
@@ -503,13 +509,30 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
     <p class="muted small" id="stamp"></p>
   </div>
 </main>
-<div id="toast" class="toast" hidden></div>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <script>
 const PAGE_VERSION = "__PAGE_VERSION__";
-const tg = window.Telegram && window.Telegram.WebApp;
-if (tg) { tg.ready(); tg.expand(); }
-const initData = tg ? tg.initData : "";
-const native = !!(tg && tg.isVersionAtLeast && tg.isVersionAtLeast("6.2"));
+// Telegram's script never holds the page up: where telegram.org cannot be reached a script in the head left the page
+// blank until the browser gave up (20 s and more). Opened inside Telegram, the page waits for it (its sign-in needs
+// it, and Telegram reaches telegram.org); in a browser the page starts at once and the script comes after the page has
+// loaded, in case this is Telegram after all.
+const TG_SCRIPT = "https://telegram.org/js/telegram-web-app.js";
+const inTelegram = /tgWebApp/.test(location.hash) || !!window.TelegramWebviewProxy || (() => { try { return !!sessionStorage.getItem("__telegram__initParams"); } catch (e) { return false; } })();
+let tg = null, initData = "", native = false;
+function loadTelegram(waitMs) {
+  return new Promise((done) => {
+    const s = document.createElement("script"); s.src = TG_SCRIPT; s.async = true;
+    const stop = waitMs ? setTimeout(done, waitMs) : null;
+    s.onload = s.onerror = () => { clearTimeout(stop); done(); };
+    document.head.appendChild(s);
+  });
+}
+function bootTelegram() {
+  tg = (window.Telegram && window.Telegram.WebApp) || null;
+  if (tg) { tg.ready(); tg.expand(); }
+  initData = tg ? tg.initData || "" : "";
+  native = !!(tg && tg.isVersionAtLeast && tg.isVersionAtLeast("6.2"));
+}
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const money = (v) => v == null ? "—" : (v < 0 ? "-$" : "$") + Math.abs(Number(v)).toFixed(2);
@@ -526,7 +549,7 @@ function toast(text, err) { const t = $("toast"); t.textContent = text; t.classN
 async function api(path, opts = {}) {
   const headers = Object.assign({"Content-Type": "application/json"}, opts.headers || {});
   if (initData) headers["X-Telegram-Init-Data"] = initData;
-  const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 15000);
+  const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), opts.timeout || 15000);
   try {
     const r = await fetch(path, Object.assign({credentials: "same-origin", signal: ctl.signal}, opts, {headers}));
     if (r.status === 401) { showLogin(await r.json().catch(() => ({}))); throw new Error("sign in"); }
@@ -534,48 +557,93 @@ async function api(path, opts = {}) {
     return {status: r.status, data: ct.includes("spreadsheetml") ? await r.blob() : ct.includes("json") ? await r.json().catch(() => ({})) : await r.text()};
   } finally { clearTimeout(timer); }
 }
+// what the answer to a write says: done only when the server said so; anything else (an error page, a body that is not
+// JSON) may or may not have taken, and says so
+function said(r, done) {
+  if (!r || !r.data || typeof r.data !== "object" || r.data instanceof Blob) return {ok: false, text: `没收到明确的结果（HTTP ${r ? r.status : "?"}）：可能没生效，刷新后核对`};
+  const ok = r.status === 200 && r.data.ok !== false;
+  return {ok, text: r.data.message || r.data.error || (ok ? done : `没成功（HTTP ${r.status}）`)};
+}
+const LOST = "没收到结果（超时或断网）：可能已经生效，刷新后核对";
 function showLogin(info) {
   $("app").hidden = true; $("login").hidden = false;
   if (initData) $("loginHint").textContent = "Telegram 验证没通过：确认 TELEGRAM_CHAT_ID 是你自己的用户 ID；或输入 WEB_KEY。";
   else if (info && info.web_key === false) $("loginHint").textContent = "还没设置 WEB_KEY：在 Railway 的 Variables 里加上 WEB_KEY（至少 12 位）后重新部署。";
 }
 $("loginBtn").onclick = async () => {
-  const r = await fetch("/api/login", {method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"}, body: JSON.stringify({key: $("key").value})});
-  if (r.status === 200) { $("loginMsg").textContent = ""; $("login").hidden = true; $("app").hidden = false; go(state.tab); }
-  else $("loginMsg").textContent = r.status === 429 ? "尝试太多，稍后再试" : "WEB_KEY 不对";
+  if ($("loginBtn").disabled) return;
+  $("loginBtn").disabled = true; $("loginMsg").textContent = "";
+  try {
+    const r = await fetch("/api/login", {method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"}, body: JSON.stringify({key: $("key").value})});
+    if (r.status === 200) { $("login").hidden = true; $("app").hidden = false; go(state.tab); }
+    else $("loginMsg").textContent = r.status === 429 ? "尝试太多，稍后再试" : r.status === 401 ? "WEB_KEY 不对" : `服务器出错（HTTP ${r.status}），稍后再试`;
+  } catch (e) { $("loginMsg").textContent = "连不上服务器：检查网络后再试"; }
+  finally { $("loginBtn").disabled = false; }
 };
 $("key").addEventListener("keydown", (e) => { if (e.key === "Enter") $("loginBtn").click(); });
 
-const state = { tab: (location.hash || "").slice(1) || store.get("tab", "overview"), ordersTab: store.get("ordersTab", "open"), coin: store.get("coin", ""), report: null,
+const state = { tab: (location.hash || "").slice(1) || (location.pathname === "/journal" ? "journal" : "") || store.get("tab", "overview"), ordersTab: store.get("ordersTab", "open"), coin: store.get("coin", ""), report: null,
   jRange: store.get("jRange", "all"), jFrom: store.get("jFrom", ""), jTo: store.get("jTo", ""), mSort: store.get("mSort", "time"),
   jDay: store.get("jDay", "all"), journal: null };
 const TABS = ["overview", "settings", "orders", "journal"];
-let timer = null;
-function go(tab) {
+let timer = null, tickSeq = 0;
+function go(tab, push) {
   if (!TABS.includes(tab)) tab = "overview";
-  state.tab = tab; store.set("tab", tab); if (location.hash !== "#" + tab) history.replaceState(null, "", "#" + tab);
+  state.tab = tab; store.set("tab", tab);
+  if (location.hash !== "#" + tab) history[push ? "pushState" : "replaceState"](null, "", "#" + tab);
   for (const t of TABS) $("tab-" + t).hidden = t !== tab;
-  for (const a of document.querySelectorAll("nav a")) a.className = a.dataset.tab === tab ? "on" : "";
-  clearTimeout(timer); tick(true);
+  for (const a of document.querySelectorAll("nav a")) {
+    a.className = a.dataset.tab === tab ? "on" : "";
+    if (a.dataset.tab === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  }
+  if (state.report) renderTop(state.report);
+  tick(true);
 }
-document.querySelectorAll("nav a").forEach((a) => a.onclick = () => go(a.dataset.tab));
-document.querySelectorAll("[data-goto]").forEach((a) => a.onclick = () => go(a.dataset.goto));
+document.querySelectorAll("nav a").forEach((a) => a.onclick = (e) => { e.preventDefault(); go(a.dataset.tab, true); });
+document.querySelectorAll("[data-goto]").forEach((a) => a.onclick = (e) => { e.preventDefault(); go(a.dataset.goto, true); });
 async function tick(first) {
+  // every call starts a new chain and ends the one before: an older tick still waiting for its answer stops there,
+  // and only the newest schedules the next (a tab switched while a read was out once left two chains running)
+  const seq = ++tickSeq; clearTimeout(timer);
   try {
     const st = await api("/api/status");
-    if (st.status === 200 && st.data.page && st.data.page !== PAGE_VERSION) { location.reload(); return; }  // a new version deployed
-    if (st.status === 200) { state.report = st.data; renderTop(st.data); if (state.tab === "overview") renderOverview(st.data); }
+    if (seq !== tickSeq) return;
+    if (st.status === 200 && st.data && st.data.page && st.data.page !== PAGE_VERSION) { location.reload(); return; }  // a new version deployed
+    if (st.status === 200 && st.data && typeof st.data === "object") {
+      state.report = st.data; state.okAt = Date.now(); state.fail = ""; renderTop(st.data); if (state.tab === "overview") renderOverview(st.data);
+    } else { state.fail = `读状态失败（HTTP ${st.status}）`; renderStale(); }
     if (state.tab === "settings" && first) await loadSettings();
+    if (seq !== tickSeq) return;
     if (state.tab === "orders") await loadOrders();
+    if (seq !== tickSeq) return;
     if (state.tab === "journal" && (first || Date.now() - (state.jAt || 0) > 60000)) loadJournal();  // not awaited: the top bar keeps updating while a long review is worked out
     $("app").hidden = false; $("login").hidden = true;
-  } catch (e) { if (String(e.message) !== "sign in") $("stamp").textContent = "连接失败，稍后重试"; else return; }
-  timer = setTimeout(() => tick(false), state.tab === "overview" ? 5000 : 10000);
+  } catch (e) {
+    if (String(e.message) === "sign in" || seq !== tickSeq) return;
+    state.fail = "连不上服务器"; renderStale(); $("app").hidden = false; $("login").hidden = true;
+  }
+  if (seq === tickSeq) timer = setTimeout(() => tick(false), state.tab === "overview" ? 5000 : 10000);
+}
+function renderStale() {
+  // the status could not be read: the state shown is as old as the last good read, and the header says so (a green
+  // 运行中 from minutes ago is not shown as now)
+  const age = state.okAt ? Math.round((Date.now() - state.okAt) / 1000) : null;
+  $("runstate").textContent = "状态未知"; $("runstate").className = "badge stale"; $("runstate").title = state.fail || "";
+  $("staleNote").hidden = false;
+  $("staleNote").textContent = `⚠️ ${state.fail}：` + (age == null ? "还没读到过状态" : `页面上是 ${age} 秒前的数据`) + "，自动重试中。紧急情况仍可点下面的按钮";
 }
 
 function renderTop(d) {
   $("mode").textContent = d.mode; $("mode").className = "badge " + (d.live ? "live" : "paper");
-  $("runstate").textContent = d.paused ? "已暂停" : "运行中"; $("runstate").className = "badge " + (d.paused ? "pause" : "run");
+  // the process running is not the same as new orders being placed: a hold (risk, cooldown) or a block says so here,
+  // on every tab, and the other tabs say why under the header (the overview says it in full)
+  const hold = !d.blocked && !d.paused ? (d.hold || d.cooldown || "") : "";
+  $("runstate").textContent = d.blocked ? "不工作" : d.paused ? "已暂停" : hold ? "暂不新挂" : "运行中";
+  $("runstate").className = "badge " + (d.blocked ? "stop" : d.paused ? "pause" : hold ? "hold" : "run");
+  $("runstate").title = d.blocked || hold || "";
+  $("staleNote").hidden = true;
+  const why = d.blocked ? "⛔ 不工作：" + d.blocked : hold ? "⏳ 暂不新挂：" + hold : "";
+  $("topWarn").hidden = !why || state.tab === "overview"; $("topWarn").textContent = why;
   const t = d.today || {};
   const going = d.withdrawing || 0;   // of the resting orders, those being withdrawn (on the book till the cancel is confirmed)
   $("bar").innerHTML = [`挂着 <b>${d.windows}</b> 场 <b>${d.resting - going}</b> 张` + (going ? ` <span class="muted">另有 ${going} 张正在撤</span>` : ""), `余额 <b>${money(d.balance)}</b>`,
@@ -671,16 +739,25 @@ function settingsSummary(d) {
     ["time", "周末", lab("PREOPEN_WEEKEND")],
     ["own", "单独设置", own.length ? own.map((m) => m.label).join("、") : "没有（全部跟随全局）"],
     ["money", "资金", `挂单合计上限 ${lab("PREOPEN_MAX_OPEN_USD")} · 最坏亏损上限 ${lab("PREOPEN_MAX_EXPOSURE_USD")} · 日亏损上限 ${lab("PREOPEN_MAX_DAILY_LOSS_USD")}`]];
-  return `<section class="sec"><h2>现在的设置<span class="chips jump">${SECTIONS.map(([k, , short]) => `<span class="chip" data-jump="${k}">${short}</span>`).join("")}</span></h2>` +
-    `<div class="sum">${rows.map(([k, name, text]) => `<a class="k" data-jump="${k}">${name}</a><div>${esc(text)}</div>`).join("")}</div></section>`;
+  return `<section class="sec"><h2>现在的设置<span class="chips jump">${SECTIONS.map(([k, , short]) => `<button type="button" class="chip" data-jump="${k}">${short}</button>`).join("")}</span></h2>` +
+    `<div class="sum">${rows.map(([k, name, text]) => `<a class="k" href="#sec-${k}" data-jump="${k}">${name}</a><div>${esc(text)}</div>`).join("")}</div></section>`;
 }
 function wideBody(it) {   // 挂哪些市场, 按市场单独设置: the help and the control, the section their card
-  const reset = it.source === "网页" ? ` · <a class="link" data-reset="${it.name}">恢复环境变量（${esc(optionLabel(it.form, it.env_value))}）</a>` : "";
+  let envText = optionLabel(it.form, it.env_value);
+  if (it.form.kind === "markets") {   // PREOPEN_MARKET_SETTINGS: how many markets the environment sets, not its JSON
+    let n = 0; try { n = Object.keys(JSON.parse(it.env_value || "{}")).length; } catch (e) { n = 0; }
+    envText = n ? `${n} 个市场有单独设置` : "没有单独设置";
+  }
+  const reset = it.source === "网页" ? ` · <button type="button" class="link" data-reset="${it.name}">恢复环境变量（${esc(envText)}）</button>` : "";
   const src = it.form.kind === "markets" ? "" : ` <span class="src ${it.source === "网页" ? "web" : ""}">${esc(it.source)}</span>`;
-  return `<div class="help clamp" title="点开看全部">${esc(it.help)} <code class="var">${esc(it.name)}</code>${src}</div>` +
+  return `<div class="help clamp" tabindex="0" data-help="${it.name}" title="点开看全部">${esc(it.help)} <code class="var">${esc(it.name)}</code>${src}</div>` +
     (reset ? `<div class="reset">${reset.replace(/^ · /, "")}</div>` : "") + settingControl(it);
 }
 function renderSettings() {
+  // a redraw (after any save) keeps what was typed and not saved, the 高级 section unfolded, the helps opened
+  const typed = {}; for (const el of document.querySelectorAll("#settingsBody input")) if (el.value !== el.defaultValue) typed[el.id] = el.value;
+  const advOpen = !!($("sec-adv") && $("sec-adv").open);
+  const opened = new Set(Array.from(document.querySelectorAll("#settingsBody .help.clamp.open")).map((el) => el.dataset.help));
   const d = settingsData, named = new Set(SECTIONS.flatMap((x) => x[3]));
   const byName = Object.fromEntries(d.items.map((x) => [x.name, x]));
   let html = settingsSummary(d);
@@ -693,8 +770,15 @@ function renderSettings() {
       : `<section id="sec-${key}" class="sec"><h2>${title}</h2>${body}</section>`;
   }
   $("settingsBody").innerHTML = html;
-  for (const el of document.querySelectorAll(".help.clamp")) el.onclick = () => el.classList.toggle("open");
-  for (const el of document.querySelectorAll("[data-jump]")) el.onclick = () => {
+  for (const [id, v] of Object.entries(typed)) if ($(id)) $(id).value = v;
+  if (advOpen && $("sec-adv")) $("sec-adv").open = true;
+  for (const el of document.querySelectorAll(".help.clamp")) {
+    if (opened.has(el.dataset.help)) el.classList.add("open");
+    el.onclick = () => el.classList.toggle("open");
+    el.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); el.classList.toggle("open"); } };
+  }
+  for (const el of document.querySelectorAll("[data-jump]")) el.onclick = (e) => {
+    e.preventDefault();
     const target = $("sec-" + el.dataset.jump); if (!target) return;
     if (target.tagName === "DETAILS") target.open = true;
     target.scrollIntoView({behavior: "smooth", block: "start"});
@@ -702,7 +786,7 @@ function renderSettings() {
   $("resetAll").disabled = !d.overrides;
   for (const el of document.querySelectorAll("[data-set]")) el.onclick = () => saveSetting(el.dataset.set, el.dataset.value);
   for (const el of document.querySelectorAll("[data-save]")) el.onclick = () => saveSetting(el.dataset.save, $("in-" + el.dataset.save).value);
-  for (const el of document.querySelectorAll("[data-reset]")) el.onclick = () => change({reset: el.dataset.reset}, "恢复成 Railway 变量的值？");
+  for (const el of document.querySelectorAll("[data-reset]")) el.onclick = () => resetSetting(el.dataset.reset);
   for (const el of document.querySelectorAll("[data-coin]")) el.onclick = () => toggleCoin(el.dataset.coin);
   for (const el of document.querySelectorAll("[data-kon]")) el.onclick = () => toggleKind(el.dataset.kon, true);
   for (const el of document.querySelectorAll("[data-koff]")) el.onclick = () => toggleKind(el.dataset.koff, false);
@@ -723,18 +807,18 @@ function marketsCard(it) {
   const rest = M.filter((x) => !kinds.some(([k]) => k === kindOf(x.key)));
   let html = kinds.map(([k, label]) => [label, M.filter((x) => kindOf(x.key) === k)]).concat(rest.length ? [["其他", rest]] : [])
     .filter(([, xs]) => xs.length).map(([label, xs]) => `<div class="krow"><b>${label}</b><div class="chips">` +
-      xs.map((x) => `<span class="chip ${x.key === state.mkt ? "on" : ""}" data-mkt="${esc(x.key)}">${esc(x.label.split(" ")[0])}${Object.keys(x.own).length ? " ●" : ""}</span>`).join("") + "</div></div>").join("");
+      xs.map((x) => `<button type="button" class="chip ${x.key === state.mkt ? "on" : ""}" aria-pressed="${x.key === state.mkt}" aria-label="${esc(x.label)}" data-mkt="${esc(x.key)}">${esc(x.label.split(" ")[0])}${Object.keys(x.own).length ? " ●" : ""}</button>`).join("") + "</div></div>").join("");
   const n = Object.keys(m.own).length;
   html += `<p class="mhead">正在设：<b>${esc(m.label)}</b>${n ? ` · 单独设了 ${n} 项（● = 有单独设置的市场）` : " · 全部跟随全局"}</p>`;
   html += '<div class="mform">' + it.form.keys.map((name) => {
     const g = settingsData.items.find((x) => x.name === name); if (!g) return "";
     const f = g.form, v = m.values[name], own = name in m.own;
     const picks = f.kind === "choice" ? f.options.filter(([k]) => name !== "PREOPEN_WEEKEND" || k === "on" || k === "off")   // which coins on the weekend: global
-      .map(([k, label]) => `<span class="chip ${k === v ? "on" : ""}" data-mset="${name}" data-value="${esc(k)}">${esc(label)}</span>`).join("")
-      : (f.presets || []).map((p) => `<span class="chip ${String(p) === String(v) ? "on" : ""}" data-mset="${name}" data-value="${esc(p)}">${esc(optionLabel(f, p))}</span>`).join("");
-    const input = f.kind === "choice" ? "" : `<div class="custom"><input id="min-${name}" value="${esc(v)}" placeholder="${f.kind === "text" ? "如 48x20,47x40" : "自定义"}"><button class="small" data-msave="${name}">保存</button></div>`;
+      .map(([k, label]) => `<button type="button" class="chip ${k === v ? "on" : ""}" aria-pressed="${k === v}" aria-label="${esc(m.label)} 的${esc(g.label)}：${esc(label)}" data-mset="${name}" data-value="${esc(k)}">${esc(label)}</button>`).join("")
+      : (f.presets || []).map((p) => `<button type="button" class="chip ${String(p) === String(v) ? "on" : ""}" aria-pressed="${String(p) === String(v)}" aria-label="${esc(m.label)} 的${esc(g.label)}：${esc(optionLabel(f, p))}" data-mset="${name}" data-value="${esc(p)}">${esc(optionLabel(f, p))}</button>`).join("");
+    const input = f.kind === "choice" ? "" : `<div class="custom"><input id="min-${name}" value="${esc(v)}" aria-label="${esc(m.label)} 的${esc(g.label)}：自定义值" placeholder="${f.kind === "text" ? "如 48x20,47x40" : "自定义"}"><button class="small" data-msave="${name}" aria-label="保存 ${esc(m.label)} 的${esc(g.label)}">保存</button></div>`;
     return `<div class="mrow"><div class="head"><span class="name">${esc(g.label)}</span><span><span class="val">${esc(optionLabel(f, v))}</span> ` +
-      (own ? `<span class="own">单独设置</span> <span class="muted small">（全局是 ${esc(optionLabel(f, g.value))}）</span> · <a class="link" data-mreset="${name}">改回跟随全局</a>`
+      (own ? `<span class="own">单独设置</span> <span class="muted small">（全局是 ${esc(optionLabel(f, g.value))}）</span> · <button type="button" class="link" data-mreset="${name}">改回跟随全局</button>`
         : '<span class="muted small">跟随全局</span>') +
       `</span></div><div class="chips">${picks}</div>${input}</div>`;
   }).join("") + "</div>";
@@ -744,74 +828,121 @@ function marketsCard(it) {
 function settingCard(it) {
   const f = it.form, v = it.value, ctl = settingControl(it);
   const src = `<span class="src ${it.source === "网页" ? "web" : ""}">${esc(it.source)}</span>`;
-  const reset = it.source === "网页" ? ` · <a class="link" data-reset="${it.name}">恢复环境变量（${esc(optionLabel(f, it.env_value))}）</a>` : "";
-  if (f.kind === "markets") return `<div class="setting"><div class="head"><span class="name">${esc(it.label)}</span></div><div class="help clamp" title="点开看全部">${esc(it.help)}</div>${ctl}</div>`;
+  const reset = it.source === "网页" ? ` · <button type="button" class="link" data-reset="${it.name}">恢复环境变量（${esc(optionLabel(f, it.env_value))}）</button>` : "";
+  if (f.kind === "markets") return `<div class="setting"><div class="head"><span class="name">${esc(it.label)}</span></div><div class="help clamp" tabindex="0" data-help="${it.name}" title="点开看全部">${esc(it.help)}</div>${ctl}</div>`;
   return `<div class="setting"><div class="head"><span class="name">${esc(it.label)}</span><span><span class="val">${esc(optionLabel(f, v))}</span> ${src}</span></div>` +
-    `<div class="help clamp" title="点开看全部">${esc(it.help)} <code class="var">${esc(it.name)}</code></div>${reset ? `<div class="reset">${reset.replace(/^ · /, "")}</div>` : ""}${ctl}</div>`;
+    `<div class="help clamp" tabindex="0" data-help="${it.name}" title="点开看全部">${esc(it.help)} <code class="var">${esc(it.name)}</code></div>${reset ? `<div class="reset">${reset.replace(/^ · /, "")}</div>` : ""}${ctl}</div>`;
 }
 function settingControl(it) {
   const f = it.form, v = it.value; let ctl = "";
   if (f.kind === "multi") {   // one row a length: 5 分钟, 15 分钟, 1 小时
-    const on = coinsOf(v, f);
+    const on = it.name === "PREOPEN_MARKETS" && marketsIntent ? marketsIntent : coinsOf(v, f);
     ctl = (f.kinds || [["5m", ""]]).map(([k, label]) => `<div class="krow"><b>${esc(label)}</b><div class="chips">` +
-      f.options.filter(([key]) => kindOf(key) === k).map(([key, name]) => `<span class="chip ${on.includes(key) ? "on" : ""}" data-coin="${esc(key)}">${esc(name)}</span>`).join("") +
-      `<span class="chip" data-kon="${k}">全开</span><span class="chip" data-koff="${k}">全关</span></div></div>`).join("");
+      f.options.filter(([key]) => kindOf(key) === k).map(([key, name]) => `<button type="button" class="chip ${on.includes(key) ? "on" : ""}" aria-pressed="${on.includes(key)}" aria-label="${esc(name)} ${esc(label)}" data-coin="${esc(key)}">${esc(name)}</button>`).join("") +
+      `<button type="button" class="chip" data-kon="${k}" aria-label="${esc(label)}全开">全开</button><button type="button" class="chip" data-koff="${k}" aria-label="${esc(label)}全关">全关</button></div></div>`).join("");
   } else if (f.kind === "markets") {
     ctl = marketsCard(it);
   } else if (f.kind === "choice") {
-    ctl = '<div class="chips">' + f.options.map(([k, label]) => `<span class="chip ${k === v ? "on" : ""}" data-set="${it.name}" data-value="${esc(k)}">${esc(label)}</span>`).join("") + "</div>";
+    ctl = '<div class="chips">' + f.options.map(([k, label]) => `<button type="button" class="chip ${k === v ? "on" : ""}" aria-pressed="${k === v}" aria-label="${esc(it.label)}：${esc(label)}" data-set="${it.name}" data-value="${esc(k)}">${esc(label)}</button>`).join("") + "</div>";
   } else {
-    ctl = '<div class="chips">' + (f.presets || []).map((p) => `<span class="chip ${String(p) === String(v) ? "on" : ""}" data-set="${it.name}" data-value="${esc(p)}">${esc(optionLabel(f, p))}</span>`).join("") + "</div>" +
-      `<div class="custom"><input id="in-${it.name}" value="${esc(v)}" placeholder="${f.kind === "text" ? "如 48x20,47x40" : "自定义"}"><button class="small" data-save="${it.name}">保存</button></div>`;
+    ctl = '<div class="chips">' + (f.presets || []).map((p) => `<button type="button" class="chip ${String(p) === String(v) ? "on" : ""}" aria-pressed="${String(p) === String(v)}" aria-label="${esc(it.label)}：${esc(optionLabel(f, p))}" data-set="${it.name}" data-value="${esc(p)}">${esc(optionLabel(f, p))}</button>`).join("") + "</div>" +
+      `<div class="custom"><input id="in-${it.name}" value="${esc(v)}" aria-label="${esc(it.label)}：自定义值" placeholder="${f.kind === "text" ? "如 48x20,47x40" : "自定义"}"><button class="small" data-save="${it.name}" aria-label="保存${esc(it.label)}">保存</button></div>`;
   }
   return ctl;
 }
 // "all": the seven coins' 5-minute markets (as it always was); the other lengths are chosen one by one
 function coinsOf(v, f) { const five = f.options.map((o) => o[0]).filter((k) => kindOf(k) === "5m"); if (v === "all" || v === "") return five; if (v === "none") return []; return v.split(",").map((x) => x.trim()).filter(Boolean); }
-function saveMarkets(on) {
-  const it = settingsData.items.find((x) => x.name === "PREOPEN_MARKETS"); const all = it.form.options.map((o) => o[0]);
-  const five = all.filter((k) => kindOf(k) === "5m");
+// The markets last chosen and not yet taken by the server: each tap starts from them (two quick taps once sent BTC
+// off, then ETH off from the list before: BTC on again), and the chips show them at once.
+let marketsIntent = null;
+const marketsItem = () => settingsData.items.find((x) => x.name === "PREOPEN_MARKETS");
+const marketsNow = () => marketsIntent || coinsOf(marketsItem().value, marketsItem().form);
+function marketsValue(on) {
+  const all = marketsItem().form.options.map((o) => o[0]), five = all.filter((k) => kindOf(k) === "5m");
   const list = all.filter((x) => on.includes(x)).concat(on.filter((x) => !all.includes(x)));
-  saveSetting("PREOPEN_MARKETS", list.length === five.length && five.every((k) => list.includes(k)) ? "all" : list.length ? list.join(",") : "none");
+  return list.length === five.length && five.every((k) => list.includes(k)) ? "all" : list.length ? list.join(",") : "none";
 }
-function toggleCoin(c) {
-  const it = settingsData.items.find((x) => x.name === "PREOPEN_MARKETS"); const on = coinsOf(it.value, it.form);
-  saveMarkets(on.includes(c) ? on.filter((x) => x !== c) : on.concat([c]));
+function saveMarkets(on) {
+  marketsIntent = on; renderSettings();
+  queueWrite(async () => {
+    if (!marketsIntent) return;
+    const sent = marketsIntent, value = marketsValue(sent);
+    if (value === marketsValue(coinsOf(marketsItem().value, marketsItem().form))) {   // already so: nothing to send
+      if (marketsIntent === sent) { marketsIntent = null; renderSettings(); }
+      return;
+    }
+    const ok = await sendChange({name: "PREOPEN_MARKETS", value});
+    if (!ok || marketsIntent === sent) { marketsIntent = null; renderSettings(); }   // refused: the server's stands
+  });
 }
+function toggleCoin(c) { const on = marketsNow(); saveMarkets(on.includes(c) ? on.filter((x) => x !== c) : on.concat([c])); }
 function toggleKind(k, wanted) {
-  const it = settingsData.items.find((x) => x.name === "PREOPEN_MARKETS"); const on = coinsOf(it.value, it.form);
-  const keys = it.form.options.map((o) => o[0]).filter((x) => kindOf(x) === k);
+  const on = marketsNow(), keys = marketsItem().form.options.map((o) => o[0]).filter((x) => kindOf(x) === k);
   saveMarkets(wanted ? on.concat(keys.filter((x) => !on.includes(x))) : on.filter((x) => !keys.includes(x)));
 }
 async function saveSetting(name, value) {
   if (name === "LIVE") {
     const q = value === "on" ? "切到真实下单？程序会自动重启，之后用真钱挂单。" : "切到模拟盘？会先撤掉本程序的全部真实挂单（PREOPEN_KEY_EXCLUSIVE=on 时撤掉这个 API Key 的全部挂单），然后程序自动重启。";
-    if (!(await ask(q))) return;
+    if (!(await ask(q))) return false;
+    return change({name, value, confirm_live: true});
   }
-  await change({name, value});
+  return change({name, value});
 }
+// The page's settings writes go one at a time, in the order asked: a second one waits for the first's answer.
+let writes = Promise.resolve();
+function queueWrite(fn) { const p = writes.then(fn, fn); writes = p.catch(() => {}); return p; }
 async function change(body, question) {
-  if (question && !(await ask(question))) return;
-  const r = await api("/api/settings", {method: "POST", body: JSON.stringify(body)});
-  toast(r.data.message || "完成", !r.data.ok);
-  if (r.data.settings) { settingsData = r.data.settings; renderSettings(); }
+  if (question && !(await ask(question))) return false;
+  return queueWrite(() => sendChange(body));
 }
-$("resetAll").onclick = () => change({reset_all: true}, "清除全部网页设置、回到 Railway 变量？");
+async function sendChange(body) {
+  try {
+    const r = await api("/api/settings", {method: "POST", timeout: 90000, body: JSON.stringify(body)});   // a mode switch takes up to ~45 s
+    const a = said(r, "完成"); toast(a.text, !a.ok);
+    if (r.data && r.data.settings) { settingsData = r.data.settings; renderSettings(); }
+    return a.ok;
+  } catch (e) { if (String(e.message) !== "sign in") toast(LOST, true); return false; }
+}
+// A reset that would switch the mode (the page's LIVE back to Railway's) says so before it is sent.
+function liveSwitch(names) {
+  const it = settingsData.items.find((x) => x.name === "LIVE");
+  if (!it || it.source !== "网页" || !names.includes("LIVE") || String(it.env_value) === String(it.value)) return "";
+  return `\n\n⚠️ 这会把模式从「${optionLabel(it.form, it.value)}」切到「${optionLabel(it.form, it.env_value)}」（Railway 变量 LIVE=${it.env_value || "off"}）：` +
+    (it.env_value === "on" ? "程序会自动重启，之后用真钱挂单。" : "会先撤掉本程序的全部真实挂单，然后程序自动重启。");
+}
+function resetSetting(name) {
+  const sw = liveSwitch([name]);
+  change(Object.assign({reset: name}, sw ? {confirm_live: true} : {}), "恢复成 Railway 变量的值？" + sw);
+}
+$("resetAll").onclick = () => {
+  const sw = liveSwitch(["LIVE"]);
+  change(Object.assign({reset_all: true}, sw ? {confirm_live: true} : {}), "清除全部网页设置、回到 Railway 变量？" + sw);
+};
 
 // ---- 订单
 const OTABS = [["open", "挂着"], ["filled", "有成交"], ["closed", "已撤无成交"], ["all", "全部"]];
+let ordersSeq = 0;
 async function loadOrders() {
+  const seq = ++ordersSeq, asked = state.ordersTab + "|" + state.coin;
   const r = await api(`/api/orders?tab=${state.ordersTab}&coin=${encodeURIComponent(state.coin)}`);
-  if (r.status !== 200) return; const d = r.data;
-  $("orderTabs").innerHTML = OTABS.map(([k, label]) => `<span class="chip ${k === d.tab ? "on" : ""}" data-otab="${k}">${label} ${d.counts[k] ?? 0}</span>`).join("");
+  if (seq !== ordersSeq || asked !== state.ordersTab + "|" + state.coin) return;   // a newer ask went out: its answer counts
+  if (r.status !== 200 || !r.data || typeof r.data !== "object") return; const d = r.data;
+  $("orderTabs").innerHTML = OTABS.map(([k, label]) => `<button type="button" class="chip ${k === d.tab ? "on" : ""}" aria-pressed="${k === d.tab}" data-otab="${k}">${label} ${d.counts[k] ?? 0}</button>`).join("");
   for (const el of document.querySelectorAll("[data-otab]")) el.onclick = () => { state.ordersTab = el.dataset.otab; store.set("ordersTab", state.ordersTab); loadOrders(); };
-  if ($("coinFilter").options.length <= 1 && state.report) { for (const m of state.report.markets || []) $("coinFilter").insertAdjacentHTML("beforeend", `<option value="${esc(m.key)}">${esc(m.name)}</option>`); $("coinFilter").value = state.coin; }
+  // the market filter follows the markets quoted (a market turned on later appears; one chosen and since turned off
+  // stays, said so: never a filter that shows 全部市场 and asks for another)
+  const ms = (state.report && state.report.markets) || [], sig = ms.map((m) => m.key).join(",") + "|" + state.coin;
+  if ($("coinFilter").dataset.sig !== sig) {
+    $("coinFilter").innerHTML = '<option value="">全部市场</option>' + ms.map((m) => `<option value="${esc(m.key)}">${esc(m.name)}</option>`).join("") +
+      (state.coin && !ms.some((m) => m.key === state.coin) ? `<option value="${esc(state.coin)}">${esc(state.coin)}（已不挂）</option>` : "");
+    $("coinFilter").value = state.coin; $("coinFilter").dataset.sig = sig;
+  }
   const narrow = window.matchMedia("(max-width: 640px)").matches;
   $("orderTable").hidden = narrow; $("orderList").hidden = !narrow;
   const fillTxt = (side, state, n) => `${side} ${esc(state)}${n ? ` <b class="good">成交 ${n}</b>` : ""}`;
   $("orderList").innerHTML = d.rows.map((q) =>
     `<div class="orow"><div class="l1"><b>${esc(q.coin)} ${esc(q.when)}</b><span class="muted">${esc(q.in)}</span><span>第${q.level}档 ${q.price}¢×${q.shares}</span><span class="muted">第${q.attempt}次</span>` +
-    `${q.can_withdraw ? `<button class="small secondary" data-wd="${esc(q.key)}">撤</button>` : ""}</div>` +
+    `${q.can_withdraw ? `<button class="small secondary" data-wd="${esc(q.key)}" data-what="${esc(`${q.coin} ${q.when} 第${q.level}档 ${q.price}¢×${q.shares}`)}" aria-label="撤 ${esc(`${q.coin} ${q.when} 第${q.level}档`)}">撤</button>` : ""}</div>` +
     `<div class="l2">${fillTxt("涨", q.up, q.up_filled)} · ${fillTxt("跌", q.down, q.down_filled)} · ${esc(q.phase_text)}` +
     `${q.result ? " · 结果" + esc(q.result) : q.reason ? ` · <span class="muted">${esc(q.reason)}</span>` : ""}${q.pnl == null ? "" : " · " + signed(q.pnl)}</div></div>`).join("") ||
     '<p class="muted">没有</p>';
@@ -819,9 +950,9 @@ async function loadOrders() {
     `<tr><td>${esc(q.coin)} ${esc(q.when)}</td><td>${esc(q.in)}</td><td>${q.level}</td><td>${q.price}¢×${q.shares}</td><td>${q.attempt}</td>` +
     `<td>${esc(q.up)}${q.up_filled ? ` <b class="good">${q.up_filled}</b>` : ""}</td><td>${esc(q.down)}${q.down_filled ? ` <b class="good">${q.down_filled}</b>` : ""}</td>` +
     `<td>${esc(q.phase_text)}</td><td class="small">${esc(q.result ? "结果" + q.result : q.reason)}</td><td>${q.pnl == null ? "" : signed(q.pnl)}</td>` +
-    `<td>${q.can_withdraw ? `<button class="small secondary" data-wd="${esc(q.key)}">撤</button>` : ""}</td></tr>`).join("") || '<tr><td colspan="11" class="muted">没有</td></tr>');
+    `<td>${q.can_withdraw ? `<button class="small secondary" data-wd="${esc(q.key)}" data-what="${esc(`${q.coin} ${q.when} 第${q.level}档 ${q.price}¢×${q.shares}`)}" aria-label="撤 ${esc(`${q.coin} ${q.when} 第${q.level}档`)}">撤</button>` : ""}</td></tr>`).join("") || '<tr><td colspan="11" class="muted">没有</td></tr>');
   $("orderMore").textContent = d.more ? `还有 ${d.more} 条没显示` : "";
-  for (const el of document.querySelectorAll("[data-wd]")) el.onclick = () => act("withdraw", "撤掉这一场这一档？之后不再重挂。", {key: el.dataset.wd});
+  for (const el of document.querySelectorAll("[data-wd]")) el.onclick = () => act("withdraw", `撤掉 ${el.dataset.what}？之后不再重挂。`, {key: el.dataset.wd});
 }
 $("coinFilter").onchange = () => { state.coin = $("coinFilter").value; store.set("coin", state.coin); loadOrders(); };
 
@@ -850,7 +981,7 @@ function table(id, head, rows, empty) {
   $(id).innerHTML = "<tr>" + head.map((h) => `<th>${h}</th>`).join("") + "</tr>" + (rows.join("") || `<tr><td colspan="${head.length}" class="muted">${empty || "这段时间没有记录"}</td></tr>`);
 }
 function renderFilters(info) {
-  $("jRanges").innerHTML = RANGES.map(([k, label]) => `<span class="chip ${k === state.jRange ? "on" : ""}" data-jr="${k}">${label}</span>`).join("");
+  $("jRanges").innerHTML = RANGES.map(([k, label]) => `<button type="button" class="chip ${k === state.jRange ? "on" : ""}" aria-pressed="${k === state.jRange}" data-jr="${k}">${label}</button>`).join("");
   $("jCustom").hidden = state.jRange !== "custom" && $("jCustom").dataset.open !== "1";
   for (const el of document.querySelectorAll("[data-jr]")) el.onclick = () => {
     const k = el.dataset.jr;
@@ -877,14 +1008,14 @@ function renderFilters(info) {
     $("jCustom").dataset.open = "";
     loadJournal(i === 0 ? {range: "update"} : {range: "since", from: ups[i].from});
   };
-  $("jDays").innerHTML = DAYS.map(([k, label]) => `<span class="chip ${k === state.jDay ? "on" : ""}" data-jd="${k}">${label}</span>`).join("");
+  $("jDays").innerHTML = DAYS.map(([k, label]) => `<button type="button" class="chip ${k === state.jDay ? "on" : ""}" aria-pressed="${k === state.jDay}" data-jd="${k}">${label}</button>`).join("");
   for (const el of document.querySelectorAll("[data-jd]")) el.onclick = () => loadJournal({day: el.dataset.jd});
   const named = {};
   for (const m of (state.report && state.report.markets) || []) named[m.key] = m.name;
   const coins = Object.keys(named);
   for (const c of state.jCoins) if (!coins.includes(c)) coins.push(c);
-  $("jCoins").innerHTML = `<span class="chip ${state.jCoins.length ? "" : "on"}" data-jc="">全部</span>` +
-    coins.map((c) => `<span class="chip ${state.jCoins.includes(c) ? "on" : ""}" data-jc="${esc(c)}">${esc(named[c] || c.toUpperCase())}</span>`).join("");
+  $("jCoins").innerHTML = `<button type="button" class="chip ${state.jCoins.length ? "" : "on"}" aria-pressed="${!state.jCoins.length}" data-jc="">全部</button>` +
+    coins.map((c) => `<button type="button" class="chip ${state.jCoins.includes(c) ? "on" : ""}" aria-pressed="${state.jCoins.includes(c)}" data-jc="${esc(c)}">${esc(named[c] || c.toUpperCase())}</button>`).join("");
   for (const el of document.querySelectorAll("[data-jc]")) el.onclick = () => {
     const c = el.dataset.jc, now = state.jCoins.slice();
     const next = !c ? [] : now.includes(c) ? now.filter((x) => x !== c) : now.concat([c]);
@@ -1067,7 +1198,7 @@ function renderWeekend() {
   const named = (name) => { const m = /^(.*?)（(.*)）$/.exec(name);   // the stretch, its hint under it: a narrower column
     return m ? `${esc(m[1])}<br><span class="muted small">${esc(m[2])}</span>` : esc(name); };
   table("jWeekendParts", head, W.parts.map((r) => `<tr><td>${named(r.name)}</td>${cells(r)}</tr>`), "这段时间没有周末的场次");
-  table("jWeekendEach", head, W.each.map((r, i) => `<tr data-we="${i}" style="cursor:pointer"><td><a class="link">${esc(r.name.replace("（进行中）", ""))}</a>` +
+  table("jWeekendEach", head, W.each.map((r, i) => `<tr data-we="${i}" style="cursor:pointer"><td><button type="button" class="link">${esc(r.name.replace("（进行中）", ""))}</button>` +
     `${r.ongoing ? '<br><span class="muted small">进行中</span>' : ""}</td>${cells(r)}</tr>`), "这段时间没有周末的场次");
   for (const el of document.querySelectorAll("[data-we]")) el.onclick = () => {
     const r = W.each[Number(el.dataset.we)];
@@ -1081,7 +1212,7 @@ window.addEventListener("resize", () => { clearTimeout(chartTimer); chartTimer =
 
 function renderMarkets() {
   const d = state.journal; if (!d) return;
-  $("mSort").innerHTML = MSORT.map(([k, label]) => `<span class="chip ${k === state.mSort ? "on" : ""}" data-ms="${k}">${label}</span>`).join("");
+  $("mSort").innerHTML = MSORT.map(([k, label]) => `<button type="button" class="chip ${k === state.mSort ? "on" : ""}" aria-pressed="${k === state.mSort}" data-ms="${k}">${label}</button>`).join("");
   for (const el of document.querySelectorAll("[data-ms]")) el.onclick = () => loadJournal({sort: el.dataset.ms});  // sorted on the server, over every market
   table("jMarket", ["市场（开场）", "盈亏", "结果", "成交额", "涨（份）", "跌（份）", "成交的档"], d.by_market.map((x) =>
     `<tr><td>${marketLink(x.slug, x.coin + " " + x.when)}</td><td>${x.pnl == null ? "—" : signed(x.pnl)}</td><td>${x.result ? esc(x.result) : '<span class="muted">待结算</span>'}</td>` +
@@ -1090,12 +1221,14 @@ function renderMarkets() {
   $("mNote").textContent = (d.market_count ? `${d.market_count} 场有成交` + (idle > 0 ? `，另有 ${idle} 场报价了但没成交（盈亏为 0，不列出）` : "") : "") +
     (d.market_more ? `；按「${(MSORT.find((m) => m[0] === state.mSort) || MSORT[0])[1]}」排在全部 ${d.market_count} 场里，页面列前 ${d.by_market.length} 场，全部的在「导出市场盈亏 CSV」` : "");
 }
+let priceSeq = 0;
 async function openPrice(price) {
-  const box = $("jPriceDetail"); box.innerHTML = '<p class="muted small">读取中…</p>';
-  const r = await api("/api/journal/price?" + jQuery() + "&price=" + encodeURIComponent(price));
+  const seq = ++priceSeq, box = $("jPriceDetail"); box.innerHTML = '<p class="muted small">读取中…</p>';
+  const r = await api("/api/journal/price?" + jQuery() + "&price=" + encodeURIComponent(price), {timeout: 60000});
+  if (seq !== priceSeq) return;   // another price (or another filter) was asked meanwhile
   if (r.status !== 200) { box.innerHTML = ""; return toast((r.data && r.data.error) || "读不到", true); }
   const d = r.data;
-  box.innerHTML = `<h3 class="small">${d.price}¢ 成交的 ${d.count} 次（已结算的合计 ${signed(d.pnl)}，${d.losing} 次亏）<a class="link" id="jPriceClose">收起</a></h3><div class="scroll tall"><table id="jPriceRows"></table></div>` +
+  box.innerHTML = `<h3 class="small">${d.price}¢ 成交的 ${d.count} 次（已结算的合计 ${signed(d.pnl)}，${d.losing} 次亏）<button type="button" class="link" id="jPriceClose">收起</button></h3><div class="scroll tall"><table id="jPriceRows"></table></div>` +
     (d.more ? `<p class="muted small">只列亏得最多的 ${d.rows.length} 次，另有 ${d.more} 次在导出的成交明细里</p>` : "");
   table("jPriceRows", ["市场（开场）", "第几档", "涨（份）", "跌（份）", "成本", "结果", "盈亏", "首次成交距开场"], d.rows.map((x) =>
     `<tr><td>${marketLink(x.slug, x.coin + " " + x.when)}</td><td>${x.level}</td><td>${x.up || ""}</td><td>${x.down || ""}</td><td>${money(x.cost)}</td>` +
@@ -1107,7 +1240,7 @@ function renderChanges(list) {
   if (!list || !list.length) { box.innerHTML = '<p class="muted">还没有改过参数（从这个版本起，每次在网页、Telegram 或 Railway 变量里改参数都会记下时间）。</p>'; return; }
   const stat = (name, h, s) => `<tr><td>${name}</td><td>${h} 小时</td><td>${s.quoted}</td><td>${pct(s.fill_rate)}</td><td>${pct(s.both_rate)}</td><td>${money(s.volume)}</td><td>${signed(s.pnl)}</td><td>${s.avg_pnl == null ? "—" : signed(s.avg_pnl)}</td></tr>`;
   box.innerHTML = list.map((c, i) => `<div class="change"><div class="frow"><b>${esc(c.when)}</b><span class="muted">${esc(c.via)}</span>` +
-    `<a class="link" data-since="${i}">从这次改参开始看 →</a></div>` +
+    `<button type="button" class="link" data-since="${i}">从这次改参开始看 →</button></div>` +
     `<div class="muted">${c.changes.map((x) => esc(x[0] + "：" + (x[1] || "（空）") + " → " + (x[2] || "（空）"))).join("；")}</div>` +
     `<div class="scroll"><table><tr><th></th><th>时长</th><th>报价场次</th><th>成交率</th><th>双边率</th><th>成交额</th><th>已结算盈亏</th><th>单场均盈亏</th></tr>` +
     stat("改之前", c.before_hours, c.before) + stat("改之后", c.after_hours, c.after) + "</table></div></div>").join("") +
@@ -1131,7 +1264,7 @@ function renderReplay(C) {
       "，不在这里改撤单时间：只选一个市场，或回到「全部」再看</span>" : "") +
     ((C.losses || []).length ? `<br>亏在哪：${esc(C.losses.map((t) => `${t.bucket} ${t.pnl >= 0 ? "+" : ""}${t.pnl.toFixed(2)}（赢 ${(t.win_rate * 100).toFixed(0)}%，保本 ${(t.breakeven * 100).toFixed(0)}%）`).join("；"))}` : "") +
     (C.after_start || C.after_cancel ? `<br><span class="warn">⚠️ ${C.after_start} 笔开场后成交、${C.after_cancel} 笔撤单确认后成交：撤单或到期没及时生效</span>` : "");
-  if (rec) $("cApply").onclick = () => act("set_cancel", `把${whose}撤单改成开场前 ${rec} 秒？距开场不足的时间和订单自己的到期时间会一起调整（和 Telegram 复盘的按钮一样），立即生效。`, {seconds: rec, market: target}).then(() => loadJournal({}, true));
+  if (rec) $("cApply").onclick = () => act("set_cancel", `把${whose}撤单改成开场前 ${rec} 秒？距开场不足的时间和订单自己的到期时间会一起调整（和 Telegram 复盘的按钮一样），立即生效。`, {seconds: rec, market: target}).then((ok) => { if (ok) loadJournal({}, true); });
   const conf = C.confidence || {level: "低", notes: []};
   $("cConf").innerHTML = `可信度：<b class="${conf.level === "高" ? "good" : conf.level === "中" ? "" : "warn"}">${esc(conf.level)}</b>　<span class="muted">${esc(conf.notes.join("；"))}</span>`;
   const A = C.actual, base = C.baseline;
@@ -1169,7 +1302,7 @@ function renderJournal() {
   renderWeekend();
   renderReplay(d.cancel || {});
   table("jPrice", ["挂价", "盈亏", "赢的比例 / 保本", "成交率", "报价次数", "双边", "成交份数", "第几档"], d.by_price.map((x) =>
-    `<tr><td>${x.filled ? `<a class="link" data-price="${x.price}">${x.price}¢ 看场次</a>` : x.price + "¢"}</td><td>${signed(x.pnl)}</td>` +
+    `<tr><td>${x.filled ? `<button type="button" class="link" data-price="${x.price}">${x.price}¢ 看场次</button>` : x.price + "¢"}</td><td>${signed(x.pnl)}</td>` +
     `<td class="${x.win_rate == null ? "" : x.win_rate >= x.breakeven ? "good" : "bad"}">${x.win_rate == null ? "—" : x.win_rate + "%"} / ${x.breakeven}%</td>` +
     `<td>${pct(x.fill_rate)}</td><td>${x.quotes}${x.upcoming ? `<span class="muted">（+${x.upcoming} 未开场）</span>` : ""}</td><td>${x.both}</td><td>${shares(x.shares)}</td><td>${esc(x.levels)}</td></tr>`));
   for (const el of document.querySelectorAll("[data-price]")) el.onclick = () => openPrice(el.dataset.price);
@@ -1202,24 +1335,26 @@ function renderJournal() {
     `<td>${secs(x.placed_lead_s)}</td><td>${x.cancel_lead_s == null ? "—" : "开场前 " + secs(x.cancel_lead_s)}</td><td>${secs(x.first_fill_lead_s)}</td><td>${x.attempt}</td></tr>`), "还没有成交");
   $("jMore").textContent = d.detail_more ? `另有 ${d.detail_more} 条在导出的成交明细里` : "";
 }
-let jLoading = null;
+let jLoading = null, jSeq = 0;
 async function loadJournal(next, force) {
   // a new filter is kept (and remembered) only once the server took it; one it refuses leaves the last good one.
   // While a review is worked out (seconds on a long ledger) the page keeps the last one, dimmed.
   const want = jWant(next);
   const query = jQuery(want);
   if (jLoading === query && !force) return;
+  const seq = ++jSeq;   // the newest ask wins, even one for the same filter (a refresh after a change)
+  if (query !== state.jShown) { priceSeq++; $("jPriceDetail").innerHTML = ""; }   // a price's fills were of the last filter
   jLoading = query; $("jBody").classList.add("busy"); $("jBusy").textContent = "　计算中…";
   try {
-    const r = await api("/api/journal?" + query);
-    if (jLoading !== query) return;  // a newer filter was asked meanwhile
+    const r = await api("/api/journal?" + query, {timeout: 60000});
+    if (seq !== jSeq) return;  // a newer ask went out meanwhile
     if (r.status === 400) {
       toast((r.data && r.data.error) || "时间不对", true);
       if (!next && state.jRange !== "all") loadJournal({range: "all"});  // a remembered filter gone bad: everything
       return;
     }
     if (r.status !== 200) return;
-    state.jAt = Date.now();
+    state.jAt = Date.now(); state.jShown = query;
     state.jRange = want.range; store.set("jRange", want.range);
     if (want.range === "custom") { state.jFrom = want.from; state.jTo = want.to; store.set("jFrom", want.from); store.set("jTo", want.to); }
     if (want.range === "since") { state.jFrom = want.from; store.set("jFrom", want.from); }
@@ -1234,7 +1369,7 @@ async function loadJournal(next, force) {
     renderJournal();
     for (const s of document.querySelectorAll("#tab-journal .scroll")) { const t = s.querySelector("table"); if (t && kept[t.id]) [s.scrollLeft, s.scrollTop] = kept[t.id]; }
   } finally {
-    if (jLoading === query) { jLoading = null; $("jBody").classList.remove("busy"); $("jBusy").textContent = ""; }
+    if (seq === jSeq) { jLoading = null; $("jBody").classList.remove("busy"); $("jBusy").textContent = ""; }
   }
 }
 async function download(kind) {
@@ -1261,17 +1396,28 @@ $("csvQuotes").onclick = () => download("quotes");
 $("csvCancel").onclick = () => download("cancel");
 
 // ---- 操作
+const busy = new Set();   // actions in flight: each kind once at a time (the emergency stop is a kind of its own)
 async function act(action, question, extra) {
-  if (!(await ask(question))) return;
-  const r = await api("/api/action", {method: "POST", body: JSON.stringify(Object.assign({action}, extra || {}))});
-  toast(r.data.message || r.data.error || "完成", r.status !== 200); clearTimeout(timer); tick(false);
+  const key = action + JSON.stringify(extra || {});
+  if (busy.has(key)) { toast("上一次还在处理，等它回来"); return false; }
+  if (!(await ask(question))) return false;
+  busy.add(key);
+  try {
+    const r = await api("/api/action", {method: "POST", timeout: 90000, body: JSON.stringify(Object.assign({action}, extra || {}))});
+    const a = said(r, "完成"); toast(a.text, !a.ok); return a.ok;
+  } catch (e) { if (String(e.message) !== "sign in") toast(LOST, true); return false; }
+  finally { busy.delete(key); tick(false); }
 }
 $("pauseBtn").onclick = () => act("pause", "暂停新挂，并撤掉本程序的全部挂单？");
 $("resumeBtn").onclick = () => act("resume", "恢复挂单？");
 $("emergencyBtn").onclick = () => act("emergency", "紧急停止：暂停，并马上撤掉本程序的全部挂单（PREOPEN_KEY_EXCLUSIVE=on 时一次撤光这个 API Key 的全部挂单）？");
 $("rebindBtn").onclick = () => act("rebind", "确定把账本改绑到当前账户吗？旧账户的记录不再接管（它们的挂单请先到 Polymarket 撤掉，否则到期才失效），程序会重启。");
 window.addEventListener("hashchange", () => go((location.hash || "").slice(1)));
-go(state.tab);
+if (inTelegram) loadTelegram(6000).then(() => { bootTelegram(); go(state.tab); });
+else {
+  go(state.tab);
+  window.addEventListener("load", () => loadTelegram(0).then(() => { bootTelegram(); if (initData) go(state.tab); }));
+}
 </script>
 </body>
 </html>

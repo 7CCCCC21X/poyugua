@@ -29,7 +29,7 @@ from preopen.exchange import LiveExchange, PaperExchange
 from preopen.gamma import PublicApi
 from preopen.ledger import Ledger
 from preopen.probe import probe
-from preopen.telegram import CONFIRM_PAUSE, HELP, Reply, Telegram, confirm_markup, web_markup
+from preopen.telegram import CONFIRM_PAUSE, CONFIRM_RESUME, HELP, Reply, Telegram, confirm_markup, web_markup
 from preopen.console import Console
 from preopen.web import WebServer
 
@@ -100,7 +100,21 @@ RANGE_WORDS = {"today": "今天", "yesterday": "昨天", "all": "全部", "updat
 DAY_NAMES = {"weekend": "周末", "weekday": "工作日"}
 
 
-def range_buttons(prefix: str, engine: Engine | None = None) -> list[list[dict]]:
+def scope_key(words: list[str]) -> str:
+    """A review's time, markets and days as a button's key (day_<key>): ASCII words joined by dots (今天 → today ...);
+    "" when they cannot be put in one (a Telegram button carries 64 bytes)."""
+    keys = {word: key for key, word in RANGE_WORDS.items()}
+    out = []
+    for w in words:
+        k = keys.get(w, w)
+        if not k or not k.isascii() or "." in k or " " in k:
+            return ""
+        out.append(k)
+    key = ".".join(out) or "all"
+    return key if len(("day_" + key).encode()) <= 64 else ""
+
+
+def range_buttons(prefix: str, engine: Engine | None = None, day_scope: tuple[str, str] | None = None) -> list[list[dict]]:
     """今天 / 昨天 / 近 7 天 / 近 30 天 / 全部 / 上次更新起 as inline buttons whose callback is prefix + the range (the last
     one says which update it starts from, and is left out while no update is kept)."""
     keys = [{"text": text, "callback_data": f"{prefix}{key}"} for text, key in RANGE_BUTTONS if key != "update"]
@@ -109,8 +123,9 @@ def range_buttons(prefix: str, engine: Engine | None = None) -> list[list[dict]]
     if latest:
         rows.append([{"text": f"上次更新起（{latest[0]['when']} {latest[0]['kind']}）", "callback_data": f"{prefix}update"}])
     rows.append([{"text": "仅看周末", "callback_data": f"{prefix}weekend"}, {"text": "仅看工作日", "callback_data": f"{prefix}weekday"}])
-    if prefix == "rev_":  # the same records day by day
-        rows.append([{"text": "📅 每日盈亏", "callback_data": "day_all"}])
+    if prefix == "rev_":  # the same records day by day: the review's own scope when it has one
+        key, label = day_scope or ("all", "")
+        rows.append([{"text": f"📅 每日盈亏{f'（{label}）' if label else ''}", "callback_data": f"day_{key}"}])
     if prefix == "exp_":  # an audit's files: the records as stored, and the exchange's side of them
         rows.append([{"text": "账本原始记录（对账用）", "callback_data": "exp_raw"},
                      {"text": "交易所成交记录（对账用）", "callback_data": "exp_trades"}])
@@ -178,6 +193,7 @@ def review(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
     number of days back, a date or two) and the coins named (default: all). `read`: the engine's reader, made on the
     event loop (Engine.review_reader), so that this runs in a thread of its own."""
     now = engine.now()
+    raw_args = [a.strip() for a in args if a.strip()]   # as asked: the daily button under the review carries them
     day_type, args = journal.day_args(args)
     try:
         span, label, rest = journal.span_args(args, now, engine.update_points())
@@ -195,7 +211,9 @@ def review(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
                             day_type=day_type)
     text = journal.review_text([], now, current, scope, float(engine.s.max_daily_loss_usd), j)
     rec = j["cancel"]["recommend"]   # the same recommendation as the page's (none on a tie, a thin sample, a cent)
-    rows = range_buttons("rev_", engine)   # the same review for another time, a tap away
+    key = scope_key(raw_args)
+    rows = range_buttons("rev_", engine, (key, scope or "全部") if key else ("all", "全部"))   # another time a tap away;
+                                                                                            # the same, day by day
     own = [k for k in engine.s.coins if "PREOPEN_CANCEL_SECONDS" in engine.s.market_settings.get(k, {})]
     target = sorted(coins)[0] if len(coins) == 1 else "" if not coins and not own else None
     if rec and target is not None and day_type == "all":  # the weekend's sample, or several markets', changes nothing
@@ -380,9 +398,9 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
             return await set_cancel(engine, console, seconds, market)
         if cmd in ("/days", "/daily"):   # each day's P&L
             return await asyncio.to_thread(days, engine, args, engine.review_reader())
-        if cmd.startswith("/day_"):   # a time button under 📅 每日盈亏 (or the one under 📈 复盘)
-            key = cmd[5:]
-            return await asyncio.to_thread(days, engine, [RANGE_WORDS.get(key, key)], engine.review_reader())
+        if cmd.startswith("/day_"):   # a time button under 📅 每日盈亏, or the one under 📈 复盘 with the review's scope
+            words = [RANGE_WORDS.get(k, k) for k in cmd[5:].split(".") if k]
+            return await asyncio.to_thread(days, engine, words, engine.review_reader())
         if cmd in ("/deposits", "/deposit", "/exp_transfers"):   # the account's deposits and withdrawals
             return await deposits(engine, args if cmd != "/exp_transfers" else [])
         if (cmd == "/export" and args and args[0].strip().lower() in TRADE_WORDS) or cmd == "/exp_trades":
@@ -413,7 +431,12 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
         if cmd == "/" + CONFIRM_PAUSE:
             n = engine.pause("Telegram 上点了 ⏸ 暂停")
             return f"⏸ 已暂停：{n} 场在撤单，不再新挂（▶️ 恢复 / /resume）"
-        if cmd == "/resume":
+        if cmd == "/resume":   # asked first, like the pause: one tap on the keyboard does not start quoting
+            c = engine.counts()
+            return Reply(f"确定恢复挂单吗？{engine.s.mode()}，{len(engine.s.coins)} 个市场按现在的设置重新开始挂"
+                         + (f"（现在挂着 {c['resting']} 张）" if c["resting"] else "") + "。",
+                         confirm_markup(CONFIRM_RESUME, "确认恢复挂单"))
+        if cmd == "/" + CONFIRM_RESUME:
             engine.resume()
             return "▶️ 已恢复挂单"
         return Reply(HELP)
@@ -517,7 +540,13 @@ def main(argv: list[str]) -> int:
     setup_logging(settings.log_level)
     cmd = argv[0] if argv else "run"
     if cmd == "probe":
-        hours = float(argv[1]) if len(argv) > 1 else 1.0
+        try:
+            hours = float(argv[1]) if len(argv) > 1 else 1.0
+            if not 0.1 <= hours <= 24:
+                raise ValueError(hours)
+        except ValueError:
+            print("用法：python main.py probe [小时数，0.1～24，默认 1]")
+            return 2
 
         async def go() -> str:
             pub = PublicApi()

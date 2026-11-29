@@ -35,6 +35,8 @@ class Console:
         self.notify_cb = notify
         self._reviews: dict[tuple, tuple[float, Any]] = {}
         self._older: tuple[tuple, float, dict] | None = None   # (today, archive size), when, the raw cards before today
+        self._writes = asyncio.Lock()   # the settings writes, one at a time: a mode switch waits ~45 s for its cancels,
+                                        # and a second write meanwhile read and saved the half-made state
 
     # ------------------------------------------------------------------ reads
     def report(self) -> dict[str, Any]:
@@ -238,6 +240,10 @@ class Console:
         return await self.computed(("csv", kind, label, span, tuple(coins)), work)
 
     async def set_cancel(self, seconds: int, via: str = "网页", market: str = "") -> tuple[bool, str]:
+        async with self._writes:
+            return await self._set_cancel(seconds, via, market)
+
+    async def _set_cancel(self, seconds: int, via: str = "网页", market: str = "") -> tuple[bool, str]:
         """The review's recommendation applied (the page's button, Telegram's): the cancel time with the times tied to
         it, checked and saved together: no new order within 60 s more than it, and the orders' own expiry close behind
         it (5 s after it where the rules allow), so an order whose cancel fails still dies soon after. A changed expiry
@@ -273,7 +279,11 @@ class Console:
     async def change(self, body: dict[str, Any]) -> tuple[bool, str]:
         """{"name": X, "value": V} saves X=V; {"reset": X} returns X to the environment; {"reset_all": true} clears all.
         With "market": that market's own value of X ({"market": M, "name": X, "value": V}), back to the global one
-        ({"market": M, "reset": X}), or all of its own back ({"market": M, "reset_market": true})."""
+        ({"market": M, "reset": X}), or all of its own back ({"market": M, "reset_market": true}). One write at a time."""
+        async with self._writes:
+            return await self._change(body)
+
+    async def _change(self, body: dict[str, Any]) -> tuple[bool, str]:
         if body.get("market"):
             market, name = str(body["market"]), str(body.get("name") or body.get("reset") or "")
             label = next((lb for n, lb, _ in config.CONTROL_KEYS if n == name), name)
@@ -309,6 +319,11 @@ class Console:
         before = config.current_values(old)
         after = config.current_values(new)
         diff = [f"{k} {before[k] or '（空）'} → {after[k] or '（空）'}" for k in after if before.get(k) != after.get(k) and k != "PREOPEN_MARKET_SETTINGS"]
+        if new.live != old.live and (body.get("reset_all") or body.get("reset")) and not body.get("confirm_live"):
+            # a reset that would switch the mode (the page's LIVE back to the environment's) is made only once the
+            # switch itself was confirmed: the page asks so, and says from what to what
+            return False, (f"没保存：这会把模式从「{old.mode()}」切到「{new.mode()}」（环境变量 LIVE），要先确认："
+                           "在网页上点「恢复」时会问")
         previous = self.overrides
         config.save_overrides(self.path, trial)
         self.overrides = trial
