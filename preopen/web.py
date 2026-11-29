@@ -358,7 +358,25 @@ select { font:inherit; padding:5px 8px; border-radius:8px; border:1px solid var(
 .frow { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
 .frow .chips { margin-bottom:0; }
 .krow { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; } .krow > b { min-width:52px; font-size:13px; }
-.mform .mrow { border-top:1px solid var(--line); padding:6px 0; } .mform .own { color:var(--accent); font-size:12px; }
+.mform .mrow { border-top:1px solid var(--line); padding:8px 0; } .mform .own { color:var(--accent); font-size:12px; }
+.mform { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:0 18px; }
+.mhead { margin:10px 0 2px; font-size:13px; }
+.mform .head { display:flex; justify-content:space-between; gap:8px; align-items:baseline; flex-wrap:wrap; margin-bottom:4px; }
+.mform .name { font-weight:600; font-size:13px; } .mform .val { font-weight:600; color:var(--accent); }
+.help.clamp { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; cursor:pointer; }
+.help.clamp.open { display:block; -webkit-line-clamp:unset; }
+.setting .reset, .sec > .reset { font-size:12px; margin:-4px 0 8px; }
+.sec { scroll-margin-top:140px; }
+.sgrid { display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr)); gap:10px; align-items:start; }
+.sgrid .setting { padding:10px 12px; }
+.setting .help, .sec > .help { color:var(--muted); font-size:12px; margin:2px 0 8px; line-height:1.5; }
+code.var { font-size:11px; color:var(--muted); background:var(--chip); padding:0 4px; border-radius:4px; }
+.sum { display:grid; grid-template-columns:max-content 1fr; gap:6px 14px; font-size:13px; }
+.sum .k { color:var(--accent); cursor:pointer; white-space:nowrap; }
+h2 .jump { font-weight:400; margin:0; } .jump .chip { font-size:12px; padding:2px 10px; }
+details.sec.adv { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:2px 12px; margin-bottom:12px; }
+details.sec.adv[open] { padding-bottom:12px; } details.sec.adv > summary { font-weight:600; color:var(--text); }
+.notice details summary { margin:4px 0 0; font-size:12px; }
 .frow input { padding:5px 8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); font:inherit; min-width:0; }
 #jCustom { margin-top:8px; }
 #jUpdateRow { flex-wrap:nowrap; } #jUpdates { flex:1 1 0; min-width:0; max-width:100%; text-overflow:ellipsis; }
@@ -418,7 +436,7 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
     </div>
 
     <div id="tab-settings" hidden>
-      <div class="notice">点选项或保存后<b>立即生效</b>，并保存下来（重启后仍按网页上的设置运行）；网页上的值高于 Railway 变量。和新设置一致的挂单原样保留（排队位置不丢），不一致的撤掉后按新设置重挂。私钥、API Key、Token、钱包只能在 Railway 变量里改。</div>
+      <div class="notice">点选项或保存后<b>立即生效</b>并保存下来（重启后照旧）；网页上的值优先于 Railway 变量。<details><summary>更多说明</summary>和新设置一致的挂单原样保留（排队位置不丢），不一致的撤掉后按新设置重挂。私钥、API Key、Token、钱包只能在 Railway 变量里改。</details></div>
       <div id="settingsBody"></div>
       <p><button id="resetAll" class="secondary">清除全部网页设置（回到 Railway 变量）</button></p>
     </div>
@@ -621,7 +639,18 @@ function renderOverview(d) {
 }
 
 // ---- 参数
-const GROUPS = [["运行", "运行"], ["预挂", "预挂策略"], ["资金", "资金与风控"], ["高级", "高级参数（很少需要改）"]];
+// 参数页: what is set at a glance first, then the settings by what they are for, the most used first. A setting not
+// named here goes under its group's section, so a new one is never left out.
+const SECTIONS = [["run", "运行", "运行", ["LIVE"]],
+  ["markets", "挂哪些市场", "市场", ["PREOPEN_MARKETS"]],
+  ["price", "价格和份数", "价格", ["PREOPEN_PRICE_CENTS", "PREOPEN_SHARES", "PREOPEN_LEVELS"]],
+  ["time", "时间和周末", "时间", ["PREOPEN_AHEAD_MINUTES", "PREOPEN_DEEP_AHEAD_MINUTES", "PREOPEN_CANCEL_SECONDS", "PREOPEN_EXPIRY_SECONDS", "PREOPEN_ENTRY_SECONDS", "PREOPEN_WEEKEND"]],
+  ["own", "按市场单独设置", "单独设置", ["PREOPEN_MARKET_SETTINGS"]],
+  ["money", "资金与风控", "资金", []],
+  ["adv", "高级参数（很少需要改）", "高级", []]];
+const GROUP_SECTION = {"运行": "run", "预挂": "time", "资金": "money", "高级": "adv"};
+const WIDE = new Set(["PREOPEN_MARKETS", "PREOPEN_MARKET_SETTINGS"]);   // a section of their own: the section is the card
+
 let settingsData = null;
 async function loadSettings() { const r = await api("/api/settings"); if (r.status === 200) { settingsData = r.data; renderSettings(); } }
 function optionLabel(form, v) {
@@ -629,14 +658,47 @@ function optionLabel(form, v) {
   if (form.kind === "text" && v === "" && form.empty) return form.empty;
   const o = (form.options || []).find((x) => x[0] === v); return o ? o[1] : (v === "" ? "（空）" : v + (form.unit ? " " + form.unit : ""));
 }
+function settingsSummary(d) {
+  const it = Object.fromEntries(d.items.map((x) => [x.name, x]));
+  const val = (n) => (it[n] ? String(it[n].value ?? "") : ""), lab = (n) => (it[n] ? optionLabel(it[n].form, it[n].value) : "—");
+  const on = (d.markets || []).filter((m) => m.on), own = (d.markets || []).filter((m) => Object.keys(m.own).length);
+  const deeper = val("PREOPEN_LEVELS").split(",").map((x) => x.trim()).filter(Boolean).map((x) => x.replace(/x/i, "¢×"));
+  const deep = Number(val("PREOPEN_DEEP_AHEAD_MINUTES")) ? `；第 2 档起开场前 ${val("PREOPEN_DEEP_AHEAD_MINUTES")} 分钟内才挂` : "";
+  const rows = [["run", "模式", lab("LIVE")],
+    ["markets", "市场", on.length ? `${on.length} 个：${on.map((m) => m.label).join(" ")}` : "一个都没开"],
+    ["price", "每边", [`${val("PREOPEN_PRICE_CENTS")}¢×${val("PREOPEN_SHARES")}`].concat(deeper).join("、")],
+    ["time", "时间", `开场前 ${val("PREOPEN_AHEAD_MINUTES")} 分钟内挂${deep}；开场前 ${val("PREOPEN_CANCEL_SECONDS")} 秒撤单、${val("PREOPEN_EXPIRY_SECONDS")} 秒到期、${val("PREOPEN_ENTRY_SECONDS")} 秒内不新挂`],
+    ["time", "周末", lab("PREOPEN_WEEKEND")],
+    ["own", "单独设置", own.length ? own.map((m) => m.label).join("、") : "没有（全部跟随全局）"],
+    ["money", "资金", `挂单合计上限 ${lab("PREOPEN_MAX_OPEN_USD")} · 最坏亏损上限 ${lab("PREOPEN_MAX_EXPOSURE_USD")} · 日亏损上限 ${lab("PREOPEN_MAX_DAILY_LOSS_USD")}`]];
+  return `<section class="sec"><h2>现在的设置<span class="chips jump">${SECTIONS.map(([k, , short]) => `<span class="chip" data-jump="${k}">${short}</span>`).join("")}</span></h2>` +
+    `<div class="sum">${rows.map(([k, name, text]) => `<a class="k" data-jump="${k}">${name}</a><div>${esc(text)}</div>`).join("")}</div></section>`;
+}
+function wideBody(it) {   // 挂哪些市场, 按市场单独设置: the help and the control, the section their card
+  const reset = it.source === "网页" ? ` · <a class="link" data-reset="${it.name}">恢复环境变量（${esc(optionLabel(it.form, it.env_value))}）</a>` : "";
+  const src = it.form.kind === "markets" ? "" : ` <span class="src ${it.source === "网页" ? "web" : ""}">${esc(it.source)}</span>`;
+  return `<div class="help clamp" title="点开看全部">${esc(it.help)} <code class="var">${esc(it.name)}</code>${src}</div>` +
+    (reset ? `<div class="reset">${reset.replace(/^ · /, "")}</div>` : "") + settingControl(it);
+}
 function renderSettings() {
-  const d = settingsData; let html = "";
-  for (const [g, title] of GROUPS) {
-    const items = d.items.filter((it) => it.form.group === g); if (!items.length) continue;
-    const body = '<div class="grid2">' + items.map(settingCard).join("") + "</div>";
-    html += g === "高级" ? `<details><summary>${title}</summary>${body}</details>` : `<section><h2>${title}</h2>${body}</section>`;
+  const d = settingsData, named = new Set(SECTIONS.flatMap((x) => x[3]));
+  const byName = Object.fromEntries(d.items.map((x) => [x.name, x]));
+  let html = settingsSummary(d);
+  for (const [key, title, , names] of SECTIONS) {
+    const items = names.map((n) => byName[n]).filter(Boolean)
+      .concat(d.items.filter((x) => !named.has(x.name) && (GROUP_SECTION[x.form.group] || "adv") === key));
+    if (!items.length) continue;
+    const body = items.length === 1 && WIDE.has(items[0].name) ? wideBody(items[0]) : `<div class="sgrid">${items.map(settingCard).join("")}</div>`;
+    html += key === "adv" ? `<details id="sec-${key}" class="sec adv"><summary>${title}</summary>${body}</details>`
+      : `<section id="sec-${key}" class="sec"><h2>${title}</h2>${body}</section>`;
   }
   $("settingsBody").innerHTML = html;
+  for (const el of document.querySelectorAll(".help.clamp")) el.onclick = () => el.classList.toggle("open");
+  for (const el of document.querySelectorAll("[data-jump]")) el.onclick = () => {
+    const target = $("sec-" + el.dataset.jump); if (!target) return;
+    if (target.tagName === "DETAILS") target.open = true;
+    target.scrollIntoView({behavior: "smooth", block: "start"});
+  };
   $("resetAll").disabled = !d.overrides;
   for (const el of document.querySelectorAll("[data-set]")) el.onclick = () => saveSetting(el.dataset.set, el.dataset.value);
   for (const el of document.querySelectorAll("[data-save]")) el.onclick = () => saveSetting(el.dataset.save, $("in-" + el.dataset.save).value);
@@ -657,7 +719,13 @@ function marketsCard(it) {
   if (!M.length) return '<p class="muted">先在「挂哪些市场」点亮市场</p>';
   if (!M.find((m) => m.key === state.mkt)) state.mkt = M[0].key;
   const m = M.find((x) => x.key === state.mkt);
-  let html = '<div class="chips">' + M.map((x) => `<span class="chip ${x.key === state.mkt ? "on" : ""}" data-mkt="${esc(x.key)}">${esc(x.label)}${Object.keys(x.own).length ? " ●" : ""}</span>`).join("") + "</div>";
+  const kinds = [["5m", "5分钟"], ["15m", "15分钟"], ["1h", "1小时"]];
+  const rest = M.filter((x) => !kinds.some(([k]) => k === kindOf(x.key)));
+  let html = kinds.map(([k, label]) => [label, M.filter((x) => kindOf(x.key) === k)]).concat(rest.length ? [["其他", rest]] : [])
+    .filter(([, xs]) => xs.length).map(([label, xs]) => `<div class="krow"><b>${label}</b><div class="chips">` +
+      xs.map((x) => `<span class="chip ${x.key === state.mkt ? "on" : ""}" data-mkt="${esc(x.key)}">${esc(x.label.split(" ")[0])}${Object.keys(x.own).length ? " ●" : ""}</span>`).join("") + "</div></div>").join("");
+  const n = Object.keys(m.own).length;
+  html += `<p class="mhead">正在设：<b>${esc(m.label)}</b>${n ? ` · 单独设了 ${n} 项（● = 有单独设置的市场）` : " · 全部跟随全局"}</p>`;
   html += '<div class="mform">' + it.form.keys.map((name) => {
     const g = settingsData.items.find((x) => x.name === name); if (!g) return "";
     const f = g.form, v = m.values[name], own = name in m.own;
@@ -674,6 +742,14 @@ function marketsCard(it) {
   return html;
 }
 function settingCard(it) {
+  const f = it.form, v = it.value, ctl = settingControl(it);
+  const src = `<span class="src ${it.source === "网页" ? "web" : ""}">${esc(it.source)}</span>`;
+  const reset = it.source === "网页" ? ` · <a class="link" data-reset="${it.name}">恢复环境变量（${esc(optionLabel(f, it.env_value))}）</a>` : "";
+  if (f.kind === "markets") return `<div class="setting"><div class="head"><span class="name">${esc(it.label)}</span></div><div class="help clamp" title="点开看全部">${esc(it.help)}</div>${ctl}</div>`;
+  return `<div class="setting"><div class="head"><span class="name">${esc(it.label)}</span><span><span class="val">${esc(optionLabel(f, v))}</span> ${src}</span></div>` +
+    `<div class="help clamp" title="点开看全部">${esc(it.help)} <code class="var">${esc(it.name)}</code></div>${reset ? `<div class="reset">${reset.replace(/^ · /, "")}</div>` : ""}${ctl}</div>`;
+}
+function settingControl(it) {
   const f = it.form, v = it.value; let ctl = "";
   if (f.kind === "multi") {   // one row a length: 5 分钟, 15 分钟, 1 小时
     const on = coinsOf(v, f);
@@ -688,11 +764,7 @@ function settingCard(it) {
     ctl = '<div class="chips">' + (f.presets || []).map((p) => `<span class="chip ${String(p) === String(v) ? "on" : ""}" data-set="${it.name}" data-value="${esc(p)}">${esc(optionLabel(f, p))}</span>`).join("") + "</div>" +
       `<div class="custom"><input id="in-${it.name}" value="${esc(v)}" placeholder="${f.kind === "text" ? "如 48x20,47x40" : "自定义"}"><button class="small" data-save="${it.name}">保存</button></div>`;
   }
-  const src = `<span class="src ${it.source === "网页" ? "web" : ""}">${esc(it.source)}</span>`;
-  const reset = it.source === "网页" ? ` · <a class="link" data-reset="${it.name}">恢复环境变量（${esc(optionLabel(f, it.env_value))}）</a>` : "";
-  if (f.kind === "markets") return `<div class="setting"><div class="head"><span class="name">${esc(it.label)}</span></div><div class="help">${esc(it.help)}</div>${ctl}</div>`;
-  return `<div class="setting"><div class="head"><span class="name">${esc(it.label)}</span><span><span class="val">${esc(optionLabel(f, v))}</span> ${src}</span></div>` +
-    `<div class="help">${esc(it.help)} <span class="muted">（${esc(it.name)}）</span>${reset}</div>${ctl}</div>`;
+  return ctl;
 }
 // "all": the seven coins' 5-minute markets (as it always was); the other lengths are chosen one by one
 function coinsOf(v, f) { const five = f.options.map((o) => o[0]).filter((k) => kindOf(k) === "5m"); if (v === "all" || v === "") return five; if (v === "none") return []; return v.split(",").map((x) => x.trim()).filter(Boolean); }
