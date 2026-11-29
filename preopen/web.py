@@ -444,8 +444,10 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
       <div id="jBody">
       <p class="warn" id="jUnverified" hidden></p>
       <div class="cards" id="jRange"></div>
+      <section><h2>每日汇总：每天的盈亏（北京时间，按开场日）</h2><p id="jDayHead"></p><div class="scroll tall"><table id="jDay"></table></div>
+        <p class="muted small" id="jDayNote">成交额 = 买到的份数 × 买价（还没结算的也算）；盈亏、收益率、单场均盈亏只算已经结算的场次；成交率只算已经开场的场次。</p></section>
       <section id="jChartBox" hidden><h2>累计盈亏（已结算，按开场日）</h2><div id="jChart" class="chart" tabindex="0" aria-label="累计盈亏图，左右方向键看每一天"></div>
-        <p class="muted small">每一天的数字在下面「按日期」表里。</p></section>
+        <p class="muted small">每一天的数字在上面「每日汇总」表里。</p></section>
       <section id="jModelBox" hidden><h2>模型 EV 对实际盈亏（已结算，按开场时间累计）</h2><p id="jModelVerdict"></p>
         <div class="legend" id="jModelLegend"></div>
         <div id="jModel" class="chart" tabindex="0" aria-label="模型 EV 对实际盈亏图，左右方向键看每个点"></div>
@@ -466,8 +468,6 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
       <section><h2>改参数前后对比</h2><div id="jChanges" class="small"></div></section>
       <section><h2>什么时候成交的（按成交时刻）</h2><div class="scroll"><table id="cTimes"></table></div>
         <p class="muted small">买的那一边最后赢的比例低于保本线（=买价），这个时段的成交就是亏的：撤单时间应该提前到它之前。</p></section>
-      <section><h2>按日期：每日成交量和盈亏（北京时间，按开场日）</h2><div class="scroll tall"><table id="jDay"></table></div>
-        <p class="muted small" id="jDayNote">成交额 = 买到的份数 × 买价（还没结算的也算）；盈亏、收益率、单场均盈亏只算已经结算的场次；成交率只算已经开场的场次。</p></section>
       <section><h2>按市场：每一场的盈亏<span class="chips" id="mSort"></span></h2><div class="scroll tall"><table id="jMarket"></table></div><p class="muted small" id="mNote"></p></section>
       <div class="grid2">
         <section><h2>按方向：配对和单边</h2><div class="scroll"><table id="jSide"></table></div>
@@ -1098,10 +1098,17 @@ function renderJournal() {
     `<td>${pct(x.fill_rate)}</td><td>${x.quotes}${x.upcoming ? `<span class="muted">（+${x.upcoming} 未开场）</span>` : ""}</td><td>${x.both}</td><td>${shares(x.shares)}</td><td>${esc(x.levels)}</td></tr>`));
   for (const el of document.querySelectorAll("[data-price]")) el.onclick = () => openPrice(el.dataset.price);
   renderChanges(d.changes);
-  const row = (label, x) => `<tr><td>${esc(label)}</td><td>${signed(x.pnl)}</td><td>${money(x.volume)}</td><td>${shares(x.shares)}</td><td>${x.filled}</td><td>${x.quoted ?? ""}${x.upcoming ? `<span class="muted">+${x.upcoming}</span>` : ""}</td>` +
-    `<td>${pct(x.fill_rate)}</td><td>${x.both}</td><td>${pct(x.both_rate)}</td><td>${x.wins}/${x.losses}${x.evens ? "/" + x.evens : ""}</td><td>${x.avg_pnl == null ? "—" : signed(x.avg_pnl)}</td><td>${pct(x.roi)}</td></tr>`;
-  const head = ["盈亏", "成交额", "成交份数", "成交场次", "报价场次", "成交率", "双边", "双边率", "赢/输（/平）", "单场均", "收益率"];
+  // settled: the windows settled, won and lost; waiting: filled and not settled yet, at what their fills cost
+  const settledOf = (x) => x.wins + x.losses + x.evens;
+  const settledText = (x) => settledOf(x) ? `${settledOf(x)}（赢 ${x.wins} 输 ${x.losses}${x.evens ? " 平 " + x.evens : ""}）` : "—";
+  const waitingText = (x) => x.open ? `${x.open}（${money(x.open_cost)}）` : "—";
+  const row = (label, x) => `<tr><td>${esc(label)}</td><td>${signed(x.pnl)}</td><td>${settledText(x)}</td><td>${money(x.volume)}</td><td>${shares(x.shares)}</td><td>${x.filled}</td><td>${waitingText(x)}</td>` +
+    `<td>${x.quoted ?? ""}${x.upcoming ? `<span class="muted">+${x.upcoming}</span>` : ""}</td><td>${pct(x.fill_rate)}</td><td>${x.both}</td><td>${pct(x.both_rate)}</td><td>${x.avg_pnl == null ? "—" : signed(x.avg_pnl)}</td><td>${pct(x.roi)}</td></tr>`;
+  const head = ["盈亏", "已结算（赢/输）", "成交额", "成交份数", "成交场次", "待结算（成本）", "报价场次", "成交率", "双边", "双边率", "单场均", "收益率"];
   const days = d.by_day.slice(0, 120);
+  const latest = d.by_day[0];
+  $("jDayHead").innerHTML = latest ? `<b>${esc(latest.day.slice(5))}${latest.weekday ? " " + esc(latest.weekday) : ""}</b>：盈亏 <b>${signed(latest.pnl)}</b> · 已结算 ${settledText(latest)} · 成交额 ${money(latest.volume)}` +
+    (latest.open ? ` · 待结算 ${waitingText(latest)}` : "") : "还没有记录";
   table("jDay", ["日期"].concat(head), days.map((x) => row(x.day + (x.weekday ? `（${x.weekday}）` : ""), x)));
   $("jDayNote").textContent = "成交额 = 买到的份数 × 买价（还没结算的也算）；盈亏、收益率、单场均盈亏只算已经结算的场次；成交率只算已经开场的场次（报价场次后面的 +N 是还没开场的）。" +
     (d.by_day.length > days.length ? `页面列最近 ${days.length} 天，共 ${d.by_day.length} 天，全部在「导出每日汇总 CSV」。` : "");

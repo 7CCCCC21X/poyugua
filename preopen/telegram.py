@@ -36,14 +36,15 @@ COMMANDS = [("status", "状态"), ("check", "体检"), ("probe", "只读探测�
             ("pause", "暂停并撤掉全部挂单"), ("resume", "恢复挂单"), ("review", "复盘：/review 今天、/review 昨天、/review 7（最近 7 天）、/review 11-18 11-20、/review 更新（上次更新起）、/review btc"),
             ("export", "导出复盘 Excel（点按钮选时间）：/export 昨天、/export 7、/export 11-18 11-20、/export 更新（上次更新起）；/export csv = CSV 文件"),
             ("rejects", "拒单：真实原因、证据和现场检测（/rejects 1 = 最近 1 小时）"),
+            ("days", "每日盈亏：/days、/days 7（最近 7 天）、/days btc、/days 11-18 11-28"),
             ("deposits", "充值提现记录：/deposits、/deposits 7（最近 7 天）、/deposits 11-29"), ("help", "说明和按钮")]
 CONFIRM_PAUSE = "pause!"  # callback data of the inline 确认 button: the handler is asked "/pause!"
-REPORT_BUTTONS = ("set_", "chk_", "exp_", "rev_")   # buttons under a report: the report stays, the answer comes after it
+REPORT_BUTTONS = ("set_", "chk_", "exp_", "rev_", "day_")   # buttons under a report: the report stays, the answer comes after it
 CANCEL = "cancel"
 
 HELP = ("按钮：📊 状态、🩺 体检、🧾 拒单、📈 复盘、📤 导出、🔎 探测、🌐 网页、⏸ 暂停（会先确认）、▶️ 恢复；左下角菜单按钮打开网页控制台。\n"
         "命令：/status 状态 /check 体检 /rejects [小时] 拒单原因 /probe [小时] 只读探测 /review [时间] [币种] 复盘 /export [时间] 导出复盘 Excel（/export csv = CSV 文件；对账用 /export 账本、/export 成交） /web 网页 "
-        "/deposits [时间] 充值提现记录 /pause 暂停并撤单 /resume 恢复 /help 本说明\n"
+        "/days [时间] [币种] 每日盈亏 /deposits [时间] 充值提现记录 /pause 暂停并撤单 /resume 恢复 /help 本说明\n"
         "时间可以写：今天、昨天、7（最近 7 天）、11-20（那一天）、11-18 11-20（这几天）")
 
 

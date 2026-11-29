@@ -348,16 +348,18 @@ def orders(records: Iterable[dict], tab: str, coin: str, now: float, limit: int 
 
 def _blank() -> dict[str, Any]:
     return {"quoted": 0, "upcoming": 0, "filled": 0, "filled_started": 0, "both": 0, "wins": 0, "losses": 0, "evens": 0,
-            "open": 0, "cost": D(0), "payout": D(0), "pnl": D(0), "shares": D(0), "volume": D(0)}
+            "open": 0, "open_cost": D(0), "cost": D(0), "payout": D(0), "pnl": D(0), "shares": D(0), "volume": D(0)}
 
 
 def _finish(t: dict[str, Any]) -> dict[str, Any]:
     """quoted: the windows quoted that have started (their quoting over: the fill rate's base); upcoming: quoted, not
     started yet (11-21 review: a day of pre-listed windows resting ahead diluted the fill rate to a tenth); filled: the
     windows with a fill (an upcoming one too: orders rest for hours); cost, payout, pnl: the settled windows' (the roi on
-    them); shares, volume: everything bought, settled or not; both_rate: of the windows filled, those filled on both
-    sides; avg_pnl: the P&L of a settled filled window, on average."""
+    them); shares, volume: everything bought, settled or not; open, open_cost: the windows filled and not settled yet,
+    and what their fills cost; both_rate: of the windows filled, those filled on both sides; avg_pnl: the P&L of a
+    settled filled window, on average."""
     out = dict(t)
+    out["open_cost"] = float(round(t.get("open_cost", D(0)), 4))
     out["fill_rate"] = round(t["filled_started"] / t["quoted"] * 100, 1) if t["quoted"] else None
     out["both_rate"] = round(t["both"] / t["filled"] * 100, 1) if t["filled"] else None
     settled = t["wins"] + t["losses"] + t["evens"]
@@ -455,6 +457,8 @@ def _add(w: dict[str, Any], q: dict, f: dict[str, D], price: D, whole: bool = Tr
             b["pnl"] += payout - cost
     else:
         w["settled"] = False
+        for b in w["buckets"]:
+            b["open_cost"] = b.get("open_cost", D(0)) + cost
     return cost, payout, settled, str(result or "")
 
 

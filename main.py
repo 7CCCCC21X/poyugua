@@ -85,6 +85,9 @@ REVIEW_USAGE = ("用法：/review（全部）、/review 今天、/review 昨天�
 EXPORT_USAGE = ("用法：/export（点按钮选时间）、/export 今天、/export 昨天、/export 7（最近 7 天）、/export 11-20、/export 11-18 11-20、"
                 "/export 更新（上次改参数或更新版本以来）、/export 全部、/export 30 周末、/export 工作日；/export csv 7 = 旧的 CSV 文件；"
                 "对账用：/export 账本 [时间] = 账本原始记录，/export 成交 [时间] = 交易所的成交记录")
+DAYS_USAGE = ("用法：/days（全部，列最近 31 天）、/days 7（最近 7 天）、/days 11-18 11-28、/days 更新（上次更新起）、/days btc、"
+              "/days btc:15m 30、/days 周末")
+DAYS_LISTED = 31   # /days lists this many days (the latest first); the total is over all of the time named
 DEPOSITS_USAGE = "用法：/deposits（全部）、/deposits 今天、/deposits 昨天、/deposits 7（最近 7 天）、/deposits 11-29、/deposits 11-25 11-29"
 TRANSFERS_SHOWN = 20   # /deposits lists the latest this many one by one (its totals are over all of them)
 TRANSFERS_NOTE = ("数据来自 Polymarket 官方的账户动态，按钱包地址查。每笔下面一行是链上交易哈希，可以在 polygonscan.com 搜。"
@@ -106,11 +109,68 @@ def range_buttons(prefix: str, engine: Engine | None = None) -> list[list[dict]]
     if latest:
         rows.append([{"text": f"上次更新起（{latest[0]['when']} {latest[0]['kind']}）", "callback_data": f"{prefix}update"}])
     rows.append([{"text": "仅看周末", "callback_data": f"{prefix}weekend"}, {"text": "仅看工作日", "callback_data": f"{prefix}weekday"}])
+    if prefix == "rev_":  # the same records day by day
+        rows.append([{"text": "📅 每日盈亏", "callback_data": "day_all"}])
     if prefix == "exp_":  # an audit's files: the records as stored, and the exchange's side of them
         rows.append([{"text": "账本原始记录（对账用）", "callback_data": "exp_raw"},
                      {"text": "交易所成交记录（对账用）", "callback_data": "exp_trades"}])
         rows.append([{"text": "💰 充值提现记录", "callback_data": "exp_transfers"}])
     return rows
+
+
+def market_words(engine: Engine, words: list[str]) -> tuple[set[str], list[str]]:
+    """The markets named (btc, btc:15m, btc15m, eth 1h ...) and the words that name none."""
+    coins, bad = set(), []
+    for a in words:
+        key = mk.parse_market(a) or ""
+        if key and (key in engine.s.coins or mk.coin_of(key) in config.COINS):
+            coins.add(key)
+        else:
+            bad.append(a)
+    return coins, bad
+
+
+def usd(x: float) -> str:
+    return f"{'-' if x < 0 else '+'}${abs(x):,.2f}"
+
+
+def days(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
+    """/days [time] [market ...] [周末|工作日]: each day's P&L, the latest first, the windows by their Beijing start day:
+    settled (won, lost), the volume, the windows still waiting; the total over the time first. As the page's 每日汇总."""
+    now = engine.now()
+    day_type, args = journal.day_args(args)
+    try:
+        span, label, rest = journal.span_args(args, now, engine.update_points())
+    except ValueError as error:
+        return f"{error}。{DAYS_USAGE}"
+    coins, bad = market_words(engine, rest)
+    if bad:
+        return f"看不懂：{' '.join(bad)}。{DAYS_USAGE}"
+    read = read or engine.review_reader()
+    lo, hi = span or (float("-inf"), float("inf"))
+    with journal.quiet_gc():
+        j = journal.journal((q for q in read(lo, hi) if not coins or q["coin"] in coins), now, engine.current_cancel(sorted(coins)),
+                            market_limit=0, day_type=day_type)
+    scope = "、".join(x for x in (" ".join(mk.name_of(c) for c in sorted(coins)), label, DAY_NAMES.get(day_type, "")) if x) or "全部"
+    shown = [d for d in j["by_day"] if d["quoted"] or d["upcoming"] or d["filled"]]
+    if not shown:
+        return Reply(f"📅 每日盈亏（{scope}）：还没有记录", {"inline_keyboard": range_buttons("day_", engine)})
+    t = j["totals"]["range"]
+
+    def settled(x: dict) -> str:
+        n = x["wins"] + x["losses"] + x["evens"]
+        return f"已结算 {n}（赢 {x['wins']} 输 {x['losses']}" + (f" 平 {x['evens']}" if x["evens"] else "") + "）" if n else "未结算"
+
+    lines = [f"📅 每日盈亏（{scope}，北京时间按开场日）",
+             f"合计：{usd(t['pnl'])} · {settled(t)} · 成交 ${t['volume']:,.2f}"
+             + (f" · 待结算 {t['open']} 场（${t['open_cost']:,.2f}）" if t["open"] else ""), ""]
+    for d in shown[:DAYS_LISTED]:
+        lines.append(f"{d['day'][5:]} {d['weekday']}  {usd(d['pnl'])}  {settled(d)}  成交 ${d['volume']:,.2f}"
+                     + (f"  待结算 {d['open']}" if d["open"] else ""))
+    if len(shown) > DAYS_LISTED:
+        lines.append(f"（列了最近 {DAYS_LISTED} 天，共 {len(shown)} 天；更早的加时间看，如 /days 11-01 11-15，或者网页「复盘」的每日汇总）")
+    lines.append("盈亏只算已结算的场次；成交 = 买到的份数 × 买价（没结算的也算）。")
+    return Reply("\n".join(lines), {"inline_keyboard": range_buttons("day_", engine)})
 
 
 def review(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
@@ -123,13 +183,7 @@ def review(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
         span, label, rest = journal.span_args(args, now, engine.update_points())
     except ValueError as error:
         return f"{error}。{REVIEW_USAGE}"
-    coins, bad = set(), []
-    for a in rest:
-        key = mk.parse_market(a) or ""   # btc, btc:15m, btc15m, eth 1h ...
-        if key and (key in engine.s.coins or mk.coin_of(key) in config.COINS):
-            coins.add(key)
-        else:
-            bad.append(a)
+    coins, bad = market_words(engine, rest)
     if bad:
         return f"看不懂：{' '.join(bad)}。{REVIEW_USAGE}"
     read = read or engine.review_reader()
@@ -324,6 +378,11 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
             except ValueError:
                 return "看不懂这个撤单时间"
             return await set_cancel(engine, console, seconds, market)
+        if cmd in ("/days", "/daily"):   # each day's P&L
+            return await asyncio.to_thread(days, engine, args, engine.review_reader())
+        if cmd.startswith("/day_"):   # a time button under 📅 每日盈亏 (or the one under 📈 复盘)
+            key = cmd[5:]
+            return await asyncio.to_thread(days, engine, [RANGE_WORDS.get(key, key)], engine.review_reader())
         if cmd in ("/deposits", "/deposit", "/exp_transfers"):   # the account's deposits and withdrawals
             return await deposits(engine, args if cmd != "/exp_transfers" else [])
         if (cmd == "/export" and args and args[0].strip().lower() in TRADE_WORDS) or cmd == "/exp_trades":
