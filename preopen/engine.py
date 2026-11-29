@@ -447,9 +447,13 @@ class Engine:
     def failures(self, slug: str, level: int) -> int:
         return sum(1 for q in self.quotes_of(slug) if int(q["level"]) == level and q.get("counted"))
 
-    def expiration(self, start: int) -> int:
+    def ms(self, key: str) -> Settings:
+        """The settings a market trades by: its own strategy where it has one (PREOPEN_MARKET_SETTINGS), else the global."""
+        return self.s.for_market(key)
+
+    def expiration(self, start: int, key: str = "") -> int:
         """The stated GTD expiration: the order lives until 60 s before it, i.e. until expiry_s before the start."""
-        return int(start - self.s.expiry_s + GTD_THRESHOLD_S)
+        return int(start - self.ms(key).expiry_s + GTD_THRESHOLD_S)
 
     # ------------------------------------------------------------------ gates
     def hold(self) -> str:
@@ -609,7 +613,7 @@ class Engine:
         any pUSD, or a V2 refusal for the balance or allowance that the allowance did not explain. Granted, it is quoted
         at once (the balance read every 30 s brings the allowance)."""
         allowance = getattr(self.x, "v2_allowance", None)
-        need = self.s.window_usd
+        need = max([self.ms(k).window_usd for k in self.s.coins] or [self.s.window_usd])
         if allowance is not None and allowance >= need:
             self.v2_hold_until = 0.0
             return ""
@@ -764,27 +768,27 @@ class Engine:
         which can be many times the balance); unlimited when 0."""
         return self.s.max_open_usd - self.reserved() if self.s.max_open_usd > 0 else D("Infinity")
 
-    def fit(self, levels: list[int], room: D) -> list[int]:
-        """The levels that fit in `room`, the nearest first (a level's two sides together); a deeper one that does not
-        fit waits for money."""
+    def fit(self, levels: list[int], room: D, key: str = "") -> list[int]:
+        """The levels (of market `key`) that fit in `room`, the nearest first (a level's two sides together); a deeper
+        one that does not fit waits for money."""
         out: list[int] = []
         for i in levels:
-            need = 2 * self.s.levels[i].usd
+            need = 2 * self.ms(key).levels[i].usd
             if need > room:
                 break
             out.append(i)
             room -= need
         return out
 
-    def need_of(self, levels: list[int]) -> D:
-        return sum((2 * self.s.levels[i].usd for i in levels), D(0))
+    def need_of(self, levels: list[int], key: str = "") -> D:
+        return sum((2 * self.ms(key).levels[i].usd for i in levels), D(0))
 
     def short_of(self, listing: mk.Listing, levels: list[int], cap: D) -> str:
         """Why not even the first of these levels fits: "cap" (PREOPEN_MAX_OPEN_USD reached), "balance" (this market's
         room), or "" when it fits."""
-        if not levels or self.fit(levels, min(self.market_room(listing), cap)):
+        if not levels or self.fit(levels, min(self.market_room(listing), cap), listing.coin):
             return ""
-        return "cap" if cap < 2 * self.s.levels[levels[0]].usd else "balance"
+        return "cap" if cap < 2 * self.ms(listing.coin).levels[levels[0]].usd else "balance"
 
     def budget_problem(self, listing: mk.Listing, levels: list[int]) -> str:
         """Why not even the first of these levels fits ("" when it does)."""
@@ -793,7 +797,7 @@ class Engine:
         why = self.short_of(listing, levels, self.cap_room())
         if not why:
             return ""
-        need = 2 * self.s.levels[levels[0]].usd
+        need = 2 * self.ms(listing.coin).levels[levels[0]].usd
         if why == "cap":
             return f"本程序挂单合计到了上限 PREOPEN_MAX_OPEN_USD=${self.s.max_open_usd}（已挂 ${self.reserved():.2f}，再挂一场要 ${need:.2f}）"
         mine, others = self.market_rests(listing.slug), self.unmanaged_usd(listing.condition_id)
@@ -801,14 +805,21 @@ class Engine:
                 + (f"，这一场别的挂单 ${others:.2f}" if others else "") + f"，要 ${need:.2f}（各场分别核对余额，不共用）")
 
     # ------------------------------------------------------------------ discovery
-    def frontier(self, starts: list[int]) -> dict[str, int]:
-        """Each coin's soonest window in range that is not listed yet (what Polymarket lists next)."""
+    def windows_in_range(self, now: float) -> list[tuple[int, str]]:
+        """Every market's windows to quote, (start, market), the soonest first: each on its own length's grid, by its
+        own range, new-order cutoff and weekend rule."""
+        out = [(t, key) for key in self.s.coins for t in mk.window_starts(now, self.ms(key), key)]
+        out.sort(key=lambda w: w[0])   # stable: the markets' order within a start
+        return out
+
+    def frontier(self, now: float) -> dict[str, int]:
+        """Each market's soonest window in range that is not listed yet (what Polymarket lists next)."""
         out = {}
-        for coin in self.s.coins:
-            for t in starts:
-                slug = mk.slug_of(coin, t)
+        for key in self.s.coins:
+            for t in mk.window_starts(now, self.ms(key), key):
+                slug = mk.slug_of(key, t)
                 if slug not in self.listings and slug not in self.skipped:
-                    out[coin] = t
+                    out[key] = t
                     break
         return out
 
@@ -835,8 +846,7 @@ class Engine:
 
     def poll_wait(self) -> float:
         now = self.now()
-        starts = mk.window_starts(now, self.s)
-        for coin, t in self.frontier(starts).items():
+        for coin, t in self.frontier(now).items():
             expected = t - self.lead_of(coin)
             if expected - FAST_BEFORE_S <= now <= expected + FAST_AFTER_S:
                 return self.s.fast_poll_s
@@ -854,9 +864,8 @@ class Engine:
         if now - self.full_scan_at < FULL_SCAN_S:
             return
         self.full_scan_at = now
-        starts = mk.window_starts(now, self.s)
-        self.prune(starts)
-        ask = [mk.slug_of(c, t) for c in self.s.coins for t in starts if self.unlisted(mk.slug_of(c, t), now)]
+        self.prune(now)
+        ask = [mk.slug_of(c, t) for t, c in self.windows_in_range(now) if self.unlisted(mk.slug_of(c, t), now)]
         if ask:
             got = await self.pub.listings(ask)
             found = self.take(ask, got)
@@ -866,8 +875,7 @@ class Engine:
         """Every poll, each coin's next window by the direct path GET /markets/slug/<slug>, which answers within a
         second of the listing (the batched query lags ~88 s, and the crowd with it); then the sweep."""
         now = self.now()
-        starts = mk.window_starts(now, self.s)
-        front = [mk.slug_of(c, t) for c, t in self.frontier(starts).items()]
+        front = [mk.slug_of(c, t) for c, t in self.frontier(now).items()]
         if front:
             got = await self.pub.markets(front)
             found = self.take(front, got)
@@ -915,9 +923,9 @@ class Engine:
             self.enqueue(slug)
         return new
 
-    def prune(self, starts: list[int]) -> None:
+    def prune(self, now: float) -> None:
         """Forget the listings and skips of windows that left the range (their records stay in the ledger)."""
-        first = starts[0] if starts else int(self.now())
+        first = int(now)
         for slug in [s for s, l in self.listings.items() if l.start < first - 3600]:
             del self.listings[slug]
         for slug in [s for s in self.skipped if (mk.parse_slug(s) or ("", 0))[1] < first]:
@@ -944,28 +952,27 @@ class Engine:
         for slug in self.queued | self.placing:  # windows on their way: their share of the cap is spoken for
             if slug in self.listings:
                 listing = self.listings[slug]
-                cap -= self.need_of(self.fit(self.wanted(listing), min(self.market_room(listing), cap)))
+                cap -= self.need_of(self.fit(self.wanted(listing), min(self.market_room(listing), cap), listing.coin), listing.coin)
         short: collections.Counter = collections.Counter()
-        for t in mk.window_starts(self.now(), self.s):
-            for coin in self.s.coins:
-                slug = mk.slug_of(coin, t)
-                if slug not in self.listings or slug in self.queued or slug in self.placing or slug in self.timers:
-                    continue
-                listing = self.listings[slug]
-                wanted = self.wanted(listing)
-                if not wanted:  # every level rests (nearly every window, nearly every sweep): its room is not worked
-                    continue    # out (11-25: more than half of a sweep's 37 ms at 2000 windows x 3 levels)
-                levels = self.fit(wanted, min(self.market_room(listing), cap))
-                if not levels:
-                    short[self.short_of(listing, wanted, cap) or "balance"] += 1
-                    continue
-                cap -= self.need_of(levels)
-                self.enqueue(slug)
+        for t, coin in self.windows_in_range(self.now()):
+            slug = mk.slug_of(coin, t)
+            if slug not in self.listings or slug in self.queued or slug in self.placing or slug in self.timers:
+                continue
+            listing = self.listings[slug]
+            wanted = self.wanted(listing)
+            if not wanted:  # every level rests (nearly every window, nearly every sweep): its room is not worked
+                continue    # out (11-25: more than half of a sweep's 37 ms at 2000 windows x 3 levels)
+            levels = self.fit(wanted, min(self.market_room(listing), cap), coin)
+            if not levels:
+                short[self.short_of(listing, wanted, cap) or "balance"] += 1
+                continue
+            cap -= self.need_of(levels, coin)
+            self.enqueue(slug)
         parts = []
         if short["cap"]:
             parts.append(f"{short['cap']} 场等挂单合计上限 PREOPEN_MAX_OPEN_USD=${self.s.max_open_usd}（开场最近的先挂）")
         if short["balance"]:
-            parts.append(f"{short['balance']} 场余额不够（余额 ${self.balance or 0:.2f}，一场要 ${2 * self.s.first.usd:.2f}；"
+            parts.append(f"{short['balance']} 场余额不够（余额 ${self.balance or 0:.2f}，一场的第一档要 ${2 * self.s.first.usd:.2f} 起；"
                          f"各场分别核对余额，不共用）")
         self.budget_note = "；".join(parts)
 
@@ -995,16 +1002,16 @@ class Engine:
     def wanted(self, listing: mk.Listing) -> list[int]:
         """The levels of a window to quote now: none past the new-order cutoff; not one already live or being
         withdrawn, one at its failures cap, or one refused for good; the deeper ones only near the start."""
-        now = self.now()
-        if now > listing.start - self.s.entry_s or listing.start > now + self.s.ahead_s:
+        now, ms = self.now(), self.ms(listing.coin)
+        if now > listing.start - ms.entry_s or listing.start > now + ms.ahead_s:
             return []
-        if listing.coin not in self.s.coins or (not self.s.weekend and mk.on_weekend(listing.start)):
+        if listing.coin not in self.s.coins or (not ms.weekend and mk.on_weekend(listing.start)):
             return []
         if listing.maker_fee or listing.fee_unknown:  # makers would pay a fee on every fill (or might: not said), the
             return []                                  # pair's 2¢ margin gone; not quoted
         out = []
-        for i, lv in enumerate(self.s.levels):
-            if i and self.s.deep_ahead_s and listing.start - now > self.s.deep_ahead_s:
+        for i, lv in enumerate(ms.levels):
+            if i and ms.deep_ahead_s and listing.start - now > ms.deep_ahead_s:
                 break
             if mk.level_problem(listing, lv.price, lv.shares):
                 continue
@@ -1091,29 +1098,29 @@ class Engine:
         if listing.opened and settle > 0:
             return Hold("市场刚开放：等撮合引擎认它的代币再发第一张单", settle)
         opened_ago = self.now() - listing.opened if listing.opened else None
-        if opened_ago is not None and opened_ago < DEEP_AFTER_OPEN_S and len(self.s.levels) > 1:
+        if opened_ago is not None and opened_ago < DEEP_AFTER_OPEN_S and len(self.ms(listing.coin).levels) > 1:
             if levels[0] != 0:  # the nearest level rests: the deeper ones once the opening's rush is over
                 return Hold(f"深档在市场开放 {DEEP_AFTER_OPEN_S} 秒后再挂（开放那一刻只抢第一档）", DEEP_AFTER_OPEN_S - opened_ago)
             levels = levels[:1]
         # from here to the records' save nothing awaits: the budget check and the reservation are one step (the seven
         # coins' fresh listings open together and must not all pass against the same reservation)
-        fitting = self.fit(levels, min(self.market_room(listing), self.cap_room()))
+        fitting = self.fit(levels, min(self.market_room(listing), self.cap_room()), listing.coin)
         if not fitting:
             return Hold(self.budget_problem(listing, levels), None)
         if len(fitting) < len(levels):
             LOG.info("%s 余额只放得下前 %d 档（共要挂 %d 档）", slug, len(fitting), len(levels))
         levels = fitting
-        now = self.now()
-        if now > listing.start - self.s.entry_s:
+        now, ms = self.now(), self.ms(listing.coin)
+        if now > listing.start - ms.entry_s:
             return None
         quotes, specs = [], []
         for i in levels:
-            lv = self.s.levels[i]
+            lv = ms.levels[i]
             prev = self.current(slug, i)
             attempt = int(prev["attempt"]) + 1 if prev else 0
             q = {
                 "key": quote_key(slug, i, attempt), "slug": slug, "coin": listing.coin, "start": listing.start, "level": i,
-                "attempt": attempt, "price": str(lv.price), "shares": str(lv.shares), "expiration": self.expiration(listing.start),
+                "attempt": attempt, "price": str(lv.price), "shares": str(lv.shares), "expiration": self.expiration(listing.start, listing.coin),
                 "condition_id": listing.condition_id, "market_id": listing.market_id, "neg_risk": listing.neg_risk,
                 "version": listing.version, "listed": listing.created, "seen": listing.seen, "created": now, "phase": "active", "reason": "",
                 "orders": {side: {"asset": listing.asset(side), "state": "placing", "id": "", "hash": "", "salt": 0,
@@ -1192,7 +1199,7 @@ class Engine:
                         self.problem(f"{mk.window_name(listing.coin, listing.start)} 连续 {tries} 次 invalid token id："
                                      f"重新读一遍这一场的市场信息再挂", key="token-refresh")
                 if r.code == "not_enough_balance" and listing.version == "v2" and \
-                        not (getattr(self.x, "v2_allowance", None) or 0) >= self.s.window_usd:
+                        not (getattr(self.x, "v2_allowance", None) or 0) >= self.ms(listing.coin).window_usd:
                     # a V2 market refused while ExchangeV3's allowance is not known granted: the V2 approval, most likely
                     # (11-22: the CTF approvals do not cover V2). Only the V2 markets wait; the others go on
                     self.v2_hold_until = max(self.v2_hold_until, self.now() + V2_HOLD_S)  # the allowances read afresh
@@ -1333,7 +1340,7 @@ class Engine:
         sweep: dict[str, dict] = {}
         exclusive = self.s.key_exclusive
         for q in self.open_quotes():
-            at_cancel = now >= q["start"] - self.s.cancel_s
+            at_cancel = now >= q["start"] - self.ms(q["coin"]).cancel_s
             if q["phase"] == "active":
                 if at_cancel:
                     self.close(q, "到点撤单", free=True)
@@ -1360,7 +1367,8 @@ class Engine:
             for cid, (slug, start) in list(self.attempted.items()):  # a market an order was sent to, record or not
                 if now >= start:
                     del self.attempted[cid]
-                elif now >= start - self.s.cancel_s and not any(p.get("swept") for p in self.quotes_of(slug)):
+                elif now >= start - self.ms((mk.parse_slug(slug) or ("", 0))[0]).cancel_s \
+                        and not any(p.get("swept") for p in self.quotes_of(slug)):
                     sweep.setdefault(cid, {"slug": slug, "condition_id": cid})
         else:
             self.attempted.clear()
@@ -1512,7 +1520,7 @@ class Engine:
                 continue
             q = self.ledger.rows[ref[0]]
             o = q["orders"][ref[1]]
-            late = now >= q["start"] - self.s.cancel_s
+            late = now >= q["start"] - self.ms(q["coin"]).cancel_s
             said = r.not_canceled.get(oid)
             if o["state"] == "open" and said is not None and not off_book(said):
                 # not cancelled, and not said to be off the book: it may well rest. It stays open: cancelled again soon,
@@ -1534,7 +1542,7 @@ class Engine:
                     self.learn_id_is_hash(oid == o.get("hash"))
                 else:  # asked again (past the cancel time every SWEEP_EVERY_S; before it backing off to the cancel time)
                     tries = int(o.get("hash_tries") or 0) + 1
-                    cancel_at = q["start"] - self.s.cancel_s
+                    cancel_at = q["start"] - self.ms(q["coin"]).cancel_s
                     wait = SWEEP_EVERY_S if late else min(RETRY_MAX_S, SWEEP_EVERY_S * 2 ** (tries - 1))
                     o.update(hash_tries=tries, retry=now + wait if late else min(now + wait, max(cancel_at, now + SWEEP_EVERY_S)),
                              lookup_at=0, cancel_note=r.not_canceled.get(oid, ""), hash_answered=now)
@@ -1552,7 +1560,7 @@ class Engine:
         before it with a doubling backoff that never reaches past the cancel time."""
         for q, side in due:
             o = q["orders"][side]
-            cancel_at = q["start"] - self.s.cancel_s
+            cancel_at = q["start"] - self.ms(q["coin"]).cancel_s
             if now >= cancel_at:
                 o["retry"] = now + max(SPRINT_S, min(wait, 10.0))
             else:
@@ -1729,7 +1737,7 @@ class Engine:
             o.update(id=h)
             self.by_id[h] = (q["key"], side)
             self.learn_id_is_hash(True)
-            self.note_fill(q, side, got, at=float(q["start"]) - self.s.expiry_s)  # at the latest: when it expired
+            self.note_fill(q, side, got, at=float(q["start"]) - self.ms(q["coin"]).expiry_s)  # at the latest: when it expired
             o.update(state="final", final_at=now, by_trades=True, note="状态不明，到期后按成交记录核实：有成交")
         elif self.id_is_hash:
             o.update(state="not_found", by_trades=True, note="状态不明，到期后按成交记录核实：没有成交")
@@ -1781,7 +1789,7 @@ class Engine:
             # elsewhere: the other side was withdrawn, and three such windows in a minute paused the bot (11-25 16:31:
             # BTC, ETH and SOL bought 29.99, 29.98 and 29.98 of 30 within 52 seconds).
             pass
-        elif q["phase"] == "active" and row.matched < row.size and self.now() < q["start"] - self.s.cancel_s:
+        elif q["phase"] == "active" and row.matched < row.size and self.now() < q["start"] - self.ms(q["coin"]).cancel_s:
             state = row.state
             if state == "CANCELED_NOT_ENOUGH_BALANCE":  # fills elsewhere took the balance below this market's orders
                 self.close(q, f"{mk.SIDES_CN[side]}方挂单因余额不足被交易所撤掉", free=True, save=False)
@@ -2028,7 +2036,7 @@ class Engine:
                 q["pnl"] = 0.0
                 self.save(q)
                 continue
-            if now < q["start"] + mk.PERIOD_S + SETTLE_AFTER_S or now < float(q.get("result_retry") or 0):
+            if now < q["start"] + mk.period_of(q["coin"]) + SETTLE_AFTER_S or now < float(q.get("result_retry") or 0):
                 continue
             if not q.get("fills_logged") and int(q.get("fill_log_tries") or 0) < FILL_LOG_TRIES:
                 if not await self.log_fill_times(q, logs):
@@ -2047,11 +2055,11 @@ class Engine:
             win = results[slug]
             if win is None:
                 q["result_retry"] = now + RESULT_RETRY_S
-                if now >= q["start"] + mk.PERIOD_S + RESULT_LATE_S and now >= float(q.get("late_said") or 0) + RESULT_LATE_S:
+                if now >= q["start"] + mk.period_of(q["coin"]) + RESULT_LATE_S and now >= float(q.get("late_said") or 0) + RESULT_LATE_S:
                     # a result is only a 1/0 or a 50/50 resolution: anything else (the last trades' prices while the
                     # resolution is pending) is waited out, and a wait this long is said (audit 11-28), not settled on
                     q["late_said"] = now
-                    self.problem(f"{mk.window_name(q['coin'], q['start'])} 结束 {mk.span(now - q['start'] - mk.PERIOD_S)}了还没有结算结果"
+                    self.problem(f"{mk.window_name(q['coin'], q['start'])} 结束 {mk.span(now - q['start'] - mk.period_of(q['coin']))}了还没有结算结果"
                                  f"（Gamma 的价格 {prices.get(slug) or '读不到'}），它的持仓还算在风控里；请到 Polymarket 核对这一场",
                                  key="result-late")
                 self.save(q)
@@ -2121,19 +2129,19 @@ class Engine:
     # ------------------------------------------------------------------ takeover
     def matches_settings(self, q: dict) -> str:
         """Why a resting record no longer fits the settings ("" when it does)."""
-        level = int(q["level"])
+        level, ms = int(q["level"]), self.ms(q["coin"])
         if q["coin"] not in self.s.coins:
-            return "设置不同（不再挂这个币）"
-        if level >= len(self.s.levels):
+            return "设置不同（不再挂这个市场）"
+        if level >= len(ms.levels):
             return "设置不同（档位减少）"
-        lv = self.s.levels[level]
+        lv = ms.levels[level]
         if dnum(q["price"]) != lv.price or dnum(q["shares"]) != lv.shares:
             return "设置不同（价格或份数）"
-        if int(q["expiration"]) != self.expiration(q["start"]):
+        if int(q["expiration"]) != self.expiration(q["start"], q["coin"]):
             return "设置不同（到期时间）"
-        if q["start"] > self.now() + self.s.ahead_s:
+        if q["start"] > self.now() + ms.ahead_s:
             return "设置不同（超出提前范围）"
-        if not self.s.weekend and mk.on_weekend(q["start"]):
+        if not ms.weekend and mk.on_weekend(q["start"]):
             return "设置不同（周末不挂）"
         return ""
 
@@ -2636,12 +2644,12 @@ class Engine:
                  asyncio.create_task(self.account_loop(), name="account"),
                  asyncio.create_task(self.settle_loop(), name="settle")]
         tasks += [asyncio.create_task(self.worker(), name=f"worker{i}") for i in range(self.s.workers)]
-        self.notify(f"预挂机器人启动：{self.s.mode()}，{len(self.s.coins)} 个币种，接管 {kept} 场" + (f"，{changed} 场设置不同将重报" if changed else ""))
+        self.notify(f"预挂机器人启动：{self.s.mode()}，{len(self.s.coins)} 个市场，接管 {kept} 场" + (f"，{changed} 场设置不同将重报" if changed else ""))
         try:
             await self.stop.wait()
         finally:
             resting = await self.wind_down(tasks)
-            self.notify(f"预挂机器人已停止：{resting} 张挂单留在簿上（各自在开场前 {self.s.expiry_s} 秒到期，重启后接管）"
+            self.notify(f"预挂机器人已停止：{resting} 张挂单留在簿上（各自按设置在开场前到期，重启后接管）"
                         if resting and not self.s.cancel_on_exit else f"预挂机器人已停止" + (f"，还可能挂着 {resting} 张" if resting else ""))
 
     # ------------------------------------------------------------------ reports
@@ -2652,8 +2660,8 @@ class Engine:
         held = self.hold()
         counts: collections.Counter = collections.Counter()
         stopped: collections.Counter = collections.Counter()
-        for t in mk.window_starts(now, self.s):
-            for coin in self.s.coins:
+        for t, coin in self.windows_in_range(now):
+            if True:  # (the body as it was, a market's windows within each start)
                 slug = mk.slug_of(coin, t)
                 listing = self.listings.get(slug)
                 if listing is None:
@@ -2691,8 +2699,9 @@ class Engine:
         if listing.fee_unknown:
             return "没说挂单收不收手续费"
         reasons = []
-        for i, lv in enumerate(self.s.levels):
-            if i and self.s.deep_ahead_s and listing.start - self.now() > self.s.deep_ahead_s:
+        ms = self.ms(listing.coin)
+        for i, lv in enumerate(ms.levels):
+            if i and ms.deep_ahead_s and listing.start - self.now() > ms.deep_ahead_s:
                 break
             if problem := mk.level_problem(listing, lv.price, lv.shares):
                 reasons.append(problem)
@@ -2720,7 +2729,7 @@ class Engine:
         for q in self.ledger.rows.values():
             if q["phase"] not in ("closed", "settled") or q.get("manual") or q.get("reason") == "网页手动撤单":
                 continue
-            if not (q.get("permanent") or q.get("counted")) or now > q["start"] - self.s.entry_s:
+            if not (q.get("permanent") or q.get("counted")) or now > q["start"] - self.ms(q["coin"]).entry_s:
                 continue
             orders = q["orders"].values()
             if any(dnum(o.get("filled")) > 0 for o in orders):
@@ -2743,8 +2752,9 @@ class Engine:
     def twins(self) -> int:
         """Open orders on the account the bot did not place yet quotes like it (its prices, sizes and markets): another
         copy of the bot on the same account, doubling the orders and the rate."""
-        prices = {lv.price for lv in self.s.levels}
-        sizes = {lv.shares for lv in self.s.levels}
+        levels = [lv for key in {*self.s.coins, ""} for lv in self.ms(key).levels]
+        prices = {lv.price for lv in levels}
+        sizes = {lv.shares for lv in levels}
         tokens = {t for listing in self.listings.values() for t in (listing.up, listing.down)}
         return sum(1 for r in self.unmanaged if r.side == "BUY" and r.asset in tokens and r.price in prices and r.size in sizes)
 
@@ -2814,7 +2824,7 @@ class Engine:
                 if o["state"] == "unknown":
                     out.append({"what": "状态不明的单", "window": mk.window_name(q["coin"], q["start"]), "side": mk.SIDES_CN[side],
                                 "since": mk.span(now - float(o.get("sent") or now)), "note": o.get("note") or o.get("error") or ""})
-            if q["phase"] == "closing" and now > q["start"] - self.s.cancel_s + 60 and now < q["start"]:
+            if q["phase"] == "closing" and now > q["start"] - self.ms(q["coin"]).cancel_s + 60 and now < q["start"]:
                 out.append({"what": "撤单还没确认", "window": mk.window_name(q["coin"], q["start"]), "side": "",
                             "since": mk.span(now - float(q.get("closing_at") or now)), "note": q.get("reason") or ""})
         return out[:30]
@@ -2831,8 +2841,7 @@ class Engine:
 
         def f(value: Any) -> float:
             return float(dnum(value))
-        starts = mk.window_starts(now, self.s)
-        front = self.frontier(starts)
+        front = self.frontier(now)
         listed_until = max((l.start for l in self.listings.values()), default=0)
         coming = self.next_listing(front)
         rate = self.x.rate_status() if hasattr(self.x, "rate_status") else None
@@ -2858,6 +2867,8 @@ class Engine:
         return {
             "now": now, "now_text": mk.hms(now), "mode": self.s.mode(), "live": bool(self.x.live), "paused": self.paused,
             "coins": [mk.name_of(x) for x in self.s.coins], "levels": self.s.levels_text(), "window_usd": float(self.s.window_usd),
+            "own": [{"market": mk.name_of(k), "text": self.own_text(k)} for k in self.s.coins if k in self.s.per_market],
+            "markets": [{"key": k, "name": mk.name_of(k)} for k in self.s.coins],
             "settings": {"ahead_min": self.s.ahead_s // 60, "cancel_s": self.s.cancel_s, "expiry_s": self.s.expiry_s,
                          "entry_s": self.s.entry_s, "weekend": self.s.weekend, "max_open": float(self.s.max_open_usd)},
             "reserved": float(self.reserved()), "balance": float(self.balance) if self.balance is not None else None,
@@ -2889,19 +2900,37 @@ class Engine:
             "errors": [{"when": mk.hms(ts), "text": text[:300]} for ts, text in list(self.errors)[-10:]][::-1],
         }
 
+    def current_cancel(self, keys: Any = None) -> int | None:
+        """The cancel time a review of these markets (all that are quoted, when none is named) replays against: theirs
+        when they share one, None when they differ (no single setting to compare with, or to change)."""
+        times = {self.ms(k).cancel_s for k in (keys or self.s.coins)}
+        return times.pop() if len(times) == 1 else (self.s.cancel_s if not times else None)
+
+    def own_text(self, key: str) -> str:
+        """A market's own strategy, as the operator reads it (what differs from the global settings shown above)."""
+        m, g = self.ms(key), self.s
+        parts = [f"每边 {m.levels_text()}" if m.levels != g.levels else "",
+                 f"开场前 {m.ahead_s // 60} 分钟内" if m.ahead_s != g.ahead_s else "",
+                 f"深档开场前 {m.deep_ahead_s // 60} 分钟内" if m.deep_ahead_s != g.deep_ahead_s else "",
+                 f"开场前 {m.cancel_s} 秒撤单" if m.cancel_s != g.cancel_s else "",
+                 f"{m.expiry_s} 秒到期" if m.expiry_s != g.expiry_s else "",
+                 f"{m.entry_s} 秒内不新挂" if m.entry_s != g.entry_s else "",
+                 ("周末也挂" if m.weekend else "周末不挂") if m.weekend != g.weekend else ""]
+        return "，".join(x for x in parts if x) or "和全局一样"
+
     def status_text(self) -> str:
         c = self.counts()
         t = self.today()
         now = self.now()
-        starts = mk.window_starts(now, self.s)
-        front = self.frontier(starts)
+        front = self.frontier(now)
         listed_until = max((l.start for l in self.listings.values()), default=0)
         lines = [
-            f"📌 Polymarket 5 分钟涨跌预挂 · {self.s.mode()}" + (f" · ⏸ 已暂停（{self.pause_text()}）" if self.paused else ""),
-            f"币种：{' '.join(mk.name_of(x) for x in self.s.coins) or '无'}",
+            f"📌 Polymarket 涨跌预挂 · {self.s.mode()}" + (f" · ⏸ 已暂停（{self.pause_text()}）" if self.paused else ""),
+            f"市场：{' '.join(mk.name_of(x) for x in self.s.coins) or '无'}",
             f"每边：{self.s.levels_text()}（post-only GTD）；每场占用 ${self.s.window_usd:.2f}（各场分别核对余额，不共用）",
             f"时间：开场前 {self.s.ahead_s // 60} 分钟内的场次；开场前 {self.s.cancel_s} 秒撤单，{self.s.expiry_s} 秒到期，"
             f"{self.s.entry_s} 秒内不新挂" + ("" if self.s.weekend else "；周末不挂"),
+            *(f"单独设置：{mk.name_of(k)} {self.own_text(k)}" for k in self.s.coins if k in self.s.per_market),
             f"挂着：{c['windows']} 场 {c['resting']} 张单，合计 ${self.reserved():.2f}"
             + (f"（上限 ${self.s.max_open_usd}）" if self.s.max_open_usd else "")
             + (f"；余额 ${self.balance:.2f}" if self.balance is not None else "；余额未读到"),
@@ -3015,7 +3044,7 @@ class Engine:
             lines.append("⛔ 余额：还没读到")
         elif now - self.balance_at > BALANCE_STALE_S:
             lines.append(f"⚠️ 余额：${self.balance:.2f}，但 {now - self.balance_at:.0f} 秒没读到新的（读余额一直失败）")
-        elif self.balance < self.s.window_usd:
+        elif self.balance < self.s.window_usd:   # the global strategy's window (a market of its own is said apart)
             lines.append(f"⚠️ 余额：${self.balance:.2f}，不够一场（每场 ${self.s.window_usd:.2f}）")
         else:
             lines.append(f"✅ 余额：${self.balance:.2f}（{now - self.balance_at:.0f} 秒前读到），每场 ${self.s.window_usd:.2f}，"
@@ -3069,7 +3098,7 @@ class Engine:
             lines.append(f"⚠️ 成交未核实：最近两天 {len(doubt)} 场（" + "、".join(mk.window_name(q["coin"], q["start"]) for q in doubt[-3:])
                          + "），按已知的记；结算时读得到成交记录的会自动核实，核实不了的请到 Polymarket 核对（更早的在复盘里列着）")
         late = [q for q in self.ledger.rows.values() if q["phase"] == "closed" and not q.get("foreign")
-                and now >= q["start"] + mk.PERIOD_S + RESULT_LATE_S]
+                and now >= q["start"] + mk.period_of(q["coin"]) + RESULT_LATE_S]
         if late:
             lines.append(f"⚠️ 结算：{len(late)} 场结束 {RESULT_LATE_S // 3600} 小时以上还没有结算结果（最早 "
                          f"{mk.window_name(min(late, key=lambda q: q['start'])['coin'], min(q['start'] for q in late))}），"
@@ -3098,7 +3127,7 @@ class Engine:
                 line += f"；最近 1 小时被限流（429）{rs['limited_hour']} 次：" + refusals.rate_note(rs)
             lines.append(line)
         listed_until = max((l.start for l in self.listings.values()), default=0)
-        front = self.frontier(mk.window_starts(now, self.s))
+        front = self.frontier(now)
         lines.append(("✅" if listed_until else "⚠️") + " 发现市场："
                      + (f"已发布到 {mk.hm(listed_until)}；" if listed_until else "还没找到；")
                      + self.coming_text(front) + f"（发布提前量 {self.lead_text()}）")

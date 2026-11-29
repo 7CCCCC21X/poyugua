@@ -275,7 +275,7 @@ class UpdateSpanTest(unittest.IsolatedAsyncioTestCase):
 
     def test_the_span_since_an_update_and_since_a_moment(self):
         now = T0 + 6 * 3600
-        ups = [{"at": now - 3600, "kind": "改参数", "text": "网页：挂哪些币", "when": mk.hm(now - 3600)},
+        ups = [{"at": now - 3600, "kind": "改参数", "text": "网页：挂哪些市场", "when": mk.hm(now - 3600)},
                {"at": now - 86400, "kind": "版本更新", "text": "吃满的单按成交算", "when": mk.hm(now - 86400)}]
         span, info = journal.span_from("update", "", "", now, ups)
         self.assertEqual(span, (now - 3600, float("inf")))
@@ -311,7 +311,7 @@ class UpdateSpanTest(unittest.IsolatedAsyncioTestCase):
             clock.advance(120)
             points = e2.update_points()
             self.assertEqual([(p["kind"], p["text"]) for p in points],
-                             [("改参数", "网页：每边份数、挂哪些币"), ("版本更新", "第二版"), ("版本更新", "第一版")])
+                             [("改参数", "网页：每边份数、挂哪些市场"), ("版本更新", "第二版"), ("版本更新", "第一版")])
             e3, *_ = make_engine(ledger=e.ledger, clock=clock)   # a restart on the same version: nothing new
             self.assertEqual(e3.version_log, e2.version_log)
         e4, *_ = make_engine()   # the versions the list names for later than now have not happened yet
@@ -332,7 +332,7 @@ class UpdateSpanTest(unittest.IsolatedAsyncioTestCase):
         d = await c.review({"range": "update"})
         self.assertEqual(d["span"]["label"], f"上次更新（{mk.hm(changed)} 改参数）以来")
         self.assertEqual((d["totals"]["range"]["quoted"], d["model"]["total"]["windows"]), (10, 10))   # windows 20 to 29
-        self.assertEqual((d["span"]["updates"][0]["kind"], d["span"]["updates"][0]["text"]), ("改参数", "网页：挂哪些币"))
+        self.assertEqual((d["span"]["updates"][0]["kind"], d["span"]["updates"][0]["text"]), ("改参数", "网页：挂哪些市场"))
         since = await c.review({"range": "since", "from": d["span"]["updates"][0]["from"]})
         self.assertEqual((since["totals"]["range"]["quoted"], since["span"]["label"]), (10, f"{mk.hm(changed)} 以来"))
         name, data = await c.xlsx({"range": "update"})

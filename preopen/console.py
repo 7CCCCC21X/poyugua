@@ -10,6 +10,7 @@ PREOPEN_KEY_EXCLUSIVE=on every open order of the API key).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from pathlib import Path
@@ -52,7 +53,30 @@ class Console:
             items.append({"name": name, "label": label, "help": help_text, "form": form, "value": now.get(name, ""),
                           "source": source, "env_value": env_values.get(name, ""), "saved": self.overrides.get(name)})
         return {"items": items, "live": bool(self.engine.s.live), "has_key": bool(self.env.get("POLY_PRIVATE_KEY", "").strip()),
-                "overrides": len(self.overrides)}
+                "overrides": len(self.overrides), "markets": self.markets_view()}
+
+    def markets_view(self) -> list[dict[str, Any]]:
+        """Every market the page offers (each coin's 5-minute, 15-minute and hourly market, and any other quoted): on or
+        not, its own values (PREOPEN_MARKET_SETTINGS) and the values it trades by."""
+        s = self.engine.s
+        keys = [k for k, _ in config.CONTROL_FORMS["PREOPEN_MARKETS"]["options"]]
+        keys += [k for k in [*s.coins, *s.market_settings] if k not in keys]
+        out = []
+        for key in keys:
+            values = config.current_values(s.for_market(key))
+            out.append({"key": key, "label": mk.name_of(key), "kind": mk.kind_of(key), "on": key in s.coins,
+                        "own": dict(s.market_settings.get(key, {})), "values": {k: values[k] for k in config.MARKET_KEYS}})
+        return out
+
+    def cancel_target(self, coins: list[str]) -> str | None:
+        """What the review's 改成开场前 X 秒撤单 changes: one market chosen, its own cancel time; none chosen, the global one
+        (when no quoted market has a cancel time of its own); else nothing (several markets, no single setting)."""
+        if len(coins) == 1:
+            return coins[0]
+        if coins:
+            return None
+        own = [k for k in self.engine.s.coins if "PREOPEN_CANCEL_SECONDS" in self.engine.s.market_settings.get(k, {})]
+        return None if own else ""
 
     async def orders(self, tab: str, coin: str, limit: int = 300) -> dict[str, Any]:
         """The order list: the open tab from the working set; the others with the archive, read in a thread."""
@@ -83,7 +107,8 @@ class Console:
     def coins(self, query: dict[str, str] | None) -> list[str]:
         """The coin filter: coins=btc,eth (none or unknown ones: every coin). The seven, and any other coin traded."""
         known = set(config.COINS) | set(self.engine.s.coins)
-        return sorted({c for c in str((query or {}).get("coins") or "").lower().replace("，", ",").split(",") if c in known})
+        words = str((query or {}).get("coins") or "").lower().replace("，", ",").split(",")
+        return sorted({k for k in (mk.parse_market(w) for w in words if w.strip()) if k and (k in known or mk.coin_of(k) in config.COINS)})
 
     async def cards(self, read: Callable[..., Any]) -> dict[str, dict[str, Any]]:
         """The cards' raw totals: the days before today kept (CARDS_CACHE_S, a new day, a grown archive), today's added
@@ -140,7 +165,8 @@ class Console:
         hit = self._reviews.get(key)
         if hit and time.monotonic() - hit[0] < REVIEW_CACHE_S:
             return hit[1]
-        now, cancel_s = self.engine.now(), self.engine.s.cancel_s
+        now, cancel_s = self.engine.now(), self.engine.current_cancel(coins)
+        target = self.cancel_target(coins)
         log = list(self.engine.settings_log)
         lo, hi = span or (float("-inf"), float("inf"))
         cards = await self.cards(self.engine.review_reader())
@@ -149,7 +175,8 @@ class Console:
             out = journal.journal(read(lo, hi), now, cancel_s, span, coins or None, cards=cards,
                                   market_limit=journal.MARKETS_SHOWN, market_sort=how, day_type=day)
             out.update(span=info, sort=how, market_more=max(0, out["market_count"] - journal.MARKETS_SHOWN),
-                       changes=journal.change_effects(read, now, log, coins or None, day_type=day))
+                       changes=journal.change_effects(read, now, log, coins or None, day_type=day),
+                       apply_to=target, apply_name=mk.name_of(target) if target else "")
             return out
         return await self.computed(key, work)
 
@@ -190,7 +217,7 @@ class Console:
         """A CSV of the windows in the filter, named after it (the quotes and the fills: all of them, the latest first)."""
         span, label, coins = self.label(query)
         day = self.day_type(query)
-        now, cancel_s = self.engine.now(), self.engine.s.cancel_s
+        now, cancel_s = self.engine.now(), self.engine.current_cancel(coins)
         tag = "".join(ch for ch in label if ch.isalnum() or ch in "-_")
         lo, hi = span or (float("-inf"), float("inf"))
 
@@ -210,18 +237,20 @@ class Console:
             return f"preopen-cancel-review-{tag}.csv", journal.cancel_csv(review["cancel"])
         return await self.computed(("csv", kind, label, span, tuple(coins)), work)
 
-    async def set_cancel(self, seconds: int, via: str = "网页") -> tuple[bool, str]:
+    async def set_cancel(self, seconds: int, via: str = "网页", market: str = "") -> tuple[bool, str]:
         """The review's recommendation applied (the page's button, Telegram's): the cancel time with the times tied to
         it, checked and saved together: no new order within 60 s more than it, and the orders' own expiry close behind
         it (5 s after it where the rules allow), so an order whose cancel fails still dies soon after. A changed expiry
         re-places the resting orders (about a minute)."""
-        s = self.engine.s
+        s = self.engine.ms(market) if market else self.engine.s
         entry = max(s.entry_s, seconds + 60)
         expiry = max(0, min(seconds - 5, entry - 150))
+        whose = f"{mk.name_of(market)} " if market else ""
         if (s.cancel_s, s.entry_s, s.expiry_s) == (seconds, entry, expiry):
-            return True, f"已经是开场前 {journal.secs_label(seconds)}撤单了"
-        ok, text = await self.change_many({"PREOPEN_CANCEL_SECONDS": str(seconds), "PREOPEN_ENTRY_SECONDS": str(entry),
-                                           "PREOPEN_EXPIRY_SECONDS": str(expiry)}, f"开场前 {journal.secs_label(seconds)}撤单", via)
+            return True, f"{whose}已经是开场前 {journal.secs_label(seconds)}撤单了"
+        values = {"PREOPEN_CANCEL_SECONDS": str(seconds), "PREOPEN_ENTRY_SECONDS": str(entry), "PREOPEN_EXPIRY_SECONDS": str(expiry)}
+        what = f"{whose}开场前 {journal.secs_label(seconds)}撤单"
+        ok, text = await (self.change_market(market, values, what, via) if market else self.change_many(values, what, via))
         if not ok:
             return False, text
         notes = [f"距开场不足 {journal.secs_label(entry)}不再新挂"] if entry != s.entry_s else []
@@ -230,7 +259,7 @@ class Console:
         if self.engine.hedges_kept:
             notes.append(f"{self.engine.hedges_kept} 场有成交，另一边留着配对（到撤单时间照常撤）")
         self._reviews.clear()
-        return True, f"✅ 已改成开场前 {journal.secs_label(seconds)}撤单" + (f"；{'；'.join(notes)}" if notes else "") + "。立即生效"
+        return True, f"✅ {whose}已改成开场前 {journal.secs_label(seconds)}撤单" + (f"；{'；'.join(notes)}" if notes else "") + "。立即生效"
 
     # ------------------------------------------------------------------ writes
     def notify(self, text: str) -> None:
@@ -242,7 +271,18 @@ class Console:
                 LOG.warning("通知失败：%s", error)
 
     async def change(self, body: dict[str, Any]) -> tuple[bool, str]:
-        """{"name": X, "value": V} saves X=V; {"reset": X} returns X to the environment; {"reset_all": true} clears all."""
+        """{"name": X, "value": V} saves X=V; {"reset": X} returns X to the environment; {"reset_all": true} clears all.
+        With "market": that market's own value of X ({"market": M, "name": X, "value": V}), back to the global one
+        ({"market": M, "reset": X}), or all of its own back ({"market": M, "reset_market": true})."""
+        if body.get("market"):
+            market, name = str(body["market"]), str(body.get("name") or body.get("reset") or "")
+            label = next((lb for n, lb, _ in config.CONTROL_KEYS if n == name), name)
+            if body.get("reset_market"):
+                return await self.change_market(market, None, f"{mk.name_of(market)} 全部跟随全局设置", "网页", reset_all=True)
+            if body.get("reset"):
+                return await self.change_market(market, None, f"{mk.name_of(market)} 的{label}跟随全局", "网页", reset=[name])
+            value = str(body.get("value") if body.get("value") is not None else "").strip()
+            return await self.change_market(market, {name: value}, f"{mk.name_of(market)} 的{label}={value or '（空）'}", "网页")
         trial = dict(self.overrides)
         if body.get("reset_all"):
             what = "全部恢复环境变量"
@@ -268,7 +308,7 @@ class Console:
         old = self.engine.s
         before = config.current_values(old)
         after = config.current_values(new)
-        diff = [f"{k} {before[k] or '（空）'} → {after[k] or '（空）'}" for k in after if before.get(k) != after.get(k)]
+        diff = [f"{k} {before[k] or '（空）'} → {after[k] or '（空）'}" for k in after if before.get(k) != after.get(k) and k != "PREOPEN_MARKET_SETTINGS"]
         previous = self.overrides
         config.save_overrides(self.path, trial)
         self.overrides = trial
@@ -287,6 +327,25 @@ class Console:
         self.notify("🛠 网页改了设置：" + text)
         return True, text
 
+    async def change_market(self, market: str, values: dict[str, str] | None, what: str, via: str = "网页",
+                            reset: list[str] | None = None, reset_all: bool = False) -> tuple[bool, str]:
+        """A market's own values (PREOPEN_MARKET_SETTINGS) set or returned to the global ones, checked and applied like
+        any setting: the market's values over the global ones must pass the same rules."""
+        key = mk.parse_market(market) or ""
+        if not key or any(k not in config.MARKET_KEYS for k in [*(values or {}), *(reset or [])]):
+            return False, "这个市场或这项设置不能单独设置"
+        own = {k: dict(v) for k, v in self.engine.s.market_settings.items()}
+        mine = {} if reset_all else dict(own.get(key, {}))
+        for k in reset or []:
+            mine.pop(k, None)
+        mine.update({k: str(v).strip() for k, v in (values or {}).items()})
+        if mine:
+            own[key] = mine
+        else:
+            own.pop(key, None)
+        return await self.change_many({"PREOPEN_MARKET_SETTINGS": json.dumps(own, ensure_ascii=False, sort_keys=True) if own else ""},
+                                      what, via)
+
     async def change_many(self, values: dict[str, str], what: str, via: str = "Telegram") -> tuple[bool, str]:
         """Several settings at once, checked together (the rules tie the cancel, expiry and no-new-order times: one at
         a time could pass through a combination they refuse), saved and applied in one step."""
@@ -298,7 +357,7 @@ class Console:
         except ConfigError as error:
             return False, f"没保存：{error}"
         before, after = config.current_values(self.engine.s), config.current_values(new)
-        diff = [f"{k} {before[k] or '（空）'} → {after[k] or '（空）'}" for k in after if before.get(k) != after.get(k)]
+        diff = [f"{k} {before[k] or '（空）'} → {after[k] or '（空）'}" for k in after if before.get(k) != after.get(k) and k != "PREOPEN_MARKET_SETTINGS"]
         config.save_overrides(self.path, trial)
         self.overrides = trial
         withdrawn = self.engine.apply_settings(new, via=f"{via}：{what}")
@@ -362,7 +421,7 @@ class Console:
                 seconds = int(body.get("seconds"))
             except (TypeError, ValueError):
                 raise ValueError("撤单秒数不对") from None
-            ok, text = await self.set_cancel(seconds, "网页复盘")
+            ok, text = await self.set_cancel(seconds, "网页复盘", str(body.get("market") or ""))
             if not ok:
                 raise ValueError(text)
             return text

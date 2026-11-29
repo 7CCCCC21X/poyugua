@@ -78,7 +78,8 @@ def acquire_lock(ledger_path: str):
 
 
 REVIEW_USAGE = ("用法：/review（全部）、/review 今天、/review 昨天、/review 7（最近 7 天）、/review 11-20（那一天）、"
-                "/review 11-18 11-20（这几天）、/review 更新（上次改参数或更新版本以来）、/review btc、/review btc eth 3；"
+                "/review 11-18 11-20（这几天）、/review 更新（上次改参数或更新版本以来）、/review btc、/review btc eth 3、"
+                "/review btc:15m（BTC 15 分钟；btc:1h = 1 小时）；"
                 "加「周末」或「工作日」只看那几天：/review 周末、/review 30 周末、/review 更新 工作日")
 EXPORT_USAGE = ("用法：/export（点按钮选时间）、/export 今天、/export 昨天、/export 7（最近 7 天）、/export 11-20、/export 11-18 11-20、"
                 "/export 更新（上次改参数或更新版本以来）、/export 全部、/export 30 周末、/export 工作日；/export csv 7 = 旧的 CSV 文件；"
@@ -118,8 +119,8 @@ def review(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
         return f"{error}。{REVIEW_USAGE}"
     coins, bad = set(), []
     for a in rest:
-        key = a.lower().strip()
-        if key in config.COINS or key in engine.s.coins:
+        key = mk.parse_market(a) or ""   # btc, btc:15m, btc15m, eth 1h ...
+        if key and (key in engine.s.coins or mk.coin_of(key) in config.COINS):
             coins.add(key)
         else:
             bad.append(a)
@@ -129,21 +130,26 @@ def review(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
     lo, hi = span or (float("-inf"), float("inf"))
     scope = "、".join(x for x in (" ".join(mk.name_of(c) for c in sorted(coins)), label, DAY_NAMES.get(day_type, "")) if x)
     with journal.quiet_gc():
-        j = journal.journal((q for q in read(lo, hi) if not coins or q["coin"] in coins), now, engine.s.cancel_s, market_limit=0,
+        current = engine.current_cancel(sorted(coins))   # the markets' own cancel time (None: they differ)
+        j = journal.journal((q for q in read(lo, hi) if not coins or q["coin"] in coins), now, current, market_limit=0,
                             day_type=day_type)
-    text = journal.review_text([], now, engine.s.cancel_s, scope, float(engine.s.max_daily_loss_usd), j)
+    text = journal.review_text([], now, current, scope, float(engine.s.max_daily_loss_usd), j)
     rec = j["cancel"]["recommend"]   # the same recommendation as the page's (none on a tie, a thin sample, a cent)
     rows = range_buttons("rev_", engine)   # the same review for another time, a tap away
-    if rec and not coins and day_type == "all":  # one coin's sample, or the weekend's, is no reason to change them all
-        rows = [[{"text": f"改成开场前 {journal.secs_label(rec)}撤单", "callback_data": f"set_cancel_{rec}"}]] + rows
+    own = [k for k in engine.s.coins if "PREOPEN_CANCEL_SECONDS" in engine.s.market_settings.get(k, {})]
+    target = sorted(coins)[0] if len(coins) == 1 else "" if not coins and not own else None
+    if rec and target is not None and day_type == "all":  # the weekend's sample, or several markets', changes nothing
+        rows = [[{"text": f"{mk.name_of(target) + ' ' if target else ''}改成开场前 {journal.secs_label(rec)}撤单",
+                  "callback_data": f"set_cancel_{rec}" + (f"_{target}" if target else "")}]] + rows
     return Reply(text, {"inline_keyboard": rows})
 
 
-async def set_cancel(engine: Engine, console: Console | None, seconds: int) -> str:
-    """The review's button: the cancel time changed with the times tied to it (Console.set_cancel, as the page's)."""
+async def set_cancel(engine: Engine, console: Console | None, seconds: int, market: str = "") -> str:
+    """The review's button: the cancel time changed with the times tied to it (Console.set_cancel, as the page's): a
+    market's own when the review was of one market, else the global one."""
     if console is None:
         return "这里改不了设置：控制台没启动"
-    return (await console.set_cancel(seconds, "Telegram"))[1]
+    return (await console.set_cancel(seconds, "Telegram", market))[1]
 
 
 def export(engine: Engine, args: list[str], read: Any = None) -> Reply:
@@ -265,11 +271,12 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
         if cmd == "/chk_rejects":
             return await refusals.live_check(engine)
         if cmd.startswith("/set_cancel_"):
+            raw, _, market = cmd.removeprefix("/set_cancel_").partition("_")   # set_cancel_120, set_cancel_120_btc:15m
             try:
-                seconds = int(cmd.removeprefix("/set_cancel_"))
+                seconds = int(raw)
             except ValueError:
                 return "看不懂这个撤单时间"
-            return await set_cancel(engine, console, seconds)
+            return await set_cancel(engine, console, seconds, market)
         if (cmd == "/export" and args and args[0].strip().lower() in TRADE_WORDS) or cmd == "/exp_trades":
             return await export_trades(engine, args[1:] if cmd == "/export" else [])   # the exchange, on the event loop
         if cmd == "/export":

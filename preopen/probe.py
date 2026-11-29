@@ -8,6 +8,7 @@ ahead) and when the next one is expected, and the nearest window's book at the q
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from decimal import Decimal as D
 
@@ -17,7 +18,9 @@ from .gamma import PublicApi, best, depth_at
 
 
 async def probe(settings: Settings, pub: PublicApi, hours: float = 1.0, now: float | None = None) -> str:
+    """The 5-minute markets' listings and books (the other lengths follow the same listing rules)."""
     now = time.time() if now is None else now
+    settings = dataclasses.replace(settings, coins=tuple(c for c in settings.coins if mk.kind_of(c) == "5m"))
     starts = mk.window_starts(now, settings)
     near = [t for t in starts if t <= now + hours * 3600][:24]
     base = int(now) - int(now) % mk.PERIOD_S

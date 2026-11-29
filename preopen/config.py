@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal as D, InvalidOperation
 from pathlib import Path
 
@@ -29,6 +29,8 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
                          "一次拒单只算一次；手续费没写清楚的市场先不挂；50/50 结算；账本写不进去时暂停新挂"),
     ("2026-11-28 22:00", "按 11-28 审计修复：账本写不进去的单一张也不发；结算时按成交记录核实成交（漏记的补上、链上失败的去掉）；"
                          "判为没发出但其实成交了的单补进账本；改绑后旧账户的归档不再计入、不再领取"),
+    ("2026-11-29 12:00", "加 15 分钟、1 小时市场（默认不挂，网页「挂哪些市场」点亮）；每个市场可以单独设价格、份数、档位、"
+                         "提前多久挂、撤单/到期/新挂截止、周末挂不挂"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration
@@ -96,6 +98,12 @@ class Settings:
     web_url: str = ""                  # the console's public https address (WEB_URL, else Railway's RAILWAY_PUBLIC_DOMAIN)
     log_level: str = "INFO"
     notes: tuple[str, ...] = field(default=())  # warnings found while reading the settings
+    market_settings: dict[str, dict[str, str]] = field(default_factory=dict, compare=False)   # PREOPEN_MARKET_SETTINGS
+    per_market: dict[str, "Settings"] = field(default_factory=dict, repr=False, compare=False)  # each one's own, worked out
+
+    def for_market(self, key: str) -> "Settings":
+        """The settings a market trades by: its own strategy where it has one (PREOPEN_MARKET_SETTINGS), else these."""
+        return self.per_market.get(key, self)
 
     @property
     def first(self) -> Level:
@@ -161,9 +169,29 @@ def parse_int(name: str, raw: str | None, default: int, lo: int, hi: int) -> int
     return int(value)
 
 
+KINDS = ("5m", "15m", "1h")   # the market lengths (markets.KINDS has their seconds)
+KIND_CN = {"5m": "5分钟", "15m": "15分钟", "1h": "1小时"}
+
+
+def market_key(part: str) -> str:
+    """One market as written in PREOPEN_MARKETS -> its key: btc / btc:5m / btc-5m -> btc (5 minutes, as always);
+    btc:15m / btc-15m / btc15m -> btc:15m; btc:1h / btc-1h / btc1h / btc:60m -> btc:1h."""
+    m = re.fullmatch(r"([a-z0-9]{2,12}?)(?:[:\-_]?(5m|15m|1h|60m))?(?:-updown)?", part.strip().lower())
+    if not m:
+        raise ConfigError(f"PREOPEN_MARKETS 里的 {part!r} 不是市场（如 btc、btc:15m、eth:1h）")
+    coin, kind = m.group(1), {"60m": "1h"}.get(m.group(2) or "5m", m.group(2) or "5m")
+    return coin if kind == "5m" else f"{coin}:{kind}"
+
+
+def market_label(key: str) -> str:
+    coin, _, kind = key.partition(":")
+    return coin.upper() + ("" if not kind else f" {KIND_CN.get(kind, kind)}")
+
+
 def parse_coins(raw: str | None) -> tuple[str, ...]:
-    """PREOPEN_MARKETS: all (the seven), none, or a comma list such as btc,eth,sol. A coin outside the seven is allowed
-    (its <coin>-updown-5m-<start> markets are looked for the same way) but noted."""
+    """PREOPEN_MARKETS: all (the seven coins' 5-minute markets, as always), none, or a comma list of markets: btc (its
+    5-minute market), btc:15m, btc:1h, ... A coin outside the seven is allowed (its <coin>-updown-<length>-<start>
+    markets are looked for the same way) but noted."""
     if raw is None or raw.strip() == "" or raw.strip().lower() == "all":
         return COINS
     if raw.strip().lower() == "none":
@@ -172,12 +200,62 @@ def parse_coins(raw: str | None) -> tuple[str, ...]:
     for part in re.split(r"[,\s]+", raw.strip().lower()):
         if not part:
             continue
-        part = part.removesuffix("-5m").removesuffix("5m").removesuffix("-updown")
-        if not re.fullmatch(r"[a-z0-9]{2,12}", part):
-            raise ConfigError(f"PREOPEN_MARKETS 里的 {part!r} 不是币种代号（如 btc、eth）")
-        if part not in coins:
-            coins.append(part)
+        key = market_key(part)
+        if key not in coins:
+            coins.append(key)
     return tuple(coins)
+
+
+# what each market may have of its own (PREOPEN_MARKET_SETTINGS): the strategy; the money, the limits and the rest
+# stay the account's
+MARKET_KEYS = ("PREOPEN_PRICE_CENTS", "PREOPEN_SHARES", "PREOPEN_LEVELS", "PREOPEN_AHEAD_MINUTES", "PREOPEN_DEEP_AHEAD_MINUTES",
+               "PREOPEN_CANCEL_SECONDS", "PREOPEN_EXPIRY_SECONDS", "PREOPEN_ENTRY_SECONDS", "PREOPEN_WEEKEND")
+
+
+def parse_market_settings(raw: str | None) -> dict[str, dict[str, str]]:
+    """PREOPEN_MARKET_SETTINGS: {"btc:15m": {"PREOPEN_PRICE_CENTS": "45", "PREOPEN_CANCEL_SECONDS": "120"}, ...} — a
+    market's own values of the strategy's settings (MARKET_KEYS); what a market does not set follows the global one."""
+    if raw is None or not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise ConfigError(f"PREOPEN_MARKET_SETTINGS 不是 JSON：{error}") from None
+    if not isinstance(data, dict):
+        raise ConfigError("PREOPEN_MARKET_SETTINGS 要是 {市场: {变量: 值}}")
+    out: dict[str, dict[str, str]] = {}
+    for market, values in data.items():
+        key = market_key(str(market))
+        if not isinstance(values, dict):
+            raise ConfigError(f"PREOPEN_MARKET_SETTINGS 里 {market} 的值要是 {{变量: 值}}")
+        bad = [k for k in values if k not in MARKET_KEYS]
+        if bad:
+            raise ConfigError(f"{market_label(key)} 不能单独设置 {','.join(bad)}（能单独设置的：价格、份数、深档、提前多久挂、撤单/到期/新挂截止、周末）")
+        if values:
+            out[key] = {k: str(v).strip() for k, v in values.items()}
+    return out
+
+
+def parse_strategy(g: Any) -> dict[str, Any]:
+    """The strategy's settings (MARKET_KEYS) from the variables, with the rules that tie them: the global ones, and a
+    market's own (its values over the global ones) checked by the same rules."""
+    levels = parse_levels(g("PREOPEN_PRICE_CENTS"), g("PREOPEN_SHARES"), g("PREOPEN_LEVELS"))
+    ahead_min = parse_int("PREOPEN_AHEAD_MINUTES", g("PREOPEN_AHEAD_MINUTES"), 1440, 10, 1500)
+    deep_min = parse_int("PREOPEN_DEEP_AHEAD_MINUTES", g("PREOPEN_DEEP_AHEAD_MINUTES"), 0, 0, 1500)
+    expiry_s = parse_int("PREOPEN_EXPIRY_SECONDS", g("PREOPEN_EXPIRY_SECONDS"), 30, 0, 3600)
+    cancel_s = parse_int("PREOPEN_CANCEL_SECONDS", g("PREOPEN_CANCEL_SECONDS"), 60, 1, 3600)
+    entry_s = parse_int("PREOPEN_ENTRY_SECONDS", g("PREOPEN_ENTRY_SECONDS"), 300, 60, 6 * 3600)
+    if cancel_s < expiry_s + 5:
+        raise ConfigError(f"PREOPEN_CANCEL_SECONDS={cancel_s} 要比 PREOPEN_EXPIRY_SECONDS={expiry_s} 至少多 5 秒（先撤单，到期兜底）")
+    need = expiry_s + GTD_MIN_AHEAD_S - GTD_THRESHOLD_S + ENTRY_MARGIN_S
+    if entry_s < need:
+        raise ConfigError(f"PREOPEN_ENTRY_SECONDS={entry_s} 至少要 {need}：GTD 到期时间必须在下单 3 分钟以后（到期 {expiry_s} 秒 + 120 + 余量 30）")
+    if entry_s < cancel_s + 60:
+        raise ConfigError(f"PREOPEN_ENTRY_SECONDS={entry_s} 要比 PREOPEN_CANCEL_SECONDS={cancel_s} 至少多 60 秒")
+    if ahead_min * 60 <= entry_s + 300:
+        raise ConfigError(f"PREOPEN_AHEAD_MINUTES={ahead_min} 太小：要大于新单截止（{entry_s} 秒）再加 5 分钟")
+    return {"levels": levels, "ahead_s": ahead_min * 60, "deep_ahead_s": deep_min * 60, "cancel_s": cancel_s,
+            "expiry_s": expiry_s, "entry_s": entry_s, "weekend": parse_bool("PREOPEN_WEEKEND", g("PREOPEN_WEEKEND"), True)}
 
 
 def parse_levels(price_raw: str | None, shares_raw: str | None, levels_raw: str | None) -> tuple[Level, ...]:
@@ -248,24 +326,12 @@ def from_env(env: dict[str, str] | None = None) -> Settings:
     notes: list[str] = []
     live = parse_bool("LIVE", g("LIVE"), False)
     coins = parse_coins(g("PREOPEN_MARKETS"))
-    unknown = [c for c in coins if c not in COINS]
+    unknown = [c for c in coins if c.partition(":")[0] not in COINS]
     if unknown:
-        notes.append(f"PREOPEN_MARKETS 里的 {','.join(unknown)} 不在默认七个币种里：照样按 <币>-updown-5m-<开始秒> 去找")
-    levels = parse_levels(g("PREOPEN_PRICE_CENTS"), g("PREOPEN_SHARES"), g("PREOPEN_LEVELS"))
-    ahead_min = parse_int("PREOPEN_AHEAD_MINUTES", g("PREOPEN_AHEAD_MINUTES"), 1440, 10, 1500)
-    deep_min = parse_int("PREOPEN_DEEP_AHEAD_MINUTES", g("PREOPEN_DEEP_AHEAD_MINUTES"), 0, 0, 1500)
-    expiry_s = parse_int("PREOPEN_EXPIRY_SECONDS", g("PREOPEN_EXPIRY_SECONDS"), 30, 0, 3600)
-    cancel_s = parse_int("PREOPEN_CANCEL_SECONDS", g("PREOPEN_CANCEL_SECONDS"), 60, 1, 3600)
-    entry_s = parse_int("PREOPEN_ENTRY_SECONDS", g("PREOPEN_ENTRY_SECONDS"), 300, 60, 6 * 3600)
-    if cancel_s < expiry_s + 5:
-        raise ConfigError(f"PREOPEN_CANCEL_SECONDS={cancel_s} 要比 PREOPEN_EXPIRY_SECONDS={expiry_s} 至少多 5 秒（先撤单，到期兜底）")
-    need = expiry_s + GTD_MIN_AHEAD_S - GTD_THRESHOLD_S + ENTRY_MARGIN_S
-    if entry_s < need:
-        raise ConfigError(f"PREOPEN_ENTRY_SECONDS={entry_s} 至少要 {need}：GTD 到期时间必须在下单 3 分钟以后（到期 {expiry_s} 秒 + 120 + 余量 30）")
-    if entry_s < cancel_s + 60:
-        raise ConfigError(f"PREOPEN_ENTRY_SECONDS={entry_s} 要比 PREOPEN_CANCEL_SECONDS={cancel_s} 至少多 60 秒")
-    if ahead_min * 60 <= entry_s + 300:
-        raise ConfigError(f"PREOPEN_AHEAD_MINUTES={ahead_min} 太小：要大于新单截止（{entry_s} 秒）再加 5 分钟")
+        notes.append(f"PREOPEN_MARKETS 里的 {','.join(unknown)} 不在默认七个币种里：照样按 <币>-updown-<时长>-<开始秒> 去找")
+    strategy = parse_strategy(g)
+    levels = strategy["levels"]
+    market_settings = parse_market_settings(g("PREOPEN_MARKET_SETTINGS"))
     private_key = (g("POLY_PRIVATE_KEY") or "").strip()
     wallet = (g("POLY_WALLET") or "").strip()
     if live and not private_key:
@@ -298,17 +364,11 @@ def from_env(env: dict[str, str] | None = None) -> Settings:
     settings = Settings(
         live=live,
         coins=coins,
-        levels=levels,
-        ahead_s=ahead_min * 60,
-        deep_ahead_s=deep_min * 60,
-        cancel_s=cancel_s,
-        expiry_s=expiry_s,
-        entry_s=entry_s,
+        **strategy,
         max_open_usd=max_open,
         max_exposure_usd=max_exposure,
         max_daily_loss_usd=max_daily_loss,
         key_exclusive=parse_bool("PREOPEN_KEY_EXCLUSIVE", g("PREOPEN_KEY_EXCLUSIVE"), False),
-        weekend=parse_bool("PREOPEN_WEEKEND", g("PREOPEN_WEEKEND"), True),
         max_attempts=parse_int("PREOPEN_MAX_ATTEMPTS", g("PREOPEN_MAX_ATTEMPTS"), 3, 1, 20),
         poll_s=float(parse_decimal("PREOPEN_POLL_SECONDS", g("PREOPEN_POLL_SECONDS"), D("5"), D("1"), D("120"))),
         fast_poll_s=float(parse_decimal("PREOPEN_FAST_POLL_SECONDS", g("PREOPEN_FAST_POLL_SECONDS"), D("0.5"), D("0.2"), D("10"))),
@@ -338,7 +398,15 @@ def from_env(env: dict[str, str] | None = None) -> Settings:
         log_level=(g("LOG_LEVEL") or "INFO").strip().upper(),
         notes=tuple(notes),
     )
-    if settings.order_burst < 2 * len(levels):
+    per_market: dict[str, Settings] = {}
+    for key, values in market_settings.items():  # a market's own strategy: its values over the global ones, same rules
+        try:
+            own = parse_strategy({**e, **values}.get)
+        except ConfigError as error:
+            raise ConfigError(f"{market_label(key)} 的单独设置：{error}") from None
+        per_market[key] = replace(settings, **own)
+    settings = replace(settings, market_settings=market_settings, per_market=per_market)
+    if settings.order_burst < 2 * max(len(m.levels) for m in [settings, *per_market.values()]):
         raise ConfigError("PREOPEN_ORDER_BURST 要至少能装下一场的全部挂单")
     return settings
 
@@ -350,7 +418,10 @@ def from_env(env: dict[str, str] | None = None) -> Settings:
 
 CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("LIVE", "真实交易", "on = 真实下单（需要 POLY_PRIVATE_KEY），off = 模拟盘。切换后程序自动重启；从实盘切走前先撤掉账户里本程序 API Key 的全部挂单"),
-    ("PREOPEN_MARKETS", "挂哪些币", "点亮要挂的币，可多选，全选 = all；一键全关 = none（已挂的撤掉，程序照常运行，再点亮就恢复）"),
+    ("PREOPEN_MARKETS", "挂哪些市场", "5 分钟、15 分钟、1 小时各一排，点亮要挂的，可多选；关掉的撤掉已挂的单，再点亮就恢复。"
+                        "all = 七个币的 5 分钟（15 分钟、1 小时要单独点亮）"),
+    ("PREOPEN_MARKET_SETTINGS", "按市场单独设置", "选一个市场，单独设它的价格、份数、深档、提前多久挂、撤单/到期/新挂截止、周末挂不挂；"
+                                "没单独设的跟着上面的全局设置走。资金和风控（挂单上限、最坏亏损、日亏损）是全账户共用的"),
     ("PREOPEN_PRICE_CENTS", "每边价格（¢）", "0.1～50：涨跌两边都按这个价挂买单（默认 49）。超过 50 两边都成交就亏"),
     ("PREOPEN_SHARES", "每边份数", "5～100000：每场每边挂这么多份（Polymarket 最少 5 份；≥50 份才可能拿流动性奖励）"),
     ("PREOPEN_LEVELS", "更深的价格档位", "第 2 档起，价格x份数、逗号分隔、价格逐档递减、最多再 7 档，如 48x20,47x40；空 = 只挂第一档"),
@@ -379,7 +450,10 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
 CONTROL_KEY_SET = frozenset(k for k, _, _ in CONTROL_KEYS)
 CONTROL_FORMS: dict[str, dict] = {
     "LIVE": {"kind": "choice", "group": "运行", "options": [["off", "off 模拟盘"], ["on", "on 真实下单"]], "restart": True},
-    "PREOPEN_MARKETS": {"kind": "multi", "group": "预挂", "options": [[c, c.upper()] for c in COINS], "none": "none"},
+    "PREOPEN_MARKETS": {"kind": "multi", "group": "预挂", "none": "none",
+                        "options": [[c if k == "5m" else f"{c}:{k}", c.upper()] for k in KINDS for c in COINS],
+                        "kinds": [[k, KIND_CN[k]] for k in KINDS]},
+    "PREOPEN_MARKET_SETTINGS": {"kind": "markets", "group": "预挂", "keys": list(MARKET_KEYS)},
     "PREOPEN_PRICE_CENTS": {"kind": "number", "group": "预挂", "presets": ["45", "47", "48", "49", "50"], "unit": "¢"},
     "PREOPEN_SHARES": {"kind": "number", "group": "预挂", "presets": ["5", "10", "20", "50", "100"], "unit": "份"},
     "PREOPEN_LEVELS": {"kind": "text", "group": "预挂", "presets": ["", "48x20", "48x20,47x40", "48x10,47x20,46x40"], "empty": "只挂第一档"},
@@ -455,6 +529,7 @@ def current_values(s: Settings) -> dict[str, str]:
     return {
         "LIVE": "on" if s.live else "off",
         "PREOPEN_MARKETS": "all" if s.coins == COINS else ("none" if not s.coins else ",".join(s.coins)),
+        "PREOPEN_MARKET_SETTINGS": json.dumps(s.market_settings, ensure_ascii=False, sort_keys=True) if s.market_settings else "",
         "PREOPEN_PRICE_CENTS": fmt_num(lv[0].price * 100),
         "PREOPEN_SHARES": fmt_num(lv[0].shares),
         "PREOPEN_LEVELS": ",".join(f"{fmt_num(x.price * 100)}x{fmt_num(x.shares)}" for x in lv[1:]),

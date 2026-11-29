@@ -56,7 +56,7 @@ def gamma_market(coin: str, start: int, created: float | None = None, accepting:
     m = {
         "id": str(start % 10**7), "question": f"{coin} Up or Down", "slug": mk.slug_of(coin, start),
         "conditionId": "0x" + format(abs(hash((coin, start))) % 16**64, "064x"),
-        "eventStartTime": iso(start), "endDate": iso(start + 300), "createdAt": iso(created),
+        "eventStartTime": iso(start), "endDate": iso(start + mk.period_of(coin)), "createdAt": iso(created),
         "outcomes": json.dumps(list(outcomes)),
         "clobTokenIds": json.dumps([token(coin, start, o.lower()) for o in outcomes]),
         "orderPriceMinTickSize": tick, "orderMinSize": min_size, "negRisk": False, "active": True, "closed": closed,

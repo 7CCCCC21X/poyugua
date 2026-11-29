@@ -13,13 +13,20 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 from dataclasses import dataclass
 from decimal import Decimal as D, InvalidOperation
 from typing import Any
 
 from .config import Settings
 
-PERIOD_S = 300
+PERIOD_S = 300   # the 5-minute markets' length (a market's own: period_of)
+# The lengths of the Up/Down markets quoted, each a market of its own per coin (the same rules: listed ~24 h ahead, makers
+# free, 1¢ ticks, 5 shares at least). A market's key: the coin alone for 5 minutes ("btc", as every ledger and setting
+# always had it), coin:length for the others ("btc:15m", "btc:1h").
+KINDS: dict[str, int] = {"5m": 300, "15m": 900, "1h": 3600}
+KIND_CN = {"5m": "5分钟", "15m": "15分钟", "1h": "1小时"}
+SLUG_RE = re.compile(r"^(.+)-updown-(5m|15m|1h)-(\d+)$")
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 NAMES = {"btc": "BTC", "eth": "ETH", "sol": "SOL", "xrp": "XRP", "doge": "DOGE", "hype": "HYPE", "bnb": "BNB"}
 SIDES = ("up", "down")
@@ -33,23 +40,59 @@ def paid(result: str | None, side: str) -> D:
     return D(1) if side == result else D("0.5") if result == SPLIT else D(0)
 
 
-def slug_of(coin: str, start: int) -> str:
-    return f"{coin}-updown-5m-{start}"
+def split_key(key: str) -> tuple[str, str]:
+    """A market key's coin and length: "btc" -> ("btc", "5m"), "btc:15m" -> ("btc", "15m")."""
+    coin, _, kind = str(key).partition(":")
+    return coin, kind if kind in KINDS else "5m"
+
+
+def market_key(coin: str, kind: str = "5m") -> str:
+    return coin if kind == "5m" else f"{coin}:{kind}"
+
+
+def coin_of(key: str) -> str:
+    return split_key(key)[0]
+
+
+def kind_of(key: str) -> str:
+    return split_key(key)[1]
+
+
+def period_of(key: str) -> int:
+    """A market's length in seconds (a window of it starts on a multiple of it)."""
+    return KINDS[kind_of(key)]
+
+
+def parse_market(word: str) -> str | None:
+    """A market as the operator writes it: btc, btc:15m, btc15m, btc-15m, btc 15分, btc:1h, btc1小时 ... -> its key."""
+    w = str(word).strip().lower().replace("：", ":").replace("分钟", "m").replace("分", "m").replace("小时", "h").replace("时", "h")
+    w = w.replace("60m", "1h").replace(" ", "")
+    m = re.fullmatch(r"([a-z0-9]+?)[:\-_]?(5m|15m|1h)?", w)
+    if not m:
+        return None
+    return market_key(m.group(1), m.group(2) or "5m")
+
+
+def slug_of(key: str, start: int) -> str:
+    coin, kind = split_key(key)
+    return f"{coin}-updown-{kind}-{start}"
 
 
 def parse_slug(slug: str) -> tuple[str, int] | None:
-    """(coin, start) of a <coin>-updown-5m-<start> slug; None for any other."""
-    head, sep, tail = slug.rpartition("-updown-5m-")
-    if not sep or not head or not tail.isdigit():
+    """(market key, start) of a <coin>-updown-<5m|15m|1h>-<start> slug; None for any other."""
+    m = SLUG_RE.match(slug)
+    if not m:
         return None
-    start = int(tail)
-    if start % PERIOD_S:
+    key, start = market_key(m.group(1), m.group(2)), int(m.group(3))
+    if start % period_of(key):
         return None
-    return head, start
+    return key, start
 
 
-def name_of(coin: str) -> str:
-    return NAMES.get(coin, coin.upper())
+def name_of(key: str) -> str:
+    """BTC (a 5-minute market), BTC 15分钟, BTC 1小时."""
+    coin, kind = split_key(key)
+    return NAMES.get(coin, coin.upper()) + ("" if kind == "5m" else f" {KIND_CN[kind]}")
 
 
 def on_weekend(start: int) -> bool:
@@ -58,13 +101,14 @@ def on_weekend(start: int) -> bool:
     return t.weekday() == 5 or t.weekday() == 6 or (t.weekday() == 0 and t.hour < 8)
 
 
-def window_starts(now: float, settings: Settings) -> list[int]:
-    """The starts of the windows to quote, soonest first: after the new-order cutoff (entry_s), within the range
-    (ahead_s), and off the weekend when PREOPEN_WEEKEND=off."""
-    first = (int(now + settings.entry_s) // PERIOD_S + 1) * PERIOD_S
+def window_starts(now: float, settings: Settings, key: str = "") -> list[int]:
+    """The starts of a market's windows to quote, soonest first: on its length's grid, after the new-order cutoff
+    (entry_s), within the range (ahead_s), and off the weekend when PREOPEN_WEEKEND=off (`settings`: the market's own)."""
+    period = period_of(key) if key else PERIOD_S
+    first = (int(now + settings.entry_s) // period + 1) * period
     last = int(now + settings.ahead_s)
     out = []
-    for t in range(first, last + 1, PERIOD_S):
+    for t in range(first, last + 1, period):
         if not settings.weekend and on_weekend(t):
             continue
         out.append(t)
@@ -138,7 +182,7 @@ class Listing:
 
     @property
     def end(self) -> int:
-        return self.start + PERIOD_S
+        return self.start + period_of(self.coin)
 
     def asset(self, side: str) -> str:
         return self.up if side == "up" else self.down
@@ -164,7 +208,7 @@ def parse_listing(m: dict, coin: str, start: int, now: float = 0.0) -> tuple[Lis
     ends = iso_ts(m.get("endDate"))
     if begins is not None and int(begins) != start:
         return None, f"开始时间不符（{m.get('eventStartTime')}）"
-    if ends is not None and int(ends) != start + PERIOD_S:
+    if ends is not None and int(ends) != start + period_of(coin):
         return None, f"结束时间不符（{m.get('endDate')}）"
     if begins is None and ends is None:
         return None, "缺开始/结束时间"

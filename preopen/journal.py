@@ -834,7 +834,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
                 lag = float(q["placed"]) - float(q["opened"]) if q.get("opened") else None
                 sb = by_speed[next((name for limit, name in SPEED if lag is not None and lag < limit), SPEED_LATE)]
                 sb["quotes"] += 1
-            if start + 300 <= now:  # its story is over: the replay takes it, with its fill times
+            if start + mk.period_of(q["coin"]) <= now:  # its story is over: the replay takes it, with its fill times
                 timed = fill_events(q) if any(f.values()) else ({}, EXACT)
                 w["recs"].append((q, f, timed))
         if not any(f.values()):
@@ -1326,7 +1326,7 @@ def cancel_review(records: Iterable[dict], now: float, current: int | None = Non
         f = filled(q)
         if not q.get("placed") and not any(f.values()):
             continue  # never rested
-        if q["start"] + 300 > now:
+        if q["start"] + mk.period_of(q["coin"]) > now:
             continue  # its story is not over
         groups[q["slug"]].append((q, f, fill_events(q) if any(f.values()) else ({}, EXACT)))
     replay = Replay(now, current)

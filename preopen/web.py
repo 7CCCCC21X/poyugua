@@ -357,6 +357,8 @@ details summary { cursor:pointer; color:var(--muted); margin:8px 0; }
 select { font:inherit; padding:5px 8px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--text); }
 .frow { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
 .frow .chips { margin-bottom:0; }
+.krow { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; } .krow > b { min-width:52px; font-size:13px; }
+.mform .mrow { border-top:1px solid var(--line); padding:6px 0; } .mform .own { color:var(--accent); font-size:12px; }
 .frow input { padding:5px 8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); font:inherit; min-width:0; }
 #jCustom { margin-top:8px; }
 #jUpdateRow { flex-wrap:nowrap; } #jUpdates { flex:1 1 0; min-width:0; max-width:100%; text-overflow:ellipsis; }
@@ -396,7 +398,7 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
   </div>
   <div id="app" hidden>
     <div class="top">
-      <div class="title"><h1>Polymarket 5 分钟涨跌预挂</h1><span id="mode" class="badge"></span><span id="runstate" class="badge"></span></div>
+      <div class="title"><h1>Polymarket 涨跌预挂</h1><span id="mode" class="badge"></span><span id="runstate" class="badge"></span></div>
       <div class="bar" id="bar"></div>
       <nav id="nav"><a data-tab="overview">概览</a><a data-tab="settings">参数</a><a data-tab="orders">订单</a><a data-tab="journal">复盘</a></nav>
     </div>
@@ -423,7 +425,7 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
 
     <div id="tab-orders" hidden>
       <section>
-        <h2><span class="chips" id="orderTabs"></span><select id="coinFilter"><option value="">全部币种</option></select></h2>
+        <h2><span class="chips" id="orderTabs"></span><select id="coinFilter"><option value="">全部市场</option></select></h2>
         <div class="scroll"><table id="orderTable"></table></div><div id="orderList" hidden></div>
         <p class="muted small" id="orderMore"></p>
       </section>
@@ -583,9 +585,10 @@ function renderOverview(d) {
   const s = d.settings;
   const nxt = d.next_listing ? `${d.next_listing.start}（预计 ${d.next_listing.expected} 发布）` : "范围内都已发布";
   $("info").innerHTML = [
-    ["币种", d.coins.join(" ") || "无"], ["每边", d.levels + `（每场占用 ${money(d.window_usd)}，各场分别核对余额、不共用）`],
+    ["市场", d.coins.join(" ") || "无"], ["每边", d.levels + `（每场占用 ${money(d.window_usd)}，各场分别核对余额、不共用）`],
     ["范围内", d.coverage ? d.coverage.text : "—"],
     ["时间", `开场前 ${s.ahead_min} 分钟内的场次；开场前 ${s.cancel_s} 秒撤单、${s.expiry_s} 秒到期、${s.entry_s} 秒内不新挂` + (s.weekend ? "" : "；周末不挂")],
+    ...(d.own || []).map((o) => ["单独设置", `${o.market}：${o.text}`]),
     ["已发布到", d.listed_until || "—"], ["下一场", nxt], ["账户快照", d.snapshot_age == null ? "还没读到" : d.snapshot_age + " 秒前"],
     ["队列", `排队 ${d.queue}，等候 ${d.waiting}，正在挂 ${d.placing}`],
     ["余额", d.balance_age == null ? "还没读到" : d.balance_age + " 秒前读到"],
@@ -634,13 +637,44 @@ function renderSettings() {
   for (const el of document.querySelectorAll("[data-save]")) el.onclick = () => saveSetting(el.dataset.save, $("in-" + el.dataset.save).value);
   for (const el of document.querySelectorAll("[data-reset]")) el.onclick = () => change({reset: el.dataset.reset}, "恢复成 Railway 变量的值？");
   for (const el of document.querySelectorAll("[data-coin]")) el.onclick = () => toggleCoin(el.dataset.coin);
+  for (const el of document.querySelectorAll("[data-kon]")) el.onclick = () => toggleKind(el.dataset.kon, true);
+  for (const el of document.querySelectorAll("[data-koff]")) el.onclick = () => toggleKind(el.dataset.koff, false);
+  for (const el of document.querySelectorAll("[data-mkt]")) el.onclick = () => { state.mkt = el.dataset.mkt; renderSettings(); };
+  for (const el of document.querySelectorAll("[data-mset]")) el.onclick = () => change({market: state.mkt, name: el.dataset.mset, value: el.dataset.value});
+  for (const el of document.querySelectorAll("[data-msave]")) el.onclick = () => change({market: state.mkt, name: el.dataset.msave, value: $("min-" + el.dataset.msave).value});
+  for (const el of document.querySelectorAll("[data-mreset]")) el.onclick = () => change({market: state.mkt, reset: el.dataset.mreset});
+  for (const el of document.querySelectorAll("[data-mresetall]")) el.onclick = () => change({market: state.mkt, reset_market: true}, "这个市场的单独设置全部改回跟随全局？");
+}
+const kindOf = (key) => key.includes(":") ? key.split(":")[1] : "5m";
+function marketsCard(it) {
+  // 按市场单独设置: a market chosen (those on, and those with values of their own), its values one by one
+  const M = (settingsData.markets || []).filter((m) => m.on || Object.keys(m.own).length);
+  if (!M.length) return '<p class="muted">先在「挂哪些市场」点亮市场</p>';
+  if (!M.find((m) => m.key === state.mkt)) state.mkt = M[0].key;
+  const m = M.find((x) => x.key === state.mkt);
+  let html = '<div class="chips">' + M.map((x) => `<span class="chip ${x.key === state.mkt ? "on" : ""}" data-mkt="${esc(x.key)}">${esc(x.label)}${Object.keys(x.own).length ? " ●" : ""}</span>`).join("") + "</div>";
+  html += '<div class="mform">' + it.form.keys.map((name) => {
+    const g = settingsData.items.find((x) => x.name === name); if (!g) return "";
+    const f = g.form, v = m.values[name], own = name in m.own;
+    const picks = f.kind === "choice" ? f.options.map(([k, label]) => `<span class="chip ${k === v ? "on" : ""}" data-mset="${name}" data-value="${esc(k)}">${esc(label)}</span>`).join("")
+      : (f.presets || []).map((p) => `<span class="chip ${String(p) === String(v) ? "on" : ""}" data-mset="${name}" data-value="${esc(p)}">${esc(optionLabel(f, p))}</span>`).join("");
+    const input = f.kind === "choice" ? "" : `<div class="custom"><input id="min-${name}" value="${esc(v)}" placeholder="${f.kind === "text" ? "如 48x20,47x40" : "自定义"}"><button class="small" data-msave="${name}">保存</button></div>`;
+    return `<div class="mrow"><div class="head"><span class="name">${esc(g.label)}</span><span><span class="val">${esc(optionLabel(f, v))}</span> ` +
+      (own ? `<span class="own">单独设置</span> · <a class="link" data-mreset="${name}">跟随全局（${esc(optionLabel(f, g.value))}）</a>` : '<span class="muted small">跟随全局</span>') +
+      `</span></div><div class="chips">${picks}</div>${input}</div>`;
+  }).join("") + "</div>";
+  if (Object.keys(m.own).length) html += `<button class="small secondary" data-mresetall="1">${esc(m.label)} 全部跟随全局</button>`;
+  return html;
 }
 function settingCard(it) {
   const f = it.form, v = it.value; let ctl = "";
-  if (f.kind === "multi") {
+  if (f.kind === "multi") {   // one row a length: 5 分钟, 15 分钟, 1 小时
     const on = coinsOf(v, f);
-    ctl = '<div class="chips">' + f.options.map(([k, label]) => `<span class="chip ${on.includes(k) ? "on" : ""}" data-coin="${k}">${esc(label)}</span>`).join("") + "</div>" +
-      `<div class="chips"><span class="chip" data-set="PREOPEN_MARKETS" data-value="all">一键全开</span><span class="chip" data-set="PREOPEN_MARKETS" data-value="none">一键全关</span></div>`;
+    ctl = (f.kinds || [["5m", ""]]).map(([k, label]) => `<div class="krow"><b>${esc(label)}</b><div class="chips">` +
+      f.options.filter(([key]) => kindOf(key) === k).map(([key, name]) => `<span class="chip ${on.includes(key) ? "on" : ""}" data-coin="${esc(key)}">${esc(name)}</span>`).join("") +
+      `<span class="chip" data-kon="${k}">全开</span><span class="chip" data-koff="${k}">全关</span></div></div>`).join("");
+  } else if (f.kind === "markets") {
+    ctl = marketsCard(it);
   } else if (f.kind === "choice") {
     ctl = '<div class="chips">' + f.options.map(([k, label]) => `<span class="chip ${k === v ? "on" : ""}" data-set="${it.name}" data-value="${esc(k)}">${esc(label)}</span>`).join("") + "</div>";
   } else {
@@ -649,14 +683,26 @@ function settingCard(it) {
   }
   const src = `<span class="src ${it.source === "网页" ? "web" : ""}">${esc(it.source)}</span>`;
   const reset = it.source === "网页" ? ` · <a class="link" data-reset="${it.name}">恢复环境变量（${esc(optionLabel(f, it.env_value))}）</a>` : "";
+  if (f.kind === "markets") return `<div class="setting"><div class="head"><span class="name">${esc(it.label)}</span></div><div class="help">${esc(it.help)}</div>${ctl}</div>`;
   return `<div class="setting"><div class="head"><span class="name">${esc(it.label)}</span><span><span class="val">${esc(optionLabel(f, v))}</span> ${src}</span></div>` +
     `<div class="help">${esc(it.help)} <span class="muted">（${esc(it.name)}）</span>${reset}</div>${ctl}</div>`;
 }
-function coinsOf(v, f) { const all = f.options.map((o) => o[0]); if (v === "all" || v === "") return all; if (v === "none") return []; return v.split(",").map((x) => x.trim()).filter(Boolean); }
-function toggleCoin(c) {
+// "all": the seven coins' 5-minute markets (as it always was); the other lengths are chosen one by one
+function coinsOf(v, f) { const five = f.options.map((o) => o[0]).filter((k) => kindOf(k) === "5m"); if (v === "all" || v === "") return five; if (v === "none") return []; return v.split(",").map((x) => x.trim()).filter(Boolean); }
+function saveMarkets(on) {
   const it = settingsData.items.find((x) => x.name === "PREOPEN_MARKETS"); const all = it.form.options.map((o) => o[0]);
-  let on = coinsOf(it.value, it.form); on = on.includes(c) ? on.filter((x) => x !== c) : all.filter((x) => on.includes(x) || x === c);
-  saveSetting("PREOPEN_MARKETS", on.length === all.length ? "all" : on.length ? on.join(",") : "none");
+  const five = all.filter((k) => kindOf(k) === "5m");
+  const list = all.filter((x) => on.includes(x)).concat(on.filter((x) => !all.includes(x)));
+  saveSetting("PREOPEN_MARKETS", list.length === five.length && five.every((k) => list.includes(k)) ? "all" : list.length ? list.join(",") : "none");
+}
+function toggleCoin(c) {
+  const it = settingsData.items.find((x) => x.name === "PREOPEN_MARKETS"); const on = coinsOf(it.value, it.form);
+  saveMarkets(on.includes(c) ? on.filter((x) => x !== c) : on.concat([c]));
+}
+function toggleKind(k, wanted) {
+  const it = settingsData.items.find((x) => x.name === "PREOPEN_MARKETS"); const on = coinsOf(it.value, it.form);
+  const keys = it.form.options.map((o) => o[0]).filter((x) => kindOf(x) === k);
+  saveMarkets(wanted ? on.concat(keys.filter((x) => !on.includes(x))) : on.filter((x) => !keys.includes(x)));
 }
 async function saveSetting(name, value) {
   if (name === "LIVE") {
@@ -680,7 +726,7 @@ async function loadOrders() {
   if (r.status !== 200) return; const d = r.data;
   $("orderTabs").innerHTML = OTABS.map(([k, label]) => `<span class="chip ${k === d.tab ? "on" : ""}" data-otab="${k}">${label} ${d.counts[k] ?? 0}</span>`).join("");
   for (const el of document.querySelectorAll("[data-otab]")) el.onclick = () => { state.ordersTab = el.dataset.otab; store.set("ordersTab", state.ordersTab); loadOrders(); };
-  if ($("coinFilter").options.length <= 1 && state.report) { for (const c of state.report.coins) $("coinFilter").insertAdjacentHTML("beforeend", `<option value="${esc(c.toLowerCase())}">${esc(c)}</option>`); $("coinFilter").value = state.coin; }
+  if ($("coinFilter").options.length <= 1 && state.report) { for (const m of state.report.markets || []) $("coinFilter").insertAdjacentHTML("beforeend", `<option value="${esc(m.key)}">${esc(m.name)}</option>`); $("coinFilter").value = state.coin; }
   const narrow = window.matchMedia("(max-width: 640px)").matches;
   $("orderTable").hidden = narrow; $("orderList").hidden = !narrow;
   const fillTxt = (side, state, n) => `${side} ${esc(state)}${n ? ` <b class="good">成交 ${n}</b>` : ""}`;
@@ -754,10 +800,12 @@ function renderFilters(info) {
   };
   $("jDays").innerHTML = DAYS.map(([k, label]) => `<span class="chip ${k === state.jDay ? "on" : ""}" data-jd="${k}">${label}</span>`).join("");
   for (const el of document.querySelectorAll("[data-jd]")) el.onclick = () => loadJournal({day: el.dataset.jd});
-  const coins = ((state.report && state.report.coins) || []).map((c) => c.toLowerCase());
+  const named = {};
+  for (const m of (state.report && state.report.markets) || []) named[m.key] = m.name;
+  const coins = Object.keys(named);
   for (const c of state.jCoins) if (!coins.includes(c)) coins.push(c);
   $("jCoins").innerHTML = `<span class="chip ${state.jCoins.length ? "" : "on"}" data-jc="">全部</span>` +
-    coins.map((c) => `<span class="chip ${state.jCoins.includes(c) ? "on" : ""}" data-jc="${esc(c)}">${esc(c.toUpperCase())}</span>`).join("");
+    coins.map((c) => `<span class="chip ${state.jCoins.includes(c) ? "on" : ""}" data-jc="${esc(c)}">${esc(named[c] || c.toUpperCase())}</span>`).join("");
   for (const el of document.querySelectorAll("[data-jc]")) el.onclick = () => {
     const c = el.dataset.jc, now = state.jCoins.slice();
     const next = !c ? [] : now.includes(c) ? now.filter((x) => x !== c) : now.concat([c]);
@@ -992,14 +1040,19 @@ function renderChanges(list) {
   };
 }
 function renderReplay(C) {
-  const part = state.jDay !== "all" || state.jCoins.length;   // a part of the windows: no reason to change them all
+  // what the button changes: one market chosen, its own cancel time; none, the global one; several (or markets with
+  // a cancel time of their own), nothing. Never from the weekend's or the weekdays' sample alone.
+  const d = state.journal || {}, target = d.apply_to;
+  const part = state.jDay !== "all" || target == null;
   const rec = part ? null : C.recommend;
+  const whose = target ? `${d.apply_name} 的` : "";
   $("cAdvice").innerHTML = "<b>结论：" + esc(C.advice || "—") + "</b>" +
-    (rec ? ` <button class="small" id="cApply">改成开场前 ${esc(String(rec))} 秒撤单</button>` : "") +
-    (part && C.recommend ? '<br><span class="muted">只筛了一部分场次（币种或周末/工作日），不在这里改全局的撤单时间；要改请回到「全部」再看</span>' : "") +
+    (rec ? ` <button class="small" id="cApply">${esc(whose)}改成开场前 ${esc(String(rec))} 秒撤单</button>` : "") +
+    (part && C.recommend ? '<br><span class="muted">' + (state.jDay !== "all" ? "只筛了周末/工作日" : "选了几个市场（或有市场单独设了撤单时间）") +
+      "，不在这里改撤单时间：只选一个市场，或回到「全部」再看</span>" : "") +
     ((C.losses || []).length ? `<br>亏在哪：${esc(C.losses.map((t) => `${t.bucket} ${t.pnl >= 0 ? "+" : ""}${t.pnl.toFixed(2)}（赢 ${(t.win_rate * 100).toFixed(0)}%，保本 ${(t.breakeven * 100).toFixed(0)}%）`).join("；"))}` : "") +
     (C.after_start || C.after_cancel ? `<br><span class="warn">⚠️ ${C.after_start} 笔开场后成交、${C.after_cancel} 笔撤单确认后成交：撤单或到期没及时生效</span>` : "");
-  if (rec) $("cApply").onclick = () => act("set_cancel", `把撤单改成开场前 ${rec} 秒？距开场不足的时间和订单自己的到期时间会一起调整（和 Telegram 复盘的按钮一样），立即生效。`, {seconds: rec}).then(() => loadJournal({}, true));
+  if (rec) $("cApply").onclick = () => act("set_cancel", `把${whose}撤单改成开场前 ${rec} 秒？距开场不足的时间和订单自己的到期时间会一起调整（和 Telegram 复盘的按钮一样），立即生效。`, {seconds: rec, market: target}).then(() => loadJournal({}, true));
   const conf = C.confidence || {level: "低", notes: []};
   $("cConf").innerHTML = `可信度：<b class="${conf.level === "高" ? "good" : conf.level === "中" ? "" : "warn"}">${esc(conf.level)}</b>　<span class="muted">${esc(conf.notes.join("；"))}</span>`;
   const A = C.actual, base = C.baseline;

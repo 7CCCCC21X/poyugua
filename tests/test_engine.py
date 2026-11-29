@@ -76,7 +76,7 @@ class PlacementTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(mk.slug_of("btc", nxt), e.queued)
         self.assertEqual(e.listing_lags[-1], 0.5)
         # the coin's next unlisted window is asked from now on
-        self.assertIn(mk.slug_of("btc", starts[1]), pub.path_asked[-1] + [mk.slug_of("btc", s) for s in e.frontier(starts).values()])
+        self.assertIn(mk.slug_of("btc", starts[1]), pub.path_asked[-1] + [mk.slug_of("btc", s) for s in e.frontier(clock.t).values()])
 
     async def test_fresh_listing_with_fields_missing_is_asked_again_at_once(self):
         e, clock, pub, x = make_engine()
@@ -1250,7 +1250,7 @@ class ProtocolV2Test(unittest.IsolatedAsyncioTestCase):
             await tick(e)
             with self.subTest(coins=coins):
                 self.assertEqual((round(e.lead_of("sol")), round(e.lead_of("btc"))), (v2_lead, v1_lead))
-                front = e.frontier(mk.window_starts(clock.t, e.s))
+                front = e.frontier(clock.t)
                 sol_at, btc_at = front["sol"] - v2_lead, front["btc"] - v1_lead   # T0+54 and T0+100
                 self.assertEqual((sol_at - T0, btc_at - T0), (54, 100))
                 self.assertEqual(e.poll_wait(), e.s.poll_s)                        # T0+1: neither is near
