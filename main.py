@@ -87,8 +87,8 @@ EXPORT_USAGE = ("用法：/export（点按钮选时间）、/export 今天、/ex
                 "对账用：/export 账本 [时间] = 账本原始记录，/export 成交 [时间] = 交易所的成交记录")
 DEPOSITS_USAGE = "用法：/deposits（全部）、/deposits 今天、/deposits 昨天、/deposits 7（最近 7 天）、/deposits 11-29、/deposits 11-25 11-29"
 TRANSFERS_SHOWN = 20   # /deposits lists the latest this many one by one (its totals are over all of them)
-TRANSFERS_NOTE = ("数据来自 Polymarket 官方的账户动态，按钱包地址查。从别的链或交易所转来的，到账后才会出现在这里；"
-                  "领取赢的钱（Claim）不算充值，不在这里。")
+TRANSFERS_NOTE = ("数据来自 Polymarket 官方的账户动态，按钱包地址查。每笔下面一行是链上交易哈希，可以在 polygonscan.com 搜。"
+                  "从别的链或交易所转来的，到账后才会出现在这里；领取赢的钱（Claim）不算充值，不在这里。")
 RAW_WORDS = {"账本", "原始", "原始记录", "db", "raw"}           # /export 账本: the ledger's records as stored
 TRADE_WORDS = {"成交", "交易所成交", "成交记录", "trades"}      # /export 成交: the exchange's trades of the account
 RANGE_BUTTONS = (("今天", "today"), ("昨天", "yesterday"), ("近 7 天", "7"), ("近 30 天", "30"), ("全部", "all"), ("上次更新起", "update"))
@@ -253,8 +253,9 @@ async def deposits(engine: Engine, args: list[str]) -> Reply:
     for r in reversed(rows[-TRANSFERS_SHOWN:]):
         deposit = r["type"] == "DEPOSIT"
         tx = str(r.get("tx") or "")
-        lines.append(f"  {mk.hm(r['at'])}  {'充值 +' if deposit else '提现 -'}${D(r['amount']):,.2f}"
-                     + (f"  交易 {tx[:6]}…{tx[-4:]}" if len(tx) > 12 else ""))
+        lines.append(f"  {mk.hm(r['at'])}  {'充值 +' if deposit else '提现 -'}${D(r['amount']):,.2f}")
+        if tx:
+            lines.append(f"    {tx}")   # in full, on its own line: to copy for Polygonscan or support
     if len(rows) > TRANSFERS_SHOWN:
         lines.append(f"（只列了最近 {TRANSFERS_SHOWN} 笔，上面的合计按这段时间全部 {len(rows)} 笔算；要看更早的，加上时间，比如 /deposits 30）")
     lines.append(TRANSFERS_NOTE)

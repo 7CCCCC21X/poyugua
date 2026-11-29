@@ -76,9 +76,9 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(asked, [(None, None)])                                             # all of it
         self.assertEqual(lines[0], "💰 全部的充值和提现：充值 23 笔 $2,300.00，提现 1 笔 $250.50，净转入 +$2,049.50")
         self.assertEqual(lines[1], "最近 20 笔（北京时间）：")
-        self.assertEqual(lines[2], f"  {mk.hm(T0 + 30 * 3600)}  提现 -$250.50  交易 0xeeee…eeee")   # the latest first
-        self.assertEqual(lines[3], f"  {mk.hm(T0 + 22 * 3600)}  充值 +$100.00  交易 0x1616…1616")
-        self.assertEqual(sum(1 for line in lines if line.startswith("  ")), 20)
+        self.assertEqual(lines[2:6], [f"  {mk.hm(T0 + 30 * 3600)}  提现 -$250.50", "    0x" + "ee" * 32,   # the latest first,
+                                      f"  {mk.hm(T0 + 22 * 3600)}  充值 +$100.00", "    0x" + "16" * 32])  # its hash in full
+        self.assertEqual(sum(1 for line in lines if line.startswith("  ") and not line.startswith("    ")), 20)
         self.assertIn("只列了最近 20 笔，上面的合计按这段时间全部 24 笔算", lines[-2])
         self.assertIn("领取赢的钱（Claim）不算充值", lines[-1])
         await handle("/deposits", ["7"])
