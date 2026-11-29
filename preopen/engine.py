@@ -1021,7 +1021,7 @@ class Engine:
         now, ms = self.now(), self.ms(listing.coin)
         if now > listing.start - ms.entry_s or listing.start > now + ms.ahead_s:
             return []
-        if listing.coin not in self.s.coins or (not ms.weekend and mk.on_weekend(listing.start)):
+        if listing.coin not in self.s.coins or (not ms.quotes_weekend(listing.coin) and mk.on_weekend(listing.start)):
             return []
         if listing.maker_fee or listing.fee_unknown:  # makers would pay a fee on every fill (or might: not said), the
             return []                                  # pair's 2¢ margin gone; not quoted
@@ -2157,7 +2157,7 @@ class Engine:
             return "设置不同（到期时间）"
         if q["start"] > self.now() + ms.ahead_s:
             return "设置不同（超出提前范围）"
-        if not ms.weekend and mk.on_weekend(q["start"]):
+        if not ms.quotes_weekend(q["coin"]) and mk.on_weekend(q["start"]):
             return "设置不同（周末不挂）"
         return ""
 
@@ -2897,7 +2897,8 @@ class Engine:
             "own": [{"market": mk.name_of(k), "text": self.own_text(k)} for k in self.s.coins if k in self.s.per_market],
             "markets": [{"key": k, "name": mk.name_of(k)} for k in self.s.coins],
             "settings": {"ahead_min": self.s.ahead_s // 60, "cancel_s": self.s.cancel_s, "expiry_s": self.s.expiry_s,
-                         "entry_s": self.s.entry_s, "weekend": self.s.weekend, "max_open": float(self.s.max_open_usd)},
+                         "entry_s": self.s.entry_s, "weekend": self.s.weekend, "weekend_text": self.s.weekend_text(),
+                         "max_open": float(self.s.max_open_usd)},
             "reserved": float(self.reserved()), "balance": float(self.balance) if self.balance is not None else None,
             "buffer": float(self.balance - high) if self.balance is not None else None,
             "refused": self.refused_reason if now < self.refused_until else "",
@@ -2957,7 +2958,7 @@ class Engine:
             f"市场：{' '.join(mk.name_of(x) for x in self.s.coins) or '无'}",
             f"每边：{self.s.levels_text()}（post-only GTD）；每场占用 ${self.s.window_usd:.2f}（各场分别核对余额，不共用）",
             f"时间：开场前 {self.s.ahead_s // 60} 分钟内的场次；开场前 {self.s.cancel_s} 秒撤单，{self.s.expiry_s} 秒到期，"
-            f"{self.s.entry_s} 秒内不新挂" + ("" if self.s.weekend else "；周末不挂"),
+            f"{self.s.entry_s} 秒内不新挂" + self.s.weekend_text(),
             *(f"单独设置：{mk.name_of(k)} {self.own_text(k)}" for k in self.s.coins if k in self.s.per_market),
             f"挂着：{c['windows']} 场 {c['resting'] - c['resting_closing']} 张单，合计 ${self.reserved() - going:.2f}"
             + (f"（上限 ${self.s.max_open_usd}）" if self.s.max_open_usd else "")
@@ -3018,7 +3019,7 @@ class Engine:
         elif hold:
             verdict = f"⛔ 暂不新挂：{hold}"
         elif not total:
-            verdict = "ℹ️ 范围内没有要挂的场次" + ("（周末不挂）" if not any(self.ms(k).weekend for k in self.s.coins) else "")
+            verdict = "ℹ️ 范围内没有要挂的场次" + ("（周末不挂）" if not any(self.ms(k).quotes_weekend(k) for k in self.s.coins) else "")
         elif short:
             verdict = f"⚠️ 范围内 {total} 场，有 {short} 场没挂（原因见「挂单」）"
         elif pending:

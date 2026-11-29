@@ -592,7 +592,7 @@ function renderOverview(d) {
   $("info").innerHTML = [
     ["市场", d.coins.join(" ") || "无"], ["每边", d.levels + `（每场占用 ${money(d.window_usd)}，各场分别核对余额、不共用）`],
     ["范围内", d.coverage ? d.coverage.text : "—"],
-    ["时间", `开场前 ${s.ahead_min} 分钟内的场次；开场前 ${s.cancel_s} 秒撤单、${s.expiry_s} 秒到期、${s.entry_s} 秒内不新挂` + (s.weekend ? "" : "；周末不挂")],
+    ["时间", `开场前 ${s.ahead_min} 分钟内的场次；开场前 ${s.cancel_s} 秒撤单、${s.expiry_s} 秒到期、${s.entry_s} 秒内不新挂` + (s.weekend_text ?? (s.weekend ? "" : "；周末不挂"))],
     ...(d.own || []).map((o) => ["单独设置", `${o.market}：${o.text}`]),
     ["已发布到", d.listed_until || "—"], ["下一场", nxt], ["账户快照", d.snapshot_age == null ? "还没读到" : d.snapshot_age + " 秒前"],
     ["队列", `排队 ${d.queue}，等候 ${d.waiting}，正在挂 ${d.placing}`],
@@ -661,7 +661,8 @@ function marketsCard(it) {
   html += '<div class="mform">' + it.form.keys.map((name) => {
     const g = settingsData.items.find((x) => x.name === name); if (!g) return "";
     const f = g.form, v = m.values[name], own = name in m.own;
-    const picks = f.kind === "choice" ? f.options.map(([k, label]) => `<span class="chip ${k === v ? "on" : ""}" data-mset="${name}" data-value="${esc(k)}">${esc(label)}</span>`).join("")
+    const picks = f.kind === "choice" ? f.options.filter(([k]) => name !== "PREOPEN_WEEKEND" || k === "on" || k === "off")   // which coins on the weekend: global
+      .map(([k, label]) => `<span class="chip ${k === v ? "on" : ""}" data-mset="${name}" data-value="${esc(k)}">${esc(label)}</span>`).join("")
       : (f.presets || []).map((p) => `<span class="chip ${String(p) === String(v) ? "on" : ""}" data-mset="${name}" data-value="${esc(p)}">${esc(optionLabel(f, p))}</span>`).join("");
     const input = f.kind === "choice" ? "" : `<div class="custom"><input id="min-${name}" value="${esc(v)}" placeholder="${f.kind === "text" ? "如 48x20,47x40" : "自定义"}"><button class="small" data-msave="${name}">保存</button></div>`;
     return `<div class="mrow"><div class="head"><span class="name">${esc(g.label)}</span><span><span class="val">${esc(optionLabel(f, v))}</span> ` +

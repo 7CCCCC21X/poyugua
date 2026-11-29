@@ -69,6 +69,7 @@ class Settings:
     max_daily_loss_usd: D = D("0")     # today's settled loss at most this, then no new quote until Beijing midnight (0 = off)
     key_exclusive: bool = False        # on: the API key is the bot's alone (market sweeps and cancel-all may be used)
     weekend: bool = True               # off = no window starting Sat 00:00 - Mon 08:00 Beijing time
+    weekend_coins: tuple[str, ...] = ()  # weekend off but these coins' markets quoted all the same (PREOPEN_WEEKEND=btc)
     max_attempts: int = 3              # a window level quoted at most this often after failures of its own
     poll_s: float = 5.0                # discovery poll
     fast_poll_s: float = 0.5           # ...around an expected listing (each coin's next window by the direct path)
@@ -114,8 +115,20 @@ class Settings:
                  f"开场前 {m.cancel_s} 秒撤单" if m.cancel_s != g.cancel_s else "",
                  f"{m.expiry_s} 秒到期" if m.expiry_s != g.expiry_s else "",
                  f"{m.entry_s} 秒内不新挂" if m.entry_s != g.entry_s else "",
-                 ("周末也挂" if m.weekend else "周末不挂") if m.weekend != g.weekend else ""]
+                 ("周末也挂" if m.quotes_weekend(key) else "周末不挂") if m.quotes_weekend(key) != g.quotes_weekend(key) else ""]
         return "，".join(x for x in parts if x) or "现在和全局一样（是单独设的：以后改全局，它不跟着变）"
+
+    def quotes_weekend(self, key: str = "") -> bool:
+        """Whether a market's windows starting on the weekend are quoted: the weekend on, or (PREOPEN_WEEKEND=btc) the
+        market's coin one of those named. Asked of the market's settings (for_market), which carry the global rule
+        unless the market set its own on/off."""
+        return self.weekend or (bool(key) and key.split(":", 1)[0] in self.weekend_coins)
+
+    def weekend_text(self) -> str:
+        """The weekend rule as the status says it after the times ("" when the weekend is quoted)."""
+        if self.weekend:
+            return ""
+        return f"；周末只挂 {'、'.join(c.upper() for c in self.weekend_coins)}" if self.weekend_coins else "；周末不挂"
 
     @property
     def first(self) -> Level:
@@ -160,6 +173,22 @@ def parse_bool(name: str, raw: str | None, default: bool) -> bool:
     if value in {"0", "off", "false", "no", "n"}:
         return False
     raise ConfigError(f"{name}={raw!r}：只能是 on / off")
+
+
+def parse_weekend(raw: str | None) -> tuple[bool, tuple[str, ...]]:
+    """PREOPEN_WEEKEND: on (the weekend quoted), off (not), or coins (btc; btc,eth): on the weekend, those coins'
+    markets alone (every length)."""
+    if raw is None or not raw.strip():
+        return True, ()
+    value = raw.strip().lower()
+    if value in {"1", "on", "true", "yes", "y"}:
+        return True, ()
+    if value in {"0", "off", "false", "no", "n"}:
+        return False, ()
+    coins = tuple(dict.fromkeys(c.strip() for c in value.replace("，", ",").split(",") if c.strip()))
+    if not coins or any(c not in COINS for c in coins):
+        raise ConfigError(f"PREOPEN_WEEKEND={raw!r}：只能是 on、off，或者周末只挂的币（如 btc，几个用逗号隔开）")
+    return False, coins
 
 
 def parse_decimal(name: str, raw: str | None, default: D, lo: D | None = None, hi: D | None = None) -> D:
@@ -266,8 +295,9 @@ def parse_strategy(g: Any) -> dict[str, Any]:
         raise ConfigError(f"PREOPEN_ENTRY_SECONDS={entry_s} 要比 PREOPEN_CANCEL_SECONDS={cancel_s} 至少多 60 秒")
     if ahead_min * 60 <= entry_s + 300:
         raise ConfigError(f"PREOPEN_AHEAD_MINUTES={ahead_min} 太小：要大于新单截止（{entry_s} 秒）再加 5 分钟")
+    weekend, weekend_coins = parse_weekend(g("PREOPEN_WEEKEND"))
     return {"levels": levels, "ahead_s": ahead_min * 60, "deep_ahead_s": deep_min * 60, "cancel_s": cancel_s,
-            "expiry_s": expiry_s, "entry_s": entry_s, "weekend": parse_bool("PREOPEN_WEEKEND", g("PREOPEN_WEEKEND"), True)}
+            "expiry_s": expiry_s, "entry_s": entry_s, "weekend": weekend, "weekend_coins": weekend_coins}
 
 
 def parse_levels(price_raw: str | None, shares_raw: str | None, levels_raw: str | None) -> tuple[Level, ...]:
@@ -413,6 +443,8 @@ def from_env(env: dict[str, str] | None = None) -> Settings:
     per_market: dict[str, Settings] = {}
     for key, values in market_settings.items():  # a market's own strategy: its values over the global ones, same rules
         try:
+            if "PREOPEN_WEEKEND" in values and parse_weekend(values["PREOPEN_WEEKEND"])[1]:
+                raise ConfigError("周末只能 on 或 off（只挂哪些币是全局设置）")
             own = parse_strategy({**e, **values}.get)
         except ConfigError as error:
             raise ConfigError(f"{market_label(key)} 的单独设置：{error}") from None
@@ -442,7 +474,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_CANCEL_SECONDS", "开场前几秒撤单", "至少比到期多 5 秒；撤单发出后到开场每 2 秒催一次（默认 60）"),
     ("PREOPEN_EXPIRY_SECONDS", "开场前几秒订单自动失效", "0～3600：撤单发不出去时的兜底（默认 30）"),
     ("PREOPEN_ENTRY_SECONDS", "距开场不足几秒不再新挂", "至少比撤单多 60 秒、比到期多 150 秒（GTD 订单要求到期在 3 分钟后；默认 300）"),
-    ("PREOPEN_WEEKEND", "周末也挂", "off = 北京时间周六 00:00 到周一 08:00 开始的场次不挂"),
+    ("PREOPEN_WEEKEND", "周末也挂", "off = 北京时间周六 00:00 到周一 08:00 开始的场次不挂；btc = 周末只挂 BTC（5 分钟、15 分钟、1 小时都算），别的币周末不挂"),
     ("PREOPEN_MAX_OPEN_USD", "挂单合计上限（$）", "0 = 不限。Polymarket 按市场分别核对余额：每一场的挂单合计不超过余额就能挂，"
      "各场不共用，所以余额够一场就能挂全部场次，挂单合计可以是余额的很多倍。设了这个数，本程序全部挂单合计最多这么多，开场最近的先挂"),
     ("PREOPEN_MAX_EXPOSURE_USD", "持仓最坏亏损上限（$）", "0 = 不限：还没结算的场次里，单边成交（没配对的份数）最坏会亏的钱到了这个数，就不再新挂，并撤掉会加大单边风险的挂单（成交少的那一边只留够配平的），结算后自动恢复"),
@@ -474,7 +506,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_CANCEL_SECONDS": {"kind": "number", "group": "预挂", "presets": ["45", "60", "90", "120", "240"], "unit": "秒"},
     "PREOPEN_EXPIRY_SECONDS": {"kind": "number", "group": "预挂", "presets": ["10", "20", "30", "45"], "unit": "秒"},
     "PREOPEN_ENTRY_SECONDS": {"kind": "number", "group": "预挂", "presets": ["180", "240", "300", "600"], "unit": "秒"},
-    "PREOPEN_WEEKEND": {"kind": "choice", "group": "预挂", "options": [["on", "on 周末照挂"], ["off", "off 周末不挂"]]},
+    "PREOPEN_WEEKEND": {"kind": "choice", "group": "预挂", "options": [["on", "on 周末照挂"], ["off", "off 周末不挂"], ["btc", "btc 周末只挂 BTC"]]},
     "PREOPEN_MAX_OPEN_USD": {"kind": "number", "group": "资金", "presets": ["0", "50", "100", "500", "1000", "5000", "20000"], "unit": "$", "zero": "不限"},
     "PREOPEN_MAX_EXPOSURE_USD": {"kind": "number", "group": "资金", "presets": ["0", "20", "50", "100", "500"], "unit": "$", "zero": "不限"},
     "PREOPEN_MAX_DAILY_LOSS_USD": {"kind": "number", "group": "资金", "presets": ["0", "20", "50", "100", "500"], "unit": "$", "zero": "不限"},
@@ -550,7 +582,7 @@ def current_values(s: Settings) -> dict[str, str]:
         "PREOPEN_CANCEL_SECONDS": str(s.cancel_s),
         "PREOPEN_EXPIRY_SECONDS": str(s.expiry_s),
         "PREOPEN_ENTRY_SECONDS": str(s.entry_s),
-        "PREOPEN_WEEKEND": "on" if s.weekend else "off",
+        "PREOPEN_WEEKEND": "on" if s.weekend else (",".join(s.weekend_coins) or "off"),
         "PREOPEN_MAX_OPEN_USD": fmt_num(s.max_open_usd),
         "PREOPEN_MAX_EXPOSURE_USD": fmt_num(s.max_exposure_usd),
         "PREOPEN_MAX_DAILY_LOSS_USD": fmt_num(s.max_daily_loss_usd),

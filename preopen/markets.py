@@ -103,13 +103,14 @@ def on_weekend(start: int) -> bool:
 
 def window_starts(now: float, settings: Settings, key: str = "") -> list[int]:
     """The starts of a market's windows to quote, soonest first: on its length's grid, after the new-order cutoff
-    (entry_s), within the range (ahead_s), and off the weekend when PREOPEN_WEEKEND=off (`settings`: the market's own)."""
+    (entry_s), within the range (ahead_s), and off the weekend unless the market quotes it (PREOPEN_WEEKEND: on, or its coin
+    named; `settings`: the market's own)."""
     period = period_of(key) if key else PERIOD_S
     first = (int(now + settings.entry_s) // period + 1) * period
     last = int(now + settings.ahead_s)
     out = []
     for t in range(first, last + 1, period):
-        if not settings.weekend and on_weekend(t):
+        if not settings.quotes_weekend(key) and on_weekend(t):
             continue
         out.append(t)
     return out
