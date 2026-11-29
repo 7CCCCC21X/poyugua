@@ -4,7 +4,7 @@ import json
 import unittest
 from decimal import Decimal as D
 
-from helpers import T0, make_engine, settings, tick
+from helpers import T0, Clock, FakePublic, make_engine, settings, tick
 from test_review_basis import rec
 
 from preopen import config, journal
@@ -150,6 +150,103 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("BTC 15分钟 已改成开场前 90 秒撤单", reply)
         self.assertEqual(e.ms("btc:15m").cancel_s, 90)
         self.assertIn("（BTC 15分钟）", main.review(e, ["btc15m"]).text.splitlines()[0])
+
+
+
+class ProbeTest(unittest.IsolatedAsyncioTestCase):
+    """/probe (python main.py probe): every market quoted, on its own grid, by its own settings."""
+
+    async def run_probe(self, s, now):
+        from preopen.probe import plan, probe
+        pub = FakePublic(Clock(now))
+        for key in s.coins:
+            for t in plan(s, key, now, 1).every:
+                pub.list_window(key, t)
+        return (await probe(s, pub, hours=1, now=now)).splitlines()
+
+    async def test_every_market_by_its_own_settings(self):
+        lines = await self.run_probe(three(), T0 + 400)
+        self.assertIn("单独设置：BTC 15分钟 每边 45¢×10，开场前 120 秒撤单，600 秒内不新挂", lines)
+        heads = {line.split("：")[0]: line.split("；")[0] for line in lines if "场可挂" in line}
+        self.assertEqual(heads, {"BTC": "BTC：接下来 11 场里 11 场可挂", "BTC 15分钟": "BTC 15分钟：接下来 3 场里 3 场可挂",
+                                 "BTC 1小时": "BTC 1小时：接下来 1 场里 1 场可挂"})   # the quarter hours 600 s ahead and more
+        self.assertEqual([line.split("：")[0] for line in lines if line.startswith("发布规律")],
+                         ["发布规律（5分钟）", "发布规律（15分钟）", "发布规律（1小时）"])
+        self.assertIn("最近一场的盘口：", lines)
+        (book,) = [line for line in lines if line.startswith(f"    BTC 15分钟 {mk.hm(START)}：")]
+        self.assertIn("45¢ 已有 0 份排队", book)                                         # at its own price
+        (money,) = [line for line in lines if line.startswith("资金：")]
+        self.assertIn("范围内 15 场，每场挂满要 $9.00～$9.80（看市场）", money)
+        self.assertIn("余额 ≥ $9.80 就能把这 15 场全挂上（挂单合计 $144.60）", money)  # 12 × 9.80 + 3 × 9.00
+
+    async def test_the_five_minute_markets_alone_read_as_before(self):
+        lines = await self.run_probe(settings(), T0 + 400)                               # BTC and ETH, 5 minutes
+        self.assertIn(f"最近一场（{mk.hm(T0 + 900)}）的盘口：", lines)
+        self.assertTrue(any(line.startswith("    BTC：") for line in lines))
+        self.assertTrue(any(line.startswith("发布规律：开场前 23.88 小时发布（中位）；下一场") for line in lines))
+        self.assertTrue(any(line.startswith("资金：范围内 22 场，每场挂满要 $9.80。") for line in lines))
+
+
+class LeftoversTest(unittest.IsolatedAsyncioTestCase):
+    """What still read the global strategy once a market could have its own (11-29)."""
+
+    async def test_the_trades_export_reaches_back_to_the_longest_horizon(self):
+        import main
+        own = {"btc:1h": {"PREOPEN_AHEAD_MINUTES": "180"}}
+        e, *_ = make_engine(settings(PREOPEN_MARKETS="btc,btc:1h", PREOPEN_MARKET_SETTINGS=json.dumps(own)),
+                            clock=Clock(T0 + 3 * 86400))
+        asked = []
+
+        async def account_trades(after, before):
+            asked.append((after, before))
+            return []
+        e.x.live, e.x.account_trades = True, account_trades
+        await main.commander(e.s, e, None, None)("/export", ["成交", "昨天"])
+        lo, hi = journal.span_args(["昨天"], e.now(), [])[0]
+        self.assertEqual(asked, [(lo - 180 * 60 - 600, hi)])                             # the hour's 3 hours, not 1
+
+    async def test_a_short_balance_is_told_by_the_least_a_window_needs(self):
+        own = {"btc:15m": {"PREOPEN_PRICE_CENTS": "30"}}
+        e, clock, pub, x = make_engine(settings(PREOPEN_MARKETS="btc,btc:15m", PREOPEN_MARKET_SETTINGS=json.dumps(own)),
+                                       balance="5")
+        pub.list_window("btc", START)
+        pub.list_window("btc:15m", START)
+        clock.t = T0 + 400
+        await tick(e)
+        await tick(e, 5)                                                                  # the next sweep says why
+        self.assertIn("2 场余额不够", e.budget_note)
+        self.assertIn("一场的第一档要 $6.00 起", e.budget_note)                            # 30¢ × 10 × 2, not 49¢'s $9.80
+
+    async def test_the_check_and_the_page_say_each_markets_need(self):
+        own = {"btc:15m": {"PREOPEN_SHARES": "30"}}                                       # 49¢ × 30 × 2 = $29.40
+        s = settings(PREOPEN_MARKETS="btc,btc:15m", PREOPEN_MARKET_SETTINGS=json.dumps(own))
+        e, *_ = make_engine(s, balance="20")
+        await e.account_once()
+        self.assertIn("⚠️ 余额：$20.00，不够 BTC 15分钟 挂一场（每场 $9.80～$29.40，看市场）", e.check_text())
+        r = e.report()
+        self.assertEqual((r["window_usd"], r["window_low"], r["window_high"], r["buffer"]), (9.8, 9.8, 29.4, -9.4))
+        rich, *_ = make_engine(s, balance="100")
+        await rich.account_once()
+        self.assertIn("每场 $9.80～$29.40（看市场），成交缓冲 $70.60", rich.check_text())
+        alone, *_ = make_engine(settings(), balance="100")
+        await alone.account_once()
+        self.assertIn("每场 $9.80，成交缓冲 $90.20", alone.check_text())                   # one figure, as before
+
+    def test_the_exports_replay_against_the_markets_own_cancel_time(self):
+        from unittest import mock
+        import main
+        from preopen import export
+        e, *_ = make_engine(three())                                                      # BTC 15分钟 at 120 s, the others 60 s
+        with mock.patch.object(journal, "journal", wraps=journal.journal) as review:
+            main.export(e, ["csv"])
+            self.assertIsNone(review.call_args.args[2])                                  # they differ: no one time to compare
+        with mock.patch.object(export, "build", wraps=export.build) as build:
+            export.from_engine(e, None, "全部", e.review_reader())
+            self.assertIsNone(build.call_args.args[2])
+        same, *_ = make_engine(settings(PREOPEN_MARKETS="btc,btc:15m"))
+        with mock.patch.object(journal, "journal", wraps=journal.journal) as review:
+            main.export(same, ["csv"])
+            self.assertEqual(review.call_args.args[2], 60)
 
 
 if __name__ == "__main__":

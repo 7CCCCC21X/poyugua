@@ -105,6 +105,18 @@ class Settings:
         """The settings a market trades by: its own strategy where it has one (PREOPEN_MARKET_SETTINGS), else these."""
         return self.per_market.get(key, self)
 
+    def own_text(self, key: str) -> str:
+        """A market's own strategy, as the operator reads it (what differs from these, the global settings)."""
+        m, g = self.for_market(key), self
+        parts = [f"每边 {m.levels_text()}" if m.levels != g.levels else "",
+                 f"开场前 {m.ahead_s // 60} 分钟内" if m.ahead_s != g.ahead_s else "",
+                 f"深档开场前 {m.deep_ahead_s // 60} 分钟内" if m.deep_ahead_s != g.deep_ahead_s else "",
+                 f"开场前 {m.cancel_s} 秒撤单" if m.cancel_s != g.cancel_s else "",
+                 f"{m.expiry_s} 秒到期" if m.expiry_s != g.expiry_s else "",
+                 f"{m.entry_s} 秒内不新挂" if m.entry_s != g.entry_s else "",
+                 ("周末也挂" if m.weekend else "周末不挂") if m.weekend != g.weekend else ""]
+        return "，".join(x for x in parts if x) or "和全局一样"
+
     @property
     def first(self) -> Level:
         return self.levels[0]

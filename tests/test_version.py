@@ -11,7 +11,7 @@ from preopen import config
 
 ROOT = Path(__file__).resolve().parent.parent / "preopen"
 FILES = ("engine.py", "exchange.py", "markets.py", "config.py", "gamma.py", "ledger.py", "refusals.py")
-FINGERPRINT = "9d0ffd88acff897b"   # of FILES as they are with the last line of config.TRADING_VERSIONS
+FINGERPRINT = "a9a956a6223942f1"   # of FILES as they are with the last line of config.TRADING_VERSIONS
 
 
 def fingerprint() -> str:

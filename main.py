@@ -182,7 +182,7 @@ def export(engine: Engine, args: list[str], read: Any = None) -> Reply:
                      "Excel 文件马上发过来，第一张「总览」写着每张表看什么。", files=[(name, data)])
     stamp = time.strftime("%Y%m%d-%H%M", time.gmtime(now + 8 * 3600))
     with journal.quiet_gc():
-        review = journal.journal(read(lo, hi), now, engine.s.cancel_s, day_type=day_type)
+        review = journal.journal(read(lo, hi), now, engine.current_cancel(), day_type=day_type)
         files = [(f"市场盈亏_{stamp}.csv", journal.markets_csv(review)), (f"每日汇总_{stamp}.csv", journal.daily_csv(review)),
                  (f"成交明细_{stamp}.csv", journal.detail_csv(q for q in read(lo, hi, True) if journal.day_ok(q["start"], day_type))),
                  (f"全部报价_{stamp}.csv", journal.quotes_csv(q for q in read(lo, hi, True) if journal.day_ok(q["start"], day_type))),
@@ -229,8 +229,10 @@ async def export_trades(engine: Engine, args: list[str]) -> Reply:
     if rest:
         return Reply(f"看不懂：{' '.join(rest)}。{EXPORT_USAGE}")
     lo, hi = span or (float("-inf"), float("inf"))
-    # the windows starting in the span were quoted up to the placement horizon before: their fills from then on
-    after = lo - engine.s.ahead_s - 600 if lo != float("-inf") else None
+    # the windows starting in the span were quoted up to the placement horizon before (the longest a market has):
+    # their fills from then on
+    horizon = max(s.ahead_s for s in (engine.s, *engine.s.per_market.values()))
+    after = lo - horizon - 600 if lo != float("-inf") else None
     before = hi if hi != float("inf") else None
     try:
         rows = await engine.x.account_trades(after, before)

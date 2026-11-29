@@ -954,6 +954,7 @@ class Engine:
                 listing = self.listings[slug]
                 cap -= self.need_of(self.fit(self.wanted(listing), min(self.market_room(listing), cap), listing.coin), listing.coin)
         short: collections.Counter = collections.Counter()
+        least: D | None = None   # the least a window short of money needs: its market's first level, both sides
         for t, coin in self.windows_in_range(self.now()):
             slug = mk.slug_of(coin, t)
             if slug not in self.listings or slug in self.queued or slug in self.placing or slug in self.timers:
@@ -964,7 +965,11 @@ class Engine:
                 continue    # out (11-25: more than half of a sweep's 37 ms at 2000 windows x 3 levels)
             levels = self.fit(wanted, min(self.market_room(listing), cap), coin)
             if not levels:
-                short[self.short_of(listing, wanted, cap) or "balance"] += 1
+                why = self.short_of(listing, wanted, cap) or "balance"
+                short[why] += 1
+                if why == "balance":
+                    need = 2 * self.ms(coin).first.usd
+                    least = need if least is None else min(least, need)
                 continue
             cap -= self.need_of(levels, coin)
             self.enqueue(slug)
@@ -972,7 +977,7 @@ class Engine:
         if short["cap"]:
             parts.append(f"{short['cap']} 场等挂单合计上限 PREOPEN_MAX_OPEN_USD=${self.s.max_open_usd}（开场最近的先挂）")
         if short["balance"]:
-            parts.append(f"{short['balance']} 场余额不够（余额 ${self.balance or 0:.2f}，一场的第一档要 ${2 * self.s.first.usd:.2f} 起；"
+            parts.append(f"{short['balance']} 场余额不够（余额 ${self.balance or 0:.2f}，一场的第一档要 ${least or 2 * self.s.first.usd:.2f} 起；"
                          f"各场分别核对余额，不共用）")
         self.budget_note = "；".join(parts)
 
@@ -2834,6 +2839,7 @@ class Engine:
         now = self.now()
         c = self.counts()
         t = self.today()
+        _, low, high, _ = self.window_needs()
 
         def median(values: collections.deque) -> float | None:
             ordered = sorted(values)
@@ -2867,12 +2873,13 @@ class Engine:
         return {
             "now": now, "now_text": mk.hms(now), "mode": self.s.mode(), "live": bool(self.x.live), "paused": self.paused,
             "coins": [mk.name_of(x) for x in self.s.coins], "levels": self.s.levels_text(), "window_usd": float(self.s.window_usd),
+            "window_low": float(low), "window_high": float(high),   # a window's need, the markets' least and most
             "own": [{"market": mk.name_of(k), "text": self.own_text(k)} for k in self.s.coins if k in self.s.per_market],
             "markets": [{"key": k, "name": mk.name_of(k)} for k in self.s.coins],
             "settings": {"ahead_min": self.s.ahead_s // 60, "cancel_s": self.s.cancel_s, "expiry_s": self.s.expiry_s,
                          "entry_s": self.s.entry_s, "weekend": self.s.weekend, "max_open": float(self.s.max_open_usd)},
             "reserved": float(self.reserved()), "balance": float(self.balance) if self.balance is not None else None,
-            "buffer": float(self.balance - self.s.window_usd) if self.balance is not None else None,
+            "buffer": float(self.balance - high) if self.balance is not None else None,
             "refused": self.refused_reason if now < self.refused_until else "",
             "coverage": self.coverage(),
             "rate": rate, "rate_note": refusals.rate_note(rate), "twins": self.twins(),
@@ -2900,6 +2907,13 @@ class Engine:
             "errors": [{"when": mk.hms(ts), "text": text[:300]} for ts, text in list(self.errors)[-10:]][::-1],
         }
 
+    def window_needs(self) -> tuple[dict[str, D], D, D, str]:
+        """What a window of each market quoted needs (every level, both sides: its own strategy's where it has one),
+        the least and the most of them, and the two said for the operator ("$9.80", or "$9.00～$27.00")."""
+        needs = {k: self.ms(k).window_usd for k in self.s.coins} or {"": self.s.window_usd}
+        low, high = min(needs.values()), max(needs.values())
+        return needs, low, high, f"${high:.2f}" if low == high else f"${low:.2f}～${high:.2f}"
+
     def current_cancel(self, keys: Any = None) -> int | None:
         """The cancel time a review of these markets (all that are quoted, when none is named) replays against: theirs
         when they share one, None when they differ (no single setting to compare with, or to change)."""
@@ -2908,15 +2922,7 @@ class Engine:
 
     def own_text(self, key: str) -> str:
         """A market's own strategy, as the operator reads it (what differs from the global settings shown above)."""
-        m, g = self.ms(key), self.s
-        parts = [f"每边 {m.levels_text()}" if m.levels != g.levels else "",
-                 f"开场前 {m.ahead_s // 60} 分钟内" if m.ahead_s != g.ahead_s else "",
-                 f"深档开场前 {m.deep_ahead_s // 60} 分钟内" if m.deep_ahead_s != g.deep_ahead_s else "",
-                 f"开场前 {m.cancel_s} 秒撤单" if m.cancel_s != g.cancel_s else "",
-                 f"{m.expiry_s} 秒到期" if m.expiry_s != g.expiry_s else "",
-                 f"{m.entry_s} 秒内不新挂" if m.entry_s != g.entry_s else "",
-                 ("周末也挂" if m.weekend else "周末不挂") if m.weekend != g.weekend else ""]
-        return "，".join(x for x in parts if x) or "和全局一样"
+        return self.s.own_text(key)
 
     def status_text(self) -> str:
         c = self.counts()
@@ -2989,7 +2995,7 @@ class Engine:
         elif hold:
             verdict = f"⛔ 暂不新挂：{hold}"
         elif not total:
-            verdict = "ℹ️ 范围内没有要挂的场次" + ("（周末不挂）" if not self.s.weekend else "")
+            verdict = "ℹ️ 范围内没有要挂的场次" + ("（周末不挂）" if not any(self.ms(k).weekend for k in self.s.coins) else "")
         elif short:
             verdict = f"⚠️ 范围内 {total} 场，有 {short} 场没挂（原因见「挂单」）"
         elif pending:
@@ -3040,15 +3046,19 @@ class Engine:
         if c["closing"]:
             lines.append(f"ℹ️ 撤单/核对中：{c['closing']} 场")
         lines.append("【资金】")
+        needs, low, high, each = self.window_needs()
         if self.balance is None:
             lines.append("⛔ 余额：还没读到")
         elif now - self.balance_at > BALANCE_STALE_S:
             lines.append(f"⚠️ 余额：${self.balance:.2f}，但 {now - self.balance_at:.0f} 秒没读到新的（读余额一直失败）")
-        elif self.balance < self.s.window_usd:   # the global strategy's window (a market of its own is said apart)
-            lines.append(f"⚠️ 余额：${self.balance:.2f}，不够一场（每场 ${self.s.window_usd:.2f}）")
+        elif self.balance < high:
+            short = [mk.name_of(k) for k, need in needs.items() if self.balance < need]
+            lines.append(f"⚠️ 余额：${self.balance:.2f}，" + ("不够一场" if self.balance < low else
+                         f"不够 {'、'.join(short[:3])}{f' 等 {len(short)} 个市场' if len(short) > 3 else ''} 挂一场")
+                         + f"（每场 {each}{'，看市场' if low != high else ''}）")
         else:
-            lines.append(f"✅ 余额：${self.balance:.2f}（{now - self.balance_at:.0f} 秒前读到），每场 ${self.s.window_usd:.2f}，"
-                         f"成交缓冲 ${self.balance - self.s.window_usd:.2f}")
+            lines.append(f"✅ 余额：${self.balance:.2f}（{now - self.balance_at:.0f} 秒前读到），每场 {each}"
+                         f"{'（看市场）' if low != high else ''}，成交缓冲 ${self.balance - high:.2f}")
         if self.balance_log:
             b = self.balance_log[-1]
             lines.append(f"ℹ️ 记账：{b['day'][5:]} {mk.hm(float(b['at']))[6:]} 记的合计 ${float(b['total']):.2f}（现金 ${float(b['cash']):.2f}"

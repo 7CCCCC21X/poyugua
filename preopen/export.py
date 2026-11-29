@@ -242,7 +242,7 @@ def from_engine(engine: Any, span: tuple[float, float] | None, label: str, read:
     """The file name, the workbook and the span's totals, from the engine's reader (engine.review_reader(), made on the
     event loop), refusal log and settings. Meant for a thread of its own."""
     now = engine.now()
-    data, totals = build(read, now, engine.s.cancel_s, span, label, refusal_log=list(engine.refusal_log),
+    data, totals = build(read, now, engine.current_cancel(), span, label, refusal_log=list(engine.refusal_log),
                          settings=config.current_values(engine.s), settings_log=list(engine.settings_log), mode=engine.s.mode(),
                          coins=coins, versions=list(getattr(engine, "version_log", [])), day_type=day_type,
                          balances=list(getattr(engine, "balance_log", [])))

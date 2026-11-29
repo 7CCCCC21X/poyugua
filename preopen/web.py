@@ -495,6 +495,9 @@ const native = !!(tg && tg.isVersionAtLeast && tg.isVersionAtLeast("6.2"));
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const money = (v) => v == null ? "—" : (v < 0 ? "-$" : "$") + Math.abs(Number(v)).toFixed(2);
+// a window's need: one figure, or the markets' least and most when some have their own strategy
+const perWindow = (d) => d.window_low != null && d.window_low !== d.window_high ? `${money(d.window_low)}～${money(d.window_high)}` : money(d.window_high ?? d.window_usd);
+const someShort = (d) => d.balance != null && d.window_low != null && d.balance >= d.window_low;   // short of the most only
 const signed = (v) => v == null ? "—" : `<span class="${v >= 0 ? "good" : "bad"}">${v >= 0 ? "+" : "-"}$${Math.abs(Number(v)).toFixed(2)}</span>`;
 const pct = (v) => v == null ? "—" : Number(v).toFixed(1) + "%";
 const secs = (v) => v == null ? "—" : (v >= 3600 ? (v / 3600).toFixed(1) + " 小时" : v >= 60 ? Math.round(v / 60) + " 分" : Math.round(v) + " 秒");
@@ -557,7 +560,7 @@ function renderTop(d) {
   $("runstate").textContent = d.paused ? "已暂停" : "运行中"; $("runstate").className = "badge " + (d.paused ? "pause" : "run");
   const t = d.today || {};
   $("bar").innerHTML = [`挂着 <b>${d.windows}</b> 场 <b>${d.resting}</b> 张`, `余额 <b>${money(d.balance)}</b>`,
-    `每场占用 ${money(d.window_usd)}` + (d.buffer != null && d.buffer < 0 ? ` <span class="warn">余额不够一场</span>` : ""), `今日盈亏 ${signed(t.pnl || 0)}`, d.unknown ? `<span class="warn">状态不明 ${d.unknown}</span>` : "", `更新 ${esc(d.now_text)}`]
+    `每场占用 ${perWindow(d)}` + (d.buffer != null && d.buffer < 0 ? ` <span class="warn">${someShort(d) ? "有的市场余额不够一场" : "余额不够一场"}</span>` : ""), `今日盈亏 ${signed(t.pnl || 0)}`, d.unknown ? `<span class="warn">状态不明 ${d.unknown}</span>` : "", `更新 ${esc(d.now_text)}`]
     .filter(Boolean).map((x) => `<span>${x}</span>`).join("");
   $("pauseBtn").disabled = d.paused; $("resumeBtn").disabled = !d.paused;
   $("stamp").textContent = "北京时间 " + d.now_text;
@@ -572,8 +575,8 @@ function renderOverview(d) {
   const t = d.today || {};
   $("cards").innerHTML = [
     card("挂着", `${d.windows} 场`, `${d.resting} 张单，合计 ${money(d.reserved)}` + (d.unknown ? `，<span class="warn">${d.unknown} 张状态不明</span>` : "")),
-    card("余额", money(d.balance), `每场占用 ${money(d.window_usd)}，各场不共用` + (d.buffer == null ? "" :
-      d.buffer < 0 ? `<br><span class="warn">不够一场，挂不了</span>` : `<br>成交缓冲 ${money(d.buffer)}`) +
+    card("余额", money(d.balance), `每场占用 ${perWindow(d)}，各场不共用` + (d.buffer == null ? "" :
+      d.buffer < 0 ? `<br><span class="warn">${someShort(d) ? "有的市场不够一场，那些挂不了" : "不够一场，挂不了"}</span>` : `<br>成交缓冲 ${money(d.buffer)}`) +
       (d.settings.max_open ? `<br>挂单合计上限 ${money(d.settings.max_open)}` : "")),
     card("今天成交", `${t.fills || 0} 场`, `双边 ${t.both || 0}，已结算 ${t.settled || 0}`),
     card("今天盈亏", signed(t.pnl || 0), "已结算部分"),
