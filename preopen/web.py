@@ -663,10 +663,11 @@ function marketsCard(it) {
       : (f.presets || []).map((p) => `<span class="chip ${String(p) === String(v) ? "on" : ""}" data-mset="${name}" data-value="${esc(p)}">${esc(optionLabel(f, p))}</span>`).join("");
     const input = f.kind === "choice" ? "" : `<div class="custom"><input id="min-${name}" value="${esc(v)}" placeholder="${f.kind === "text" ? "如 48x20,47x40" : "自定义"}"><button class="small" data-msave="${name}">保存</button></div>`;
     return `<div class="mrow"><div class="head"><span class="name">${esc(g.label)}</span><span><span class="val">${esc(optionLabel(f, v))}</span> ` +
-      (own ? `<span class="own">单独设置</span> · <a class="link" data-mreset="${name}">跟随全局（${esc(optionLabel(f, g.value))}）</a>` : '<span class="muted small">跟随全局</span>') +
+      (own ? `<span class="own">单独设置</span> <span class="muted small">（全局是 ${esc(optionLabel(f, g.value))}）</span> · <a class="link" data-mreset="${name}">改回跟随全局</a>`
+        : '<span class="muted small">跟随全局</span>') +
       `</span></div><div class="chips">${picks}</div>${input}</div>`;
   }).join("") + "</div>";
-  if (Object.keys(m.own).length) html += `<button class="small secondary" data-mresetall="1">${esc(m.label)} 全部跟随全局</button>`;
+  if (Object.keys(m.own).length) html += `<button class="small secondary" data-mresetall="1">${esc(m.label)} 全部改回跟随全局</button>`;
   return html;
 }
 function settingCard(it) {
