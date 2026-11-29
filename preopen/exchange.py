@@ -289,6 +289,7 @@ def signing_speed(rounds: int = 5) -> tuple[str, float]:
 
 
 PRIVATE_FIELDS = {"owner", "maker_address"}   # who an order or trade belongs to: left out of what is exported
+TRANSFERS_MAX = 10_000    # /deposits reads the activity this far at most (a page is 500 rows)
 
 
 def _plain(v: Any) -> Any:
@@ -871,6 +872,31 @@ class LiveExchange:
                 continue
             rows.append((ts or 0.0, _plain(t)))
         return [r for _, r in sorted(rows, key=lambda r: r[0])]
+
+    async def account_transfers(self, after: float | None = None, before: float | None = None) -> list[dict]:
+        """The account's deposits and withdrawals as Polymarket's activity lists them (the data API's DEPOSIT and
+        WITHDRAWAL rows of the wallet: pUSD credited to it, or sent out), from `after` to `before` (epoch seconds; None:
+        no bound, the whole history), the oldest first, each {"type", "at", "amount", "tx"}: without the profile fields
+        the rows carry (name, pseudonym, bio, picture). For /deposits. A claim of winnings is no deposit (REDEEM)."""
+        lo = int(after) if after is not None and math.isfinite(after) else None
+        hi = math.ceil(before) if before is not None and math.isfinite(before) else None
+        bounds: dict[str, Any] = {"start": max(lo or 1, 1), "end": hi} if lo is not None or hi is not None else {"full_history": True}
+        rows: list[dict] = []
+        async for page in self.client.list_activity(user=self.wallet, activity_types=["DEPOSIT", "WITHDRAWAL"],
+                                                    page_size=500, **bounds):
+            for a in page.items:
+                kind = str(getattr(getattr(a, "type", None), "value", getattr(a, "type", "")) or "")
+                at = getattr(a, "timestamp", None)
+                ts = at.timestamp() if hasattr(at, "timestamp") else None
+                if kind not in ("DEPOSIT", "WITHDRAWAL") or ts is None:
+                    continue
+                if (after is not None and ts < after) or (before is not None and ts >= before):
+                    continue
+                rows.append({"type": kind, "at": ts, "amount": str(getattr(a, "amount", None) or 0),
+                             "tx": str(getattr(a, "transaction_hash", None) or "")})
+            if len(rows) >= TRANSFERS_MAX:
+                break
+        return sorted(rows, key=lambda r: r["at"])
 
     def identity(self) -> str:
         """The account the orders and records belong to: the wallet (the funds) and the signer (the API key's owner,

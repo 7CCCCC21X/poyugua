@@ -17,6 +17,7 @@ import signal
 import socket
 import sys
 import time
+from decimal import Decimal as D
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +85,10 @@ REVIEW_USAGE = ("用法：/review（全部）、/review 今天、/review 昨天�
 EXPORT_USAGE = ("用法：/export（点按钮选时间）、/export 今天、/export 昨天、/export 7（最近 7 天）、/export 11-20、/export 11-18 11-20、"
                 "/export 更新（上次改参数或更新版本以来）、/export 全部、/export 30 周末、/export 工作日；/export csv 7 = 旧的 CSV 文件；"
                 "对账用：/export 账本 [时间] = 账本原始记录，/export 成交 [时间] = 交易所的成交记录")
+DEPOSITS_USAGE = "用法：/deposits（全部）、/deposits 今天、/deposits 昨天、/deposits 7（最近 7 天）、/deposits 11-29、/deposits 11-25 11-29"
+TRANSFERS_SHOWN = 20   # /deposits lists the latest this many one by one (its totals are over all of them)
+TRANSFERS_NOTE = ("数据来自 Polymarket 官方的账户动态，按钱包地址查。从别的链或交易所转来的，到账后才会出现在这里；"
+                  "领取赢的钱（Claim）不算充值，不在这里。")
 RAW_WORDS = {"账本", "原始", "原始记录", "db", "raw"}           # /export 账本: the ledger's records as stored
 TRADE_WORDS = {"成交", "交易所成交", "成交记录", "trades"}      # /export 成交: the exchange's trades of the account
 RANGE_BUTTONS = (("今天", "today"), ("昨天", "yesterday"), ("近 7 天", "7"), ("近 30 天", "30"), ("全部", "all"), ("上次更新起", "update"))
@@ -104,6 +109,7 @@ def range_buttons(prefix: str, engine: Engine | None = None) -> list[list[dict]]
     if prefix == "exp_":  # an audit's files: the records as stored, and the exchange's side of them
         rows.append([{"text": "账本原始记录（对账用）", "callback_data": "exp_raw"},
                      {"text": "交易所成交记录（对账用）", "callback_data": "exp_trades"}])
+        rows.append([{"text": "💰 充值提现记录", "callback_data": "exp_transfers"}])
     return rows
 
 
@@ -160,7 +166,8 @@ def export(engine: Engine, args: list[str], read: Any = None) -> Reply:
         names = ["总览"] + [name for name, _ in xls.GUIDE]
         return Reply(f"📤 导出哪段时间的复盘数据？一个 Excel 文件，里面 {len(names)} 张表：{'、'.join(names)}"
                      "（第一张表说明每张表看什么）。要拿去复盘分析，把这个文件直接发过去就行。\n"
-                     "要找人对账（核对实盘到底赚了多少）：点最下面的「账本原始记录」和「交易所成交记录」，两个文件一起发过去。",
+                     "要找人对账（核对实盘到底赚了多少）：点下面的「账本原始记录」和「交易所成交记录」，两个文件一起发过去；"
+                     "「充值提现记录」列出账户的每笔充值和提现（也可以发 /deposits）。",
                      {"inline_keyboard": range_buttons("exp_", engine)})
     now = engine.now()
     if args[0].strip().lower() in RAW_WORDS:
@@ -215,6 +222,43 @@ def export_raw(engine: Engine, args: list[str], read: Any = None) -> Reply:
                  "里面没有私钥、API Key 和钱包地址。要和交易所对账，再发 /export 成交 拿交易所那边的成交记录，按订单号对上。"
                  + (f"\n⚠️ 记录太多，只发了最早的 {n} 条（每个文件最多 40 MB）：后面的用更短的时间再导，比如 /export 账本 7" if cut else ""),
                  files=files)
+
+
+async def deposits(engine: Engine, args: list[str]) -> Reply:
+    """/deposits [time]: the account's deposits and withdrawals as Polymarket's activity lists them (the wallet's
+    DEPOSIT and WITHDRAWAL rows), the totals and the latest ones; all of them for no time."""
+    if not getattr(engine.x, "live", False) or not hasattr(engine.x, "account_transfers"):
+        return Reply("模拟盘没有真实账户，查不到充值记录（实盘时按钱包地址查 Polymarket 的账户动态）")
+    now = engine.now()
+    try:
+        span, label, rest = journal.span_args(args, now, engine.update_points())
+    except ValueError as error:
+        return Reply(f"{error}。{DEPOSITS_USAGE}")
+    if rest:
+        return Reply(f"看不懂：{' '.join(rest)}。{DEPOSITS_USAGE}")
+    lo, hi = span or (float("-inf"), float("inf"))
+    try:
+        rows = await engine.x.account_transfers(lo if lo != float("-inf") else None, hi if hi != float("inf") else None)
+    except Exception as error:
+        return Reply(f"读充值记录失败：{str(error)[:200]}，稍后再试")
+    label = label or "全部"
+    if not rows:
+        return Reply(f"💰 {label}没有充值或提现记录。\n{TRANSFERS_NOTE}")
+    money = {kind: [D(r["amount"]) for r in rows if r["type"] == kind] for kind in ("DEPOSIT", "WITHDRAWAL")}
+    paid_in, paid_out = sum(money["DEPOSIT"], D(0)), sum(money["WITHDRAWAL"], D(0))
+    net = paid_in - paid_out
+    lines = [f"💰 {label}的充值和提现：充值 {len(money['DEPOSIT'])} 笔 ${paid_in:,.2f}，提现 {len(money['WITHDRAWAL'])} 笔 "
+             f"${paid_out:,.2f}，净转入 {'-' if net < 0 else '+'}${abs(net):,.2f}",
+             f"最近 {min(len(rows), TRANSFERS_SHOWN)} 笔（北京时间）："]
+    for r in reversed(rows[-TRANSFERS_SHOWN:]):
+        deposit = r["type"] == "DEPOSIT"
+        tx = str(r.get("tx") or "")
+        lines.append(f"  {mk.hm(r['at'])}  {'充值 +' if deposit else '提现 -'}${D(r['amount']):,.2f}"
+                     + (f"  交易 {tx[:6]}…{tx[-4:]}" if len(tx) > 12 else ""))
+    if len(rows) > TRANSFERS_SHOWN:
+        lines.append(f"（只列了最近 {TRANSFERS_SHOWN} 笔，上面的合计按这段时间全部 {len(rows)} 笔算；要看更早的，加上时间，比如 /deposits 30）")
+    lines.append(TRANSFERS_NOTE)
+    return Reply("\n".join(lines))
 
 
 async def export_trades(engine: Engine, args: list[str]) -> Reply:
@@ -279,6 +323,8 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
             except ValueError:
                 return "看不懂这个撤单时间"
             return await set_cancel(engine, console, seconds, market)
+        if cmd in ("/deposits", "/deposit", "/exp_transfers"):   # the account's deposits and withdrawals
+            return await deposits(engine, args if cmd != "/exp_transfers" else [])
         if (cmd == "/export" and args and args[0].strip().lower() in TRADE_WORDS) or cmd == "/exp_trades":
             return await export_trades(engine, args[1:] if cmd == "/export" else [])   # the exchange, on the event loop
         if cmd == "/export":
