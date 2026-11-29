@@ -559,7 +559,8 @@ function renderTop(d) {
   $("mode").textContent = d.mode; $("mode").className = "badge " + (d.live ? "live" : "paper");
   $("runstate").textContent = d.paused ? "已暂停" : "运行中"; $("runstate").className = "badge " + (d.paused ? "pause" : "run");
   const t = d.today || {};
-  $("bar").innerHTML = [`挂着 <b>${d.windows}</b> 场 <b>${d.resting}</b> 张`, `余额 <b>${money(d.balance)}</b>`,
+  const going = d.withdrawing || 0;   // of the resting orders, those being withdrawn (on the book till the cancel is confirmed)
+  $("bar").innerHTML = [`挂着 <b>${d.windows}</b> 场 <b>${d.resting - going}</b> 张` + (going ? ` <span class="muted">另有 ${going} 张正在撤</span>` : ""), `余额 <b>${money(d.balance)}</b>`,
     `每场占用 ${perWindow(d)}` + (d.buffer != null && d.buffer < 0 ? ` <span class="warn">${someShort(d) ? "有的市场余额不够一场" : "余额不够一场"}</span>` : ""), `今日盈亏 ${signed(t.pnl || 0)}`, d.unknown ? `<span class="warn">状态不明 ${d.unknown}</span>` : "", `更新 ${esc(d.now_text)}`]
     .filter(Boolean).map((x) => `<span>${x}</span>`).join("");
   $("pauseBtn").disabled = d.paused; $("resumeBtn").disabled = !d.paused;
@@ -574,7 +575,8 @@ function renderOverview(d) {
   $("hold").hidden = !hold && !d.budget_note; $("hold").textContent = [hold && ("暂不新挂：" + hold), d.pause_detail && ("暂停时：" + d.pause_detail), d.budget_note && ("资金：" + d.budget_note)].filter(Boolean).join("　");
   const t = d.today || {};
   $("cards").innerHTML = [
-    card("挂着", `${d.windows} 场`, `${d.resting} 张单，合计 ${money(d.reserved)}` + (d.unknown ? `，<span class="warn">${d.unknown} 张状态不明</span>` : "")),
+    card("挂着", `${d.windows} 场`, `${d.resting - (d.withdrawing || 0)} 张单，合计 ${money(d.reserved - (d.withdrawing_usd || 0))}` + (d.unknown ? `，<span class="warn">${d.unknown} 张状态不明</span>` : "") +
+      (d.withdrawing ? `<br><span class="muted">另有 ${d.withdrawing} 张正在撤（${money(d.withdrawing_usd)}），撤完就不算了</span>` : "")),
     card("余额", money(d.balance), `每场占用 ${perWindow(d)}，各场不共用` + (d.buffer == null ? "" :
       d.buffer < 0 ? `<br><span class="warn">${someShort(d) ? "有的市场不够一场，那些挂不了" : "不够一场，挂不了"}</span>` : `<br>成交缓冲 ${money(d.buffer)}`) +
       (d.settings.max_open ? `<br>挂单合计上限 ${money(d.settings.max_open)}` : "")),

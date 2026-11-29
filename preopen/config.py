@@ -115,7 +115,7 @@ class Settings:
                  f"{m.expiry_s} 秒到期" if m.expiry_s != g.expiry_s else "",
                  f"{m.entry_s} 秒内不新挂" if m.entry_s != g.entry_s else "",
                  ("周末也挂" if m.weekend else "周末不挂") if m.weekend != g.weekend else ""]
-        return "，".join(x for x in parts if x) or "和全局一样"
+        return "，".join(x for x in parts if x) or "现在和全局一样（是单独设的：以后改全局，它不跟着变）"
 
     @property
     def first(self) -> Level:

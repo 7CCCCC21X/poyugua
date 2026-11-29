@@ -57,6 +57,9 @@ LEADS_KEPT = 5            # a coin's listings are expected by the median lead of
                           # a V2 market opens after 9.4 (11-25, on a paper run beside a probe)
 HOLD_RETRY_S = 5          # a window held back (pause, cooldown, stale snapshot) is tried again this long on
 BUDGET_RETRY_S = 30       # ...held back by the budget
+NOT_REQUOTED = {"设置不同（周末不挂）": "周末不挂", "设置不同（不再挂这个市场）": "不再挂这个市场",   # a settings change's
+                "设置不同（档位减少）": "档位减少", "设置不同（超出提前范围）": "离开场太远，进了范围再挂"}   # withdrawals
+                                                                                             # not quoted again now
 ARM_RETRY_S = 0.2         # a fresh listing the CLOB does not accept yet is asked again this often from the moment it is
 ARM_FAST_UNTIL_S = 120    # found, to this age. Measured 11-25 over seven listings: V2 markets are opened in batches ten
                           # seconds apart, a market by the first batch 9.4 s or more after its creation: 9.4-10.2 s for
@@ -264,6 +267,8 @@ class Engine:
                                               # never leaves an order unmanaged); kept in the ledger across a restart
         self.ghost_at = 0.0
         self.hedges_kept = 0                  # half-filled records new settings left resting (their other side pairs)
+        self.withdrawn = {"requote": set(), "dropped": set(), "reasons": collections.Counter()}   # the last settings
+                                              # change's windows: quoted again under the new settings, or no more
         self.unsaved: dict[str, dict] = {}    # records a failed write did not keep: written with the next write
         self.unsaved_kv: dict[str, str] = {}  # the same for the key-value notes (ghosts, the settings log, the pause)
         self.undeleted: set[str] = set()      # records forgotten while the ledger could not be written: deleted then
@@ -742,6 +747,12 @@ class Engine:
                     total += dnum(q["price"]) * max(D(0), dnum(q["shares"]) - dnum(o.get("filled")))
         self._reserved = (self.version, total)
         return total
+
+    def withdrawing_usd(self) -> D:
+        """Of reserved(): the orders being withdrawn (their record closing), still on the book till the cancel is confirmed."""
+        return sum((dnum(q["price"]) * max(D(0), dnum(q["shares"]) - dnum(o.get("filled")))
+                    for q in self.open_quotes() if q["phase"] == "closing"
+                    for o in q["orders"].values() if o["state"] in MAY_REST), D(0))
 
     def unmanaged_usd(self, market: str | None = None) -> D:
         """The open BUYs on the account that are not the bot's (the website, another strategy): one market's, or all."""
@@ -2255,10 +2266,15 @@ class Engine:
             self.balance = new.paper_balance
         changed = 0
         self.hedges_kept = 0
+        self.withdrawn = {"requote": set(), "dropped": set(), "reasons": collections.Counter()}
         for q in self.open_quotes():
             if q["phase"] == "active" and (why := self.settings_withdraw(q)):
                 self.close(q, why, free=True)
                 changed += 1
+                gone = NOT_REQUOTED.get(why)   # said by the window, quoted again or not (the count is of levels)
+                self.withdrawn["dropped" if gone else "requote"].add(q["slug"])
+                if gone:
+                    self.withdrawn["reasons"][gone] += 1
         self.full_scan_at = self.sweep_at = 0.0  # new coins, a wider range: looked for at the next poll
         self.version += 1
         return changed
@@ -2768,10 +2784,14 @@ class Engine:
         return self.per_version("counts", self._counts)
 
     def _counts(self) -> dict[str, Any]:
+        """resting_closing: of the resting orders, those being withdrawn (their record closing: on the book until the
+        cancel is confirmed)."""
         active = [q for q in self.open_quotes() if q["phase"] == "active"]
         states = [o["state"] for q in self.open_quotes() for o in q["orders"].values()]
         windows = {q["slug"] for q in active if any(o["state"] == "open" for o in q["orders"].values())}
         return {"active": len(active), "windows": len(windows), "resting": states.count("open"),
+                "resting_closing": sum(1 for q in self.open_quotes() if q["phase"] == "closing"
+                                       for o in q["orders"].values() if o["state"] == "open"),
                 "sending": states.count("placing") + states.count("prepared"), "unknown": states.count("unknown"),
                 "closing": sum(1 for q in self.open_quotes() if q["phase"] == "closing")}
 
@@ -2887,6 +2907,7 @@ class Engine:
                          for g in refusals.summary(self.refusal_log, now, 24)[:6]],
             "unmanaged": len(self.unmanaged), "unmanaged_usd": float(self.unmanaged_usd()),
             "windows": c["windows"], "resting": c["resting"], "unknown": c["unknown"], "closing": c["closing"],
+            "withdrawing": c["resting_closing"], "withdrawing_usd": float(self.withdrawing_usd()),   # of resting, reserved
             "listed_until": mk.hm(listed_until) if listed_until else "",
             "next_listing": {"start": mk.hm(coming[0]), "expected": mk.hms(coming[1])} if coming else None,
             "lags": {"open": median(self.open_lags), "place": median(self.place_lags), "cancel": median(self.cancel_lags),
@@ -2926,6 +2947,7 @@ class Engine:
 
     def status_text(self) -> str:
         c = self.counts()
+        going = self.withdrawing_usd() if c["resting_closing"] else D(0)
         t = self.today()
         now = self.now()
         front = self.frontier(now)
@@ -2937,8 +2959,9 @@ class Engine:
             f"时间：开场前 {self.s.ahead_s // 60} 分钟内的场次；开场前 {self.s.cancel_s} 秒撤单，{self.s.expiry_s} 秒到期，"
             f"{self.s.entry_s} 秒内不新挂" + ("" if self.s.weekend else "；周末不挂"),
             *(f"单独设置：{mk.name_of(k)} {self.own_text(k)}" for k in self.s.coins if k in self.s.per_market),
-            f"挂着：{c['windows']} 场 {c['resting']} 张单，合计 ${self.reserved():.2f}"
+            f"挂着：{c['windows']} 场 {c['resting'] - c['resting_closing']} 张单，合计 ${self.reserved() - going:.2f}"
             + (f"（上限 ${self.s.max_open_usd}）" if self.s.max_open_usd else "")
+            + (f"；另有 {c['resting_closing']} 张正在撤（${going:.2f}，撤完就不算了）" if c["resting_closing"] else "")
             + (f"；余额 ${self.balance:.2f}" if self.balance is not None else "；余额未读到"),
         ]
         cov = self.coverage()
@@ -3063,7 +3086,9 @@ class Engine:
             b = self.balance_log[-1]
             lines.append(f"ℹ️ 记账：{b['day'][5:]} {mk.hm(float(b['at']))[6:]} 记的合计 ${float(b['total']):.2f}（现金 ${float(b['cash']):.2f}"
                          f" + 未结算 ${float(b['unsettled']):.2f} + 待领取 ${float(b['unclaimed']):.2f}），每天北京时间 0 点自动记一次")
+        going = self.withdrawing_usd()
         lines.append(f"ℹ️ 挂单合计：${self.reserved():.2f}" + (f"（上限 ${self.s.max_open_usd}）" if self.s.max_open_usd else "")
+                     + (f"（其中 ${going:.2f} 正在撤）" if going else "")
                      + (f"；账户里另有 {len(self.unmanaged)} 张别的挂单 ${self.unmanaged_usd():.2f}" if self.unmanaged else ""))
         claims = collections.Counter(str(q.get("redeem") or "") for q in self.ledger.rows.values())
         queued, by_hand = claims["pending"] + claims["retry"], claims["failed"] + claims["manual"]

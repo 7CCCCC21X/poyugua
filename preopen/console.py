@@ -318,14 +318,22 @@ class Console:
                 config.save_overrides(self.path, previous)   # trading with live orders left behind)
                 self.overrides = previous
             return ok, text
-        withdrawn = self.engine.apply_settings(new)
-        text = f"已保存：{what}" + (f"（{'；'.join(diff)}）" if diff else "（数值没变）")
-        if withdrawn:
-            text += f"；{withdrawn} 场和新设置不符，撤掉后按新设置重挂"
+        self.engine.apply_settings(new)
+        text = f"已保存：{what}" + (f"（{'；'.join(diff)}）" if diff else "（数值没变）") + self.withdrawn_text()
         if self.engine.hedges_kept:
             text += f"；{self.engine.hedges_kept} 场有成交，另一边留着配对（不按新设置重挂，到撤单时间照常撤）"
         self.notify("🛠 网页改了设置：" + text)
         return True, text
+
+    def withdrawn_text(self) -> str:
+        """What the settings change withdrew, by window (a window's levels together): quoted again under the new
+        settings, or not (周末不挂, a market off, fewer levels, out of the range for now)."""
+        w = getattr(self.engine, "withdrawn", None) or {}
+        again, gone = len(w.get("requote") or ()), len(w.get("dropped") or ())
+        text = f"；{again} 场和新设置不符，撤掉后按新设置重挂" if again else ""
+        if gone:
+            text += f"；{gone} 场撤掉、不再挂（{'、'.join(w['reasons'])}）"
+        return text
 
     async def change_market(self, market: str, values: dict[str, str] | None, what: str, via: str = "网页",
                             reset: list[str] | None = None, reset_all: bool = False) -> tuple[bool, str]:
@@ -360,10 +368,8 @@ class Console:
         diff = [f"{k} {before[k] or '（空）'} → {after[k] or '（空）'}" for k in after if before.get(k) != after.get(k) and k != "PREOPEN_MARKET_SETTINGS"]
         config.save_overrides(self.path, trial)
         self.overrides = trial
-        withdrawn = self.engine.apply_settings(new, via=f"{via}：{what}")
-        text = f"已保存：{what}" + (f"（{'；'.join(diff)}）" if diff else "（数值没变）")
-        if withdrawn:
-            text += f"；{withdrawn} 场的挂单按新的到期时间撤掉重挂"
+        self.engine.apply_settings(new, via=f"{via}：{what}")
+        text = f"已保存：{what}" + (f"（{'；'.join(diff)}）" if diff else "（数值没变）") + self.withdrawn_text()
         if self.engine.hedges_kept:
             text += f"；{self.engine.hedges_kept} 场有成交，另一边留着配对（到撤单时间照常撤）"
         self.notify("🛠 改了设置：" + text)
