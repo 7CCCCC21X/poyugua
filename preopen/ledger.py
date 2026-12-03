@@ -173,6 +173,27 @@ class Ledger:
         except OSError:
             return None
 
+    def markets_seen(self) -> list[str]:
+        """The markets ("eth", "btc:15m") with a record, working or archived: a market no longer quoted keeps its
+        history, and the review's and the export's filters offer it. The archive's keys begin with the window's slug,
+        so its markets are found by skipping along the key index from one market's keys to the next: a lookup a market,
+        whatever the archive's size."""
+        seen = {str(q["coin"]) for q in list(self.rows.values()) if q.get("coin")}
+        after = ""
+        while True:
+            with self.lock:
+                row = self.conn.execute("SELECT key, data FROM archive WHERE key > ? ORDER BY key LIMIT 1", (after,)).fetchone()
+            if row is None:
+                return sorted(seen)
+            try:
+                coin = str(json.loads(row[1]).get("coin") or "")
+            except ValueError:
+                coin = ""
+            if coin:
+                seen.add(coin)
+            prefix = row[0].split("#", 1)[0].rsplit("-", 1)[0]   # "eth-updown-5m" of "eth-updown-5m-<start>#0@0"
+            after = prefix + "-\uffff"                          # past every key of this market
+
     def archive_count(self) -> int:
         with self.lock:
             return int(self.conn.execute("SELECT COUNT(*) FROM archive").fetchone()[0])

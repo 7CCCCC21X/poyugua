@@ -553,8 +553,10 @@ async function api(path, opts = {}) {
   try {
     const r = await fetch(path, Object.assign({credentials: "same-origin", signal: ctl.signal}, opts, {headers}));
     if (r.status === 401) { showLogin(await r.json().catch(() => ({}))); throw new Error("sign in"); }
-    const ct = r.headers.get("Content-Type") || "";
-    return {status: r.status, data: ct.includes("spreadsheetml") ? await r.blob() : ct.includes("json") ? await r.json().catch(() => ({})) : await r.text()};
+    const ct = r.headers.get("Content-Type") || "", cd = r.headers.get("Content-Disposition") || "";
+    const star = /filename\*=UTF-8''([^;]+)/i.exec(cd), plain = /filename="([^"]+)"/i.exec(cd);
+    let name = ""; try { name = star ? decodeURIComponent(star[1]) : plain ? plain[1] : ""; } catch (e) { name = plain ? plain[1] : ""; }
+    return {status: r.status, name, data: ct.includes("spreadsheetml") ? await r.blob() : ct.includes("json") ? await r.json().catch(() => ({})) : await r.text()};
   } finally { clearTimeout(timer); }
 }
 // what the answer to a write says: done only when the server said so; anything else (an error page, a body that is not
@@ -931,7 +933,8 @@ async function loadOrders() {
   for (const el of document.querySelectorAll("[data-otab]")) el.onclick = () => { state.ordersTab = el.dataset.otab; store.set("ordersTab", state.ordersTab); loadOrders(); };
   // the market filter follows the markets quoted (a market turned on later appears; one chosen and since turned off
   // stays, said so: never a filter that shows 全部市场 and asks for another)
-  const ms = (state.report && state.report.markets) || [], sig = ms.map((m) => m.key).join(",") + "|" + state.coin;
+  const ms = (d.markets || (state.report && state.report.markets) || []).map((m) => ({key: m.key, name: m.name + (m.on === false ? "（已不挂）" : "")}));
+  const sig = ms.map((m) => m.key).join(",") + "|" + state.coin;
   if ($("coinFilter").dataset.sig !== sig) {
     $("coinFilter").innerHTML = '<option value="">全部市场</option>' + ms.map((m) => `<option value="${esc(m.key)}">${esc(m.name)}</option>`).join("") +
       (state.coin && !ms.some((m) => m.key === state.coin) ? `<option value="${esc(state.coin)}">${esc(state.coin)}（已不挂）</option>` : "");
@@ -1012,6 +1015,7 @@ function renderFilters(info) {
   for (const el of document.querySelectorAll("[data-jd]")) el.onclick = () => loadJournal({day: el.dataset.jd});
   const named = {};
   for (const m of (state.report && state.report.markets) || []) named[m.key] = m.name;
+  for (const m of (state.journal && state.journal.markets) || []) if (!(m.key in named)) named[m.key] = m.name + (m.on ? "" : "（已不挂）");
   const coins = Object.keys(named);
   for (const c of state.jCoins) if (!coins.includes(c)) coins.push(c);
   $("jCoins").innerHTML = `<button type="button" class="chip ${state.jCoins.length ? "" : "on"}" aria-pressed="${!state.jCoins.length}" data-jc="">全部</button>` +
@@ -1376,7 +1380,7 @@ async function download(kind) {
   const r = await api("/api/journal.csv?kind=" + kind + "&" + jQuery());
   if (r.status !== 200) return toast((r.data && r.data.error) || "导出失败", true);
   const url = URL.createObjectURL(new Blob([r.data], {type: "text/csv;charset=utf-8"}));
-  const a = document.createElement("a"); a.href = url; a.download = `${kind}-${((state.journal && state.journal.span && state.journal.span.label) || "全部").replace(/[\s:～]/g, "")}.csv`;
+  const a = document.createElement("a"); a.href = url; a.download = r.name || `${kind}-${((state.journal && state.journal.span && state.journal.span.label) || "全部").replace(/[\s:～]/g, "")}.csv`;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
   if (initData) toast("Telegram 里可能下载不了：发 /export 让机器人把文件发给你");
@@ -1386,7 +1390,7 @@ $("csvMarkets").onclick = () => download("markets");
 $("xlsxAll").onclick = async () => {
   const r = await api("/api/journal.xlsx?" + jQuery()); if (r.status !== 200) return toast((r.data && r.data.error) || "导出失败", true);
   const url = URL.createObjectURL(r.data);
-  const a = document.createElement("a"); a.href = url; a.download = `复盘_${((state.journal && state.journal.span && state.journal.span.label) || "全部").replace(/[\s:～]/g, "")}.xlsx`;
+  const a = document.createElement("a"); a.href = url; a.download = r.name || `复盘_${((state.journal && state.journal.span && state.journal.span.label) || "全部").replace(/[\s:～]/g, "")}.xlsx`;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
   if (initData) toast("Telegram 里可能下载不了：在机器人里点 📤 导出");

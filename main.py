@@ -83,6 +83,7 @@ REVIEW_USAGE = ("用法：/review（全部）、/review 今天、/review 昨天�
                 "/review btc:15m（BTC 15 分钟；btc:1h = 1 小时）；"
                 "加「周末」或「工作日」只看那几天：/review 周末、/review 30 周末、/review 更新 工作日")
 EXPORT_USAGE = ("用法：/export（点按钮选时间）、/export 今天、/export 昨天、/export 7（最近 7 天）、/export 11-20、/export 11-18 11-20、"
+                "/export eth（只导一个市场，已经不挂的也行）、/export btc:15m 7、"
                 "/export 更新（上次改参数或更新版本以来）、/export 全部、/export 30 周末、/export 工作日；/export csv 7 = 旧的 CSV 文件；"
                 "对账用：/export 账本 [时间] = 账本原始记录，/export 成交 [时间] = 交易所的成交记录")
 DAYS_USAGE = ("用法：/days（全部，列最近 31 天）、/days 7（最近 7 天）、/days 11-18 11-28、/days 更新（上次更新起）、/days btc、"
@@ -250,22 +251,28 @@ def export(engine: Engine, args: list[str], read: Any = None) -> Reply:
         span, label, rest = journal.span_args(args, now, engine.update_points())
     except ValueError as error:
         return Reply(f"{error}。{EXPORT_USAGE}")
-    label = "_".join(x for x in (label or ("全部" if day_type == "all" else ""), DAY_NAMES.get(day_type, "")) if x)
-    if rest:
-        return Reply(f"看不懂：{' '.join(rest)}。{EXPORT_USAGE}")
+    coins, bad = market_words(engine, rest)   # /export eth, /export btc:15m 7: those markets alone (one turned off too)
+    if bad:
+        return Reply(f"看不懂：{' '.join(bad)}。{EXPORT_USAGE}")
+    names = "".join(mk.name_of(c).replace(" ", "") for c in sorted(coins))
+    label = "_".join(x for x in (names, label or ("全部" if day_type == "all" else ""), DAY_NAMES.get(day_type, "")) if x)
     read = read or engine.review_reader()
+    if coins:
+        whole = read
+        read = lambda lo=float("-inf"), hi=float("inf"), newest=False: (q for q in whole(lo, hi, newest) if q["coin"] in coins)  # noqa: E731
     lo, hi = span or (float("-inf"), float("inf"))
     if not csv_files:
-        name, data, t = xls.from_engine(engine, span, label or "全部", read, day_type=day_type)
+        name, data, t = xls.from_engine(engine, span, label or "全部", read, sorted(coins) or None, day_type=day_type)
         return Reply(f"📤 {label or '全部'}的复盘数据：{t['filled']} 场有成交，成交额 ${t['volume']:.2f}，已结算盈亏 {t['pnl']:+.2f} 美元。"
                      "Excel 文件马上发过来，第一张「总览」写着每张表看什么。", files=[(name, data)])
     stamp = time.strftime("%Y%m%d-%H%M", time.gmtime(now + 8 * 3600))
     with journal.quiet_gc():
-        review = journal.journal(read(lo, hi), now, engine.current_cancel(), day_type=day_type)
-        files = [(f"市场盈亏_{stamp}.csv", journal.markets_csv(review)), (f"每日汇总_{stamp}.csv", journal.daily_csv(review)),
-                 (f"成交明细_{stamp}.csv", journal.detail_csv(q for q in read(lo, hi, True) if journal.day_ok(q["start"], day_type))),
-                 (f"全部报价_{stamp}.csv", journal.quotes_csv(q for q in read(lo, hi, True) if journal.day_ok(q["start"], day_type))),
-                 (f"撤单时间复盘_{stamp}.csv", journal.cancel_csv(review["cancel"]))]
+        review = journal.journal(read(lo, hi), now, engine.current_cancel(sorted(coins)), day_type=day_type)
+        tag = f"{names}_{stamp}" if names else stamp
+        files = [(f"市场盈亏_{tag}.csv", journal.markets_csv(review)), (f"每日汇总_{tag}.csv", journal.daily_csv(review)),
+                 (f"成交明细_{tag}.csv", journal.detail_csv(q for q in read(lo, hi, True) if journal.day_ok(q["start"], day_type))),
+                 (f"全部报价_{tag}.csv", journal.quotes_csv(q for q in read(lo, hi, True) if journal.day_ok(q["start"], day_type))),
+                 (f"撤单时间复盘_{tag}.csv", journal.cancel_csv(review["cancel"]))]
     t = review["totals"]["range"]   # the records read, narrowed to the days asked
     quoted = t["quoted"] + t["upcoming"]
     return Reply(f"📤 导出{label or '全部'}的记录：{quoted} 条报价，{t['filled']} 场有成交，成交额 ${t['volume']:.2f}，"
@@ -280,12 +287,18 @@ def export_raw(engine: Engine, args: list[str], read: Any = None) -> Reply:
         span, label, rest = journal.span_args(args, now, engine.update_points())
     except ValueError as error:
         return Reply(f"{error}。{EXPORT_USAGE}")
-    if rest:
-        return Reply(f"看不懂：{' '.join(rest)}。{EXPORT_USAGE}")
+    coins, bad = market_words(engine, rest)   # /export 账本 eth: that market's records alone
+    if bad:
+        return Reply(f"看不懂：{' '.join(bad)}。{EXPORT_USAGE}")
+    read = read or engine.review_reader()
+    if coins:
+        whole = read
+        read = lambda lo=float("-inf"), hi=float("inf"), newest=False: (q for q in whole(lo, hi, newest) if q["coin"] in coins)  # noqa: E731
+        label = "_".join(x for x in ("".join(mk.name_of(c).replace(" ", "") for c in sorted(coins)), label or "全部") if x)
     notes = {"settings": config.current_values(engine.s), "settings_log": list(engine.settings_log),
              "trading_versions": list(getattr(engine, "version_log", [])), "refusals": list(engine.refusal_log),
              "balance_log": list(getattr(engine, "balance_log", []))}
-    files, n, cut = xls.raw_ledger(read or engine.review_reader(), span, label or "全部", now, notes)
+    files, n, cut = xls.raw_ledger(read, span, label or "全部", now, notes)
     parts = len(files) - 1
     return Reply(f"📤 {label or '全部'}的账本原始记录：{n} 条记录" + (f"，分 {parts} 个文件" if parts > 1 else "") + "，文件马上发过来。\n"
                  "· .jsonl.gz：解压后一行一条记录（一个币一个 5 分钟的一档、一次报价），和数据库里存的一模一样：订单号（就是订单哈希）、"

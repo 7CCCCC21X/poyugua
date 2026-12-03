@@ -23,6 +23,7 @@ from .config import ConfigError
 LOG = logging.getLogger(__name__)
 REVIEW_CACHE_S = 60       # one review (one filter) is worked out at most this often: the page refreshes it every minute
 CARDS_CACHE_S = 600       # the cards' days before today: worked out again after this, a new day or a grown archive
+MARKETS_CACHE_S = 600     # the markets with records (for the filters): asked of the ledger this often
 
 
 class Console:
@@ -35,6 +36,7 @@ class Console:
         self.notify_cb = notify
         self._reviews: dict[tuple, tuple[float, Any]] = {}
         self._older: tuple[tuple, float, dict] | None = None   # (today, archive size), when, the raw cards before today
+        self._markets: tuple[float, list[str]] | None = None   # when, the markets with records
         self._writes = asyncio.Lock()   # the settings writes, one at a time: a mode switch waits ~45 s for its cancels,
                                         # and a second write meanwhile read and saved the half-made state
 
@@ -83,13 +85,14 @@ class Console:
     async def orders(self, tab: str, coin: str, limit: int = 300) -> dict[str, Any]:
         """The order list: the open tab from the working set; the others with the archive, read in a thread."""
         now, limit = self.engine.now(), max(1, min(limit, 2000))
+        markets = self.known_markets()
         if tab not in ("all", "filled", "closed"):
-            return journal.orders(list(self.engine.ledger.rows.values()), tab, coin.lower().strip(), now, limit=limit)
+            return {**journal.orders(list(self.engine.ledger.rows.values()), tab, coin.lower().strip(), now, limit=limit), "markets": markets}
         read = self.engine.review_reader()
 
         def work() -> dict[str, Any]:
             with journal.quiet_gc():
-                return journal.orders(read(), tab, coin.lower().strip(), now, limit)
+                return {**journal.orders(read(), tab, coin.lower().strip(), now, limit), "markets": markets}
         return await asyncio.to_thread(work)
 
     def span(self, query: dict[str, str] | None) -> tuple[tuple[float, float] | None, dict[str, Any]]:
@@ -106,9 +109,20 @@ class Console:
         day = str((query or {}).get("day") or "all")
         return day if day in journal.DAY_TYPES else "all"
 
+    def known_markets(self) -> list[dict[str, Any]]:
+        """The markets quoted now and those with records (one turned off keeps its history: 11-29 audit, a market with
+        fills could not be chosen once it was off): for the review's and the orders' filters, the quoted ones first."""
+        now = time.monotonic()
+        if self._markets is None or now - self._markets[0] > MARKETS_CACHE_S:
+            self._markets = (now, self.engine.ledger.markets_seen())
+        quoted = list(self.engine.s.coins)
+        rest = sorted((k for k in self._markets[1] if k not in quoted),
+                      key=lambda k: (list(mk.KINDS).index(mk.kind_of(k)), config.COINS.index(mk.coin_of(k)) if mk.coin_of(k) in config.COINS else 99, k))
+        return [{"key": k, "name": mk.name_of(k), "on": k in quoted} for k in quoted + rest]
+
     def coins(self, query: dict[str, str] | None) -> list[str]:
         """The coin filter: coins=btc,eth (none or unknown ones: every coin). The seven, and any other coin traded."""
-        known = set(config.COINS) | set(self.engine.s.coins)
+        known = set(config.COINS) | set(self.engine.s.coins) | {m["key"] for m in self.known_markets()}
         words = str((query or {}).get("coins") or "").lower().replace("，", ",").split(",")
         return sorted({k for k in (mk.parse_market(w) for w in words if w.strip()) if k and (k in known or mk.coin_of(k) in config.COINS)})
 
@@ -172,13 +186,14 @@ class Console:
         log = list(self.engine.settings_log)
         lo, hi = span or (float("-inf"), float("inf"))
         cards = await self.cards(self.engine.review_reader())
+        markets = self.known_markets()
 
         def work(read: Callable[..., Any]) -> dict[str, Any]:
             out = journal.journal(read(lo, hi), now, cancel_s, span, coins or None, cards=cards,
                                   market_limit=journal.MARKETS_SHOWN, market_sort=how, day_type=day)
             out.update(span=info, sort=how, market_more=max(0, out["market_count"] - journal.MARKETS_SHOWN),
                        changes=journal.change_effects(read, now, log, coins or None, day_type=day),
-                       apply_to=target, apply_name=mk.name_of(target) if target else "")
+                       apply_to=target, apply_name=mk.name_of(target) if target else "", markets=markets)
             return out
         return await self.computed(key, work)
 
