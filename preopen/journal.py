@@ -506,6 +506,64 @@ class Sides:
         return out
 
 
+TAKES = ((10, "10 份以内"), (30, "10～30 份"), (60, "30～60 份"), (120, "60～120 份"))
+TAKES_MORE = "120 份以上"
+TAKE_MIN_SHARES = 200     # a row with fewer settled shares is too thin to call (said so, not marked)
+
+
+class Takes:
+    """The settled windows' one-sided shares (what was left alone after pairing, as in Sides) by how many there were on
+    that side of the window: 10 at most, 10 to 30 ... A side's takers who know the way take all that rests; one who
+    does not takes what he needs. So where bigger takes win less than their price, size is being picked off (12-03: on
+    ETH 10 shares or fewer lost 2¢ a share, 30 to 60 lost 16¢, while on BTC the bigger takes won more)."""
+
+    def __init__(self) -> None:
+        self.rows_ = {name: {"name": name, "windows": 0, "shares": D(0), "cost": D(0), "payout": D(0)} for name in [n for _, n in TAKES] + [TAKES_MORE]}
+
+    def add(self, w: dict[str, Any]) -> None:
+        if not w["sides"] or not w["settled"]:
+            return
+        paired = min(w["shares"].get("up", D(0)), w["shares"].get("down", D(0)))
+        for side in mk.SIDES:
+            net = w["shares"].get(side, D(0)) - paired
+            if net <= 0:
+                continue
+            row = self.rows_[next((name for top, name in TAKES if net <= top), TAKES_MORE)]
+            row["windows"] += 1
+            row["shares"] += net
+            row["cost"] += net * w["paid"][side] / w["shares"][side]
+            row["payout"] += net * mk.paid(w["result"], side)
+
+    def rows(self) -> list[dict[str, Any]]:
+        out = []
+        for row in self.rows_.values():
+            sh = row["shares"]
+            out.append({"name": row["name"], "windows": row["windows"], "shares": float(sh), "cost": float(round(row["cost"], 4)),
+                        "pnl": float(round(row["payout"] - row["cost"], 4)),
+                        "win_rate": round(float(row["payout"] / sh * 100), 1) if sh else None,
+                        "breakeven": round(float(row["cost"] / sh * 100), 1) if sh else None,
+                        "per_share": round(float((row["payout"] - row["cost"]) / sh * 100), 2) if sh else None,
+                        "thin": bool(sh < TAKE_MIN_SHARES)})
+        return out
+
+
+def takes_verdict(rows: list[dict[str, Any]]) -> str:
+    """One sentence: do bigger takes lose more? Said only with enough shares on both ends."""
+    small = [r for r in rows[:2] if r["shares"]]
+    big = [r for r in rows[2:] if r["shares"]]
+    sh = lambda rs: sum(r["shares"] for r in rs)  # noqa: E731
+    if not small or not big or sh(small) < TAKE_MIN_SHARES or sh(big) < TAKE_MIN_SHARES:
+        return "样本还少（一边被吃 30 份以上的不到 200 份），先别下结论"
+    per = lambda rs: sum(r["pnl"] for r in rs) / sh(rs) * 100  # noqa: E731
+    a, b = per(small), per(big)
+    if b < a - 3 and b < 0:
+        return (f"被吃得多的亏得多：一边 30 份以内每份 {a:+.1f}¢，30 份以上每份 {b:+.1f}¢。大单是知道方向的人在扫：这个市场把份数降下来、"
+                "去掉更深的档位，或者不挂")
+    if b > a + 3:
+        return f"被吃得多的反而赚得多（30 份以内每份 {a:+.1f}¢，30 份以上每份 {b:+.1f}¢）：这个市场的大单不是冲着你来的"
+    return f"被吃多少差别不大（30 份以内每份 {a:+.1f}¢，30 份以上每份 {b:+.1f}¢）"
+
+
 class Model:
     """The settled fills against what the plan expects of them (模型 EV 对实际盈亏). The plan: before a window starts
     its price to beat is not set, so either side is a coin's toss, and a share bought at 47¢ is worth 50¢: a window that
@@ -768,6 +826,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
     by_hour: dict[int, dict] = defaultdict(_blank)
     by_lead: dict[str, dict] = {name: {"bucket": name, "fills": 0, "shares": D(0), "cost": D(0), "won": D(0)} for _, name in LEAD_BUCKETS}
     by_speed = {name: _speed_blank(name) for name in [n for _, n in SPEED] + [SPEED_LATE]}
+    takes = Takes()
     by_price: dict[D, dict[str, Any]] = {}
     sides, replay, model, weekend = Sides(), Replay(now, current), Model(), Weekend(now)
     markets: list[tuple] = []   # compact (market_tuple): months of windows are many
@@ -791,6 +850,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
                 _count(b, w)
             if w["inside"]:
                 sides.add(w)
+                takes.add(w)
                 if w["sides"]:
                     markets.append(market_tuple(w))
                 if w["recs"]:
@@ -924,6 +984,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         "by_coin": [{"coin": c, **_finish(v)} for c, v in sorted(by_coin.items())],
         "by_hour": [{"hour": h, **_finish(by_hour[h])} for h in range(24) if h in by_hour],
         "by_side": sides.rows(),
+        "by_take": takes.rows(), "take_verdict": takes_verdict(takes.rows()),
         "by_speed": [speed(v) for v in by_speed.values() if v["quotes"]],
         "by_lead": [money(v) for v in by_lead.values() if v["fills"]],
         "by_market": [market_dict(t) for t in sort_markets(markets, market_sort)[:market_limit]],
@@ -1454,9 +1515,16 @@ def price_table(review: dict) -> list[list[Any]]:
 
 
 def side_table(review: dict) -> list[list[Any]]:
-    """Pairs and one-sided shares (settled), and what is not settled yet."""
-    return [["", "份数", "成本$", "回款$", "盈亏$", "这一边赢的比例%", "保本比例%（平均买价）"]] + [
+    """Pairs and one-sided shares (settled), and what is not settled yet; under them, the one-sided shares by how many
+    were taken on that side of a window."""
+    out = [["", "份数", "成本$", "回款$", "盈亏$", "这一边赢的比例%", "保本比例%（平均买价）"]] + [
         [r["name"], r["shares"], r["cost"], r["payout"], r["pnl"], r["win_rate"], r["breakeven"]] for r in review["by_side"]]
+    takes = [r for r in review.get("by_take") or [] if r["shares"]]
+    if takes:
+        out += [[], ["按被吃的份数（一场里单边多出来的份数）", "份数", "成本$", "场次", "盈亏$", "这一边赢的比例%", "保本比例%（平均买价）", "每份盈亏¢"]]
+        out += [[r["name"], r["shares"], r["cost"], r["windows"], r["pnl"], r["win_rate"], r["breakeven"], r["per_share"]] for r in takes]
+        out += [["结论", review.get("take_verdict") or ""]]
+    return out
 
 
 def speed_table(review: dict) -> list[list[Any]]:
@@ -1721,6 +1789,11 @@ def review_text(records: list[dict], now: float, current: int | None = None, sco
         if len(j["by_day"]) > DAYS_IN_TEXT:
             lines.append(f"  …更早的 {len(j['by_day']) - DAYS_IN_TEXT} 天：网页「复盘」或 /export 的每日汇总")
     if j["by_price"]:
+        takes = [r for r in j.get("by_take") or [] if r["shares"]]
+        if len(takes) > 1:
+            lines += ["", "【按被吃的份数】一场里单边被吃了多少份：" + j.get("take_verdict", "")]
+            lines += [f"  {r['name']}：{r['windows']} 场 {mk.fmt(D(str(round(r['shares']))))} 份，赢 {r['win_rate']:.0f}%（保本 {r['breakeven']:.0f}%），"
+                      f"每份 {r['per_share']:+.1f}¢，盈亏 {r['pnl']:+.2f}" for r in takes]
         lines += ["", "【按挂价】买到的那一边赢的比例对比保本（=价格），低于保本就在亏"]
         for x in j["by_price"]:
             mark = "" if x["win_rate"] is None else "✅" if x["win_rate"] >= x["breakeven"] else "⚠️"

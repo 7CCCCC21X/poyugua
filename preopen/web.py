@@ -491,6 +491,8 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
       <section><h2>按挂价：哪个价格赚钱</h2><div class="scroll"><table id="jPrice"></table></div>
         <p class="muted small">「买到的那一边赢的比例」低于「保本比例」（= 价格）的价格在亏钱。点价格列出这个价格成交的每一场，亏得最多的在前。成交率只算已经开场的场次。</p>
         <div id="jPriceDetail"></div></section>
+      <section><h2>按被吃的份数：挂多了是不是被针对</h2><p id="jTakeVerdict"></p><div class="scroll"><table id="jTake"></table></div>
+        <p class="muted small">一场里单边多出来的份数（配成对的不算）按多少分组。知道方向的人会把挂着的全扫掉，不知道的只吃一点：所以被吃得越多、赢的比例越低，就是大单在针对这个市场，把这个市场的份数降下来、去掉更深的档位，或者不挂。先在上面选一个币种再看。</p></section>
       <section><h2>改参数前后对比</h2><div id="jChanges" class="small"></div></section>
       <section><h2>什么时候成交的（按成交时刻）</h2><div class="scroll"><table id="cTimes"></table></div>
         <p class="muted small">买的那一边最后赢的比例低于保本线（=买价），这个时段的成交就是亏的：撤单时间应该提前到它之前。</p></section>
@@ -1330,6 +1332,11 @@ function renderJournal() {
   table("jCoin", ["币种"].concat(head), d.by_coin.map((x) => row(x.coin, x)));
   table("jHour", ["开场"].concat(head), d.by_hour.map((x) => row(String(x.hour).padStart(2, "0") + ":00", x)));
   $("jHourNote").textContent = d.day_type === "weekend" ? "周末包括周一 00–08 点，所以每个周末 00–07 点有 3 天、08–23 点只有 2 天：比较哪个钟点好坏看「单场均」和「收益率」，别看总盈亏。" : "";
+  $("jTakeVerdict").textContent = d.take_verdict || "";
+  table("jTake", ["一边被吃了", "场次", "份数", "成本", "盈亏", "每份", "赢的比例 / 保本"], (d.by_take || []).filter((x) => x.shares).map((x) =>
+    `<tr><td>${esc(x.name)}${x.thin ? ' <span class="muted small">样本少</span>' : ""}</td><td>${x.windows}</td><td>${shares(x.shares)}</td><td>${money(x.cost)}</td><td>${signed(x.pnl)}</td>` +
+    `<td><span class="${x.per_share >= 0 ? "good" : "bad"}">${x.per_share >= 0 ? "+" : ""}${x.per_share.toFixed(1)}¢</span></td>` +
+    `<td><span class="${x.win_rate >= x.breakeven ? "good" : "bad"}">${x.win_rate}%</span> / ${x.breakeven}%</td></tr>`), "还没有已结算的单边成交");
   table("jSide", ["", "份数", "成本", "回款", "盈亏", "赢的比例 / 保本"], d.by_side.map((x) =>
     `<tr><td>${esc(x.name)}</td><td>${shares(x.shares)}</td><td>${money(x.cost)}</td><td>${x.payout == null ? "—" : money(x.payout)}</td><td>${x.pnl == null ? "—" : signed(x.pnl)}</td>` +
     `<td>${x.win_rate == null ? (x.breakeven == null ? "" : "— / " + x.breakeven + "%") : `<span class="${x.win_rate >= x.breakeven ? "good" : "bad"}">${x.win_rate}%</span> / ${x.breakeven}%`}</td></tr>`));
