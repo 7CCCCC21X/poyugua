@@ -93,6 +93,24 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/export eth", main.EXPORT_USAGE)
 
 
+class DownloadNameTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_csv_named_in_chinese_reads_in_every_browser(self):
+        """The page takes the server's name now: a raw 全部 in the header read as å¨é¨ (headers are Latin-1)."""
+        from test_web_telegram import FakeApp
+
+        class App(FakeApp):
+            async def csv(self, kind, query=None):
+                return "preopen-markets-全部_ETH.csv", "a,b\n"
+        s = web.WebServer(0, App(), web_key="correct-horse-battery")
+        auth = {"authorization": "Bearer correct-horse-battery"}
+        status, ctype, body, extra = await s.respond("GET", "/api/journal.csv?kind=markets&coins=eth", auth, b"")
+        header = dict(extra)["Content-Disposition"]
+        self.assertEqual(status, 200)
+        header.encode("ascii")                                                            # nothing a browser misreads
+        self.assertIn('filename="preopen-markets-_ETH.csv"', header)
+        self.assertIn("filename*=UTF-8''preopen-markets-%E5%85%A8%E9%83%A8_ETH.csv", header)
+
+
 class PageTest(unittest.TestCase):
     def test_downloads_take_the_servers_name_and_the_filters_the_markets(self):
         page = web.PAGE_HTML.decode()

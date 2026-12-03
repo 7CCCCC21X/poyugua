@@ -201,7 +201,9 @@ class WebServer:
                 try:  # a filter that is not one is said so, not exported as everything
                     if path.endswith(".csv"):
                         name, text = await self.app.csv(query.get("kind", "detail"), query)
-                        return 200, "text/csv; charset=utf-8", text.encode("utf-8"), [("Content-Disposition", f'attachment; filename="{name}"')]
+                        plain = name.encode("ascii", "ignore").decode() or "review.csv"   # the filter's words are Chinese:
+                        return 200, "text/csv; charset=utf-8", text.encode("utf-8"), [    # an ASCII name, and the full one
+                            ("Content-Disposition", f"attachment; filename=\"{plain}\"; filename*=UTF-8''{urllib.parse.quote(name)}")]
                     name, data = await self.app.xlsx(query)
                 except ValueError as error:
                     return self._json(400, {"error": str(error)})
