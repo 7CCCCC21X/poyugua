@@ -36,6 +36,34 @@ def unclaimed(q: dict) -> bool:
     return not q.get("foreign") and (q.get("redeem") == "failed" or (q.get("redeem") == "manual" and bool(q.get("redeem_error"))))
 
 
+def balance_change(prev: dict, entry: dict) -> tuple[float, bool]:
+    """A day's record (Engine.note_balance) against the one before it: the change of the total. Beside a record of an
+    older version (no "unclaimed_basis": its 待领取 counted every win left for the website, though Polymarket had
+    claimed it, 12-06) the change of the rest, the cash and what waits for its result, and True."""
+    apart = "unclaimed_basis" not in prev and not str(prev.get("mode") or "").startswith("模拟") \
+        and entry.get("unclaimed_basis") in ("account", "records")
+    if apart:
+        return round(float(entry["total"]) - float(entry.get("unclaimed") or 0)
+                     - float(prev["total"]) + float(prev.get("unclaimed") or 0), 6), True
+    return round(float(entry["total"]) - float(prev["total"]), 6), False
+
+
+def balance_basis(entry: dict) -> str:
+    """How a day's record counted the winnings owed, in words (the workbook's column; the check's note)."""
+    basis = entry.get("unclaimed_basis")
+    if basis is None and str(entry.get("mode") or "").startswith("模拟"):
+        basis = "paper"
+    if basis is None:
+        return "旧版：按本程序记录（Polymarket 自动领取、网页上领的也算进去了，偏高）"
+    return {"account": "账户里实际能领的", "paper": "按本程序记录（模拟盘）"}.get(basis, "按本程序记录（账户持仓没读到）")
+
+
+def balance_basis_note(entry: dict) -> str:
+    """The check's note on a day's record whose 待领取 is not the account's own ("" when it is, or on paper)."""
+    words = balance_basis(entry)
+    return "" if words in ("账户里实际能领的", "按本程序记录（模拟盘）") else f"；待领取是{words}"
+
+
 def archivable(q: dict, before: float) -> bool:
     """Settled two days ago, every order ended, nothing left to redeem (a record with fills goes too once its
     winnings were redeemed, or there were none): the working set stays a couple of days long."""
@@ -135,6 +163,18 @@ class Ledger:
             self.conn.execute("UPDATE archive SET data = json_set(data, '$.redeem', 'none') "
                               "WHERE json_extract(data, '$.redeem') IN ('pending', 'retry', 'failed', 'manual')")
             self.conn.execute("DELETE FROM unclaimed")
+        return int(n)
+
+    def mark_claimed(self, keys: list[str], note: str, at: float) -> int:
+        """Archived wins found claimed elsewhere (the account no longer holds them: Engine.reconcile_claims): marked
+        claimed in the archive and off the unclaimed list. One transaction."""
+        if not keys:
+            return 0
+        with self.lock, self.conn:
+            n = self.conn.executemany(
+                "UPDATE archive SET data = json_set(data, '$.redeem', 'done', '$.redeem_tx', ?, '$.redeemed_at', ?, "
+                "'$.redeem_error', '') WHERE key = ?", [(note, at, k) for k in keys]).rowcount
+            self.conn.executemany("DELETE FROM unclaimed WHERE key = ?", [(k,) for k in keys])
         return int(n)
 
     def unclaimed_count(self) -> int:

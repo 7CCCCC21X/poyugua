@@ -202,6 +202,8 @@ class Exchange(Protocol):
     async def balance(self) -> D: ...
     async def redeem(self, condition_id: str) -> str: ...
     def redeem_problem(self) -> str: ...                                  # why winnings cannot be claimed from here ("")
+    async def claimable(self) -> dict[str, D] | None: ...                 # condition id -> what the account can claim there
+                                                                        # (None: nothing to tell, on paper)
     def identity(self) -> str: ...                                        # the account the orders belong to
 
 
@@ -290,6 +292,7 @@ def signing_speed(rounds: int = 5) -> tuple[str, float]:
 
 PRIVATE_FIELDS = {"owner", "maker_address"}   # who an order or trade belongs to: left out of what is exported
 TRANSFERS_MAX = 10_000    # /deposits reads the activity this far at most (a page is 500 rows)
+CLAIM_FLOOR = 0.000001    # claimable(): the data API's value floor (USDC) that leaves out the lost positions still held
 
 
 def _plain(v: Any) -> Any:
@@ -930,6 +933,22 @@ class LiveExchange:
             return ("没配 Relayer Key，领取不了：网页钱包（智能钱包）领取要走 Relayer。到 polymarket.com → Settings → API Keys → Relayer API Keys 创建一个，把 API Key 和 Signer Address 填到 Railway 的 POLY_RELAYER_API_KEY 和 POLY_RELAYER_API_KEY_ADDRESS（重启后自动补领）；或者先到网页上手动领取")
         return ""
 
+    async def claimable(self) -> dict[str, D]:
+        """What the account can claim now, market by market: its resolved positions still held that pay something
+        (the data API's REDEEMABLE positions worth more than nothing; a lost one stays held at nothing for ever and is
+        left out by the value floor), condition id -> USDC. Polymarket claims the winnings of most wallets by itself
+        about half a minute after a window ends (12-05, public wallets): a win claimed so, or on the website, is no
+        longer here. Read whole, every page, or it raises: a part read is no answer."""
+        out: dict[str, D] = {}
+        async for page in self.client.list_positions(user=self.wallet, status="REDEEMABLE", filter_type="CASH",
+                                                     filter_amount=CLAIM_FLOOR, page_size=500):
+            for p in page.items:
+                value = D(str(getattr(p, "current_value", None) or 0))
+                cond = str(getattr(p, "condition_id", "") or "").lower()
+                if value > 0 and cond:
+                    out[cond] = out.get(cond, D(0)) + value
+        return out
+
     async def redeem(self, condition_id: str) -> str:
         if why := self.redeem_problem():
             raise RuntimeError(why)
@@ -988,6 +1007,9 @@ class PaperExchange:
 
     def redeem_problem(self) -> str:
         return ""
+
+    async def claimable(self) -> dict[str, D] | None:
+        return None   # nothing is held on paper: the records' own count stands
 
     async def place(self, specs: list[OrderSpec], on_signed: OnSigned | None = None) -> list[Placed]:
         """As live: every order "signed" (its id, which is its hash, drawn) and handed to `on_signed` before any rests."""

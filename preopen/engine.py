@@ -43,7 +43,8 @@ from .config import GTD_THRESHOLD_S, Settings
 from .exchange import (MATCHED_STATES, WINDOW_CODES, Cancelled, Exchange, OrderSpec, Placed, Row, Throttled, refusal_code,
                        retryable, unrecognised)
 from .gamma import PublicThrottled
-from .ledger import ENDED, MAY_REST, NEVER_PLACED, Ledger, quote_key, unclaimed
+from .ledger import (ENDED, MAY_REST, NEVER_PLACED, Ledger, balance_basis_note, balance_change, quote_key,
+                     unclaimed)
 
 LOG = logging.getLogger(__name__)
 
@@ -94,6 +95,12 @@ SEEN_KEPT = 12   # fills of an order kept with the time a snapshot first saw eac
 FILLS_TOLERANCE = D("0.0001")   # the trades and an order's own record differing by more: one of them is corrected
 WRITE_RETRY_S = 30.0       # a failing ledger is tried again this often (retry_writes)
 BALANCE_LOG_KEPT = 1100    # the daily balance records kept (three years)
+CLAIMS_EVERY_S = 600       # the account's claimable winnings (its resolved positions still held, the data API) read this
+CLAIMS_READ_S = 5.0        # often, each read given this long; the day's record reads them with the cash, at one moment,
+CLAIMS_FRESH_S = 60        # and takes a read this recent (else the records' own count, and it says so)
+CLAIM_SEEN_S = 300         # a win left to be claimed elsewhere, settled this long ago and not claimable on the account: claimed
+CLAIM_LATE_S = 900         # ...still claimable this long after it settled: said once (the auto-claim takes half a minute)
+CLAIMED_ELSEWHERE = "已领取（账户里这一场已经没有可领的：Polymarket 自动领取，或网页上领了）"
 RESULT_LATE_S = 6 * 3600   # a window still without its result this long after its end is said (and again as long after)
 SEEN_MARGIN_S = 3         # an order accepted this long before a snapshot began should be in it
 LEDGER_FREE_WARN = 500 * 2**20   # the check warns when the ledger's disk has less than this left
@@ -298,6 +305,8 @@ class Engine:
         self.note_settings(settings, "重启后（Railway 变量或网页设置）")
         self.version_log: list[dict[str, Any]] = self.read_versions()
         self.balance_log: list[dict[str, Any]] = self.read_balance_log()   # 每天自动记余额 (note_balance)
+        self.claims: dict[str, Any] | None = None   # the account's claimable winnings as last read (read_claims)
+        self.claims_at = 0.0                        # when they were last asked for
         for q in ledger.rows.values():
             self._index(q)
 
@@ -1901,9 +1910,16 @@ class Engine:
             self.v2_refreshed = self.now()
             await self.x.refresh_allowance()
         due = self.balance_due()
+        claims = due and self.x.live   # the day's record: the cash and what can be claimed read at one moment (12-06)
         if self.now() - self.balance_at >= BALANCE_EVERY_S or self.balance is None or held_v2 or (due and self.now() - self.balance_at > 2):
-            self.balance = await self.x.balance()
+            if claims:
+                self.balance, _ = await asyncio.gather(self.x.balance(), self.read_claims())
+                claims = False
+            else:
+                self.balance = await self.x.balance()
             self.balance_at = self.now()
+        if claims:
+            await self.read_claims()
         if due:
             self.note_balance()
 
@@ -1919,10 +1935,25 @@ class Engine:
         """The day's record not taken yet (the first account pass of each Beijing day; at the very first start too)."""
         return not self.blocked and (not self.balance_log or self.balance_log[-1]["day"] != self.day().isoformat())
 
-    def holdings(self) -> dict[str, float]:
-        """What the account holds besides its cash, by this bot's records: the fills still waiting for their result (at
-        what they cost) and the winnings settled but not claimed yet (what they pay; archived ones too). Winnings claimed
-        on the website by hand are not known here: they stay counted until the bot's own record says otherwise."""
+    def restate_due(self) -> bool:
+        """Today's record taken by an older version, which counted every win left for the website as owed though
+        Polymarket had claimed it (12-06: 待领取 $35,766.95), and so said a total that was not there: taken again, once,
+        from the account (claims_pass)."""
+        if self.blocked or not self.x.live or not self.balance_log:
+            return False
+        last = self.balance_log[-1]
+        return last["day"] == self.day().isoformat() and "unclaimed_basis" not in last and float(last.get("unclaimed") or 0) > 0
+
+    def holdings(self) -> dict[str, Any]:
+        """What the account holds besides its cash: the fills still waiting for their result, by this bot's records (at
+        what they cost), and the winnings it can claim. Those are the account's own (read_claims, CLAIMS_FRESH_S at
+        most before: what its resolved positions still held pay, whoever's they are) — "unclaimed_basis": "account";
+        when the account was not read, this bot's records ("records": the wins settled and not claimed by it, archived
+        ones too, less those found claimed elsewhere; "paper" on paper). A record whose market the account holds
+        resolved is counted there, not at its cost as well."""
+        claims = self.claims if self.x.live and self.claims and "markets" in self.claims \
+            and self.now() - float(self.claims["at"]) <= CLAIMS_FRESH_S else None
+        resolved = set(claims["markets"]) if claims else set()
         unsettled = unclaimed = D(0)
         working = self.ledger.rows
         for q in [*working.values(), *(q for q in self.ledger.unclaimed_records() if q["key"] not in working)]:
@@ -1932,18 +1963,25 @@ class Engine:
             if not any(f.values()):
                 continue
             if q.get("phase") != "settled":
-                unsettled += sum(f.values(), D(0)) * dnum(q["price"])
-            elif q.get("redeem") in ("pending", "retry", "failed", "manual"):
+                if str(q.get("condition_id") or "").lower() not in resolved:
+                    unsettled += sum(f.values(), D(0)) * dnum(q["price"])
+            elif claims is None and q.get("redeem") in ("pending", "retry", "failed", "manual"):
                 unclaimed += sum((v * mk.paid(q.get("result"), side) for side, v in f.items()), D(0))
-        return {"unsettled": float(round(unsettled, 6)), "unclaimed": float(round(unclaimed, 6))}
+        if claims:
+            unclaimed = sum(claims["markets"].values(), D(0))
+        return {"unsettled": float(round(unsettled, 6)), "unclaimed": float(round(unclaimed, 6)),
+                "unclaimed_basis": "account" if claims else "records" if self.x.live else "paper"}
 
-    def note_balance(self) -> None:
+    def note_balance(self, restate: bool = False) -> None:
         """每天自动记余额: at the first account pass of each Beijing day (00:00, or the first after it when the bot was
         down; at the very first start too), the account as it stands: the cash (pUSD, read moments ago), the open
         orders' money (part of the cash) and their count, the fills still waiting for their result at cost, the
-        winnings settled but not claimed yet, their total (the cash, what waits, what is owed), and the day before's
-        settled P&L as known then. Kept in the ledger (BALANCE_LOG_KEPT days), said on Telegram, in the check, and
-        exported (the workbook's 余额 sheet, the raw export's notes): the start and the end of any span, for an audit."""
+        winnings the account can claim (read with the cash: holdings), their total (the cash, what waits, what is
+        owed), and the day before's settled P&L as known then. Kept in the ledger (BALANCE_LOG_KEPT days), said on
+        Telegram, in the check, and exported (the workbook's 余额 sheet, the raw export's notes): the start and the end
+        of any span, for an audit. `restate`: today's record by an older version (restate_due) taken again in its
+        place, what it said kept beside ("restated"). Beside a record of an older version the change leaves out what
+        is owed (that one counted the winnings claimed elsewhere)."""
         if self.balance is None:
             return
         now, day = self.now(), self.day()
@@ -1954,17 +1992,119 @@ class Engine:
         pnl = float(sum((D(str(q["pnl"])) for q in self.ledger.rows.values()
                          if q.get("phase") == "settled" and q.get("pnl") is not None and not q.get("foreign")
                          and mk.dt.datetime.fromtimestamp(q["start"], mk.BEIJING).date() == before), D(0)))
+        old = self.balance_log.pop() if restate and self.balance_log and self.balance_log[-1]["day"] == day.isoformat() else None
         prev = self.balance_log[-1] if self.balance_log else None
         entry = {"day": day.isoformat(), "at": round(now, 1), "mode": self.s.mode(), "cash": round(cash, 6),
                  "reserved": float(round(D(str(self.reserved())), 6)), "open_orders": int(self.counts().get("resting") or 0),
                  **held, "total": total, "pnl_day_before": round(pnl, 6)}
+        if old:
+            entry["restated"] = {k: old.get(k) for k in ("at", "cash", "unsettled", "unclaimed", "total")}
         self.balance_log.append(entry)
         del self.balance_log[:-BALANCE_LOG_KEPT]
         self.put("balance_log", json.dumps(self.balance_log, ensure_ascii=False, separators=(",", ":")))
-        self.notify(f"📒 {day:%m-%d} 记账（{mk.hm(now)}）：现金 ${cash:.2f}，未结算持仓 ${held['unsettled']:.2f}（按成本），"
-                    f"待领取 ${held['unclaimed']:.2f}，合计 ${total:.2f}"
-                    + (f"；比上次（{prev['day'][5:]}）{total - float(prev['total']):+.2f}，{before:%m-%d} 已结算盈亏 {pnl:+.2f}" if prev else "")
-                    + "。每天北京时间 0 点自动记一次，导出时一起带上", key="balance-log")
+        owed = f"待领取 ${held['unclaimed']:.2f}" + ("（账户持仓没读到，按本程序记录）" if held["unclaimed_basis"] == "records" else "")
+        change = ""
+        if prev:
+            apart = balance_change(prev, entry)
+            change = (f"；比上次（{prev['day'][5:]}{'，不算待领取：那条的待领取多算了' if apart[1] else ''}）{apart[0]:+.2f}，"
+                      f"{before:%m-%d} 已结算盈亏 {pnl:+.2f}")
+        head = f"📒 {day:%m-%d} 记账{'更正' if old else ''}（{mk.hm(now)}）"
+        tail = (f"。{mk.hm(float(old['at']))[6:]} 那条的待领取 ${float(old.get('unclaimed') or 0):.2f} 把已经被自动领取（或网页上领了）"
+                "的奖金也算进去了，以这条为准" if old else "。每天北京时间 0 点自动记一次，导出时一起带上")
+        self.notify(f"{head}：现金 ${cash:.2f}，未结算持仓 ${held['unsettled']:.2f}（按成本），{owed}，合计 ${total:.2f}"
+                    + change + tail, key="balance-log" if not old else "balance-restate")
+
+    # ------------------------------------------------------------------ 领取：账户里实际能领的
+    def claims_text(self) -> str:
+        """The account's claimable winnings as last read, for the check ("" before the first read, and on paper)."""
+        c = self.claims
+        if not c or not self.x.live:
+            return ""
+        ago = mk.span(self.now() - float(c["at"]))
+        if "markets" not in c:
+            return f"；账户里能领多少没读到（{ago}前：{c['error']}）"
+        if not c["markets"]:
+            return f"；账户里没有待领的（{ago}前读的）"
+        return f"；账户里现在能领 ${sum(c['markets'].values(), D(0)):.2f}（{len(c['markets'])} 场，{ago}前读的）"
+
+    def late_claims(self) -> list[dict]:
+        """The wins this bot cannot claim (no Relayer key) that the account still held, at the last read, CLAIM_LATE_S
+        or more after they settled: Polymarket did not claim them by itself."""
+        held, now = set((self.claims or {}).get("markets") or {}), self.now()
+        return [q for q in self.ledger.rows.values()
+                if q.get("redeem") == "manual" and q.get("redeem_error") and q.get("phase") == "settled" and not q.get("foreign")
+                and str(q.get("condition_id") or "").lower() in held and now - float(q.get("settled_at") or 0) >= CLAIM_LATE_S]
+
+    async def read_claims(self) -> bool:
+        """The account's claimable winnings, read now (CLAIMS_READ_S at most; never raises): kept in self.claims, and
+        the wins left to be claimed elsewhere matched against them (reconcile_claims). False when not read."""
+        self.claims_at = now = self.now()
+        try:
+            markets = await asyncio.wait_for(self.x.claimable(), CLAIMS_READ_S)
+        except Exception as error:   # the timeout too
+            self.claims = {"at": now, "error": (str(error) or type(error).__name__)[:200]}
+            LOG.warning("读账户可领取的持仓失败：%s", self.claims["error"])
+            return False
+        if markets is None:   # on paper: the records' own count stands
+            self.claims = None
+            return False
+        self.claims = {"at": now, "markets": {str(c).lower(): D(str(v)) for c, v in markets.items()}}
+        self.reconcile_claims(now)
+        return True
+
+    async def claims_pass(self) -> None:
+        """Every CLAIMS_EVERY_S, live: the account's claimable winnings read (read_claims). Today's record taken by an
+        older version (restate_due) is taken again then, the cash read with them."""
+        if not self.x.live or self.now() - self.claims_at < CLAIMS_EVERY_S:
+            return
+        if not self.restate_due():
+            await self.read_claims()
+            return
+        try:
+            balance, ok = await asyncio.gather(self.x.balance(), self.read_claims())
+        except Exception as error:
+            LOG.warning("更正今天的记账：读余额失败：%s", error)
+            return
+        self.balance, self.balance_at = balance, self.now()
+        if ok:
+            self.note_balance(restate=True)
+
+    def reconcile_claims(self, now: float) -> None:
+        """The wins this bot left to be claimed elsewhere ("manual": no Relayer key, or its claims turned off) or gave up
+        on ("failed") that the account no longer holds were claimed there — by Polymarket itself, about half a minute
+        after their window ended, or on the website: marked so (redeem "done"), in the working set and in the archive's
+        unclaimed list alike, and no longer counted as owed, said, or claimed again (12-06: every win of a smart wallet
+        without the key stayed owed for ever, $35,766.95 in the day's record). One still claimable CLAIM_LATE_S after
+        it settled is said, once."""
+        held = set((self.claims or {}).get("markets") or {})
+        done, late = [], []
+        for q in self.ledger.rows.values():
+            cond = str(q.get("condition_id") or "").lower()
+            if q.get("foreign") or q.get("phase") != "settled" or q.get("redeem") not in ("manual", "failed") or not cond:
+                continue
+            age = now - float(q.get("settled_at") or 0)
+            if cond in held:
+                if age >= CLAIM_LATE_S and q.get("redeem") == "manual" and q.get("redeem_error") and not q.get("claim_late_said"):
+                    late.append(q)
+            elif age >= CLAIM_SEEN_S:   # just settled: the account's positions may not show it resolved yet
+                q.update(redeem="done", redeem_tx=CLAIMED_ELSEWHERE, redeemed_at=now, redeem_error="")
+                done.append(q)
+        gone = [q["key"] for q in self.ledger.unclaimed_records() if str(q.get("condition_id") or "").lower() not in held]
+        if gone:
+            self.ledger.mark_claimed(gone, CLAIMED_ELSEWHERE, now)
+        for q in late:
+            q["claim_late_said"] = now
+        if done or late:
+            self.save(*done, *late)
+        if done or gone:
+            LOG.info("别处已领取：%d 条（归档的 %d 条）", len(done) + len(gone), len(gone))
+        if late:
+            usd = sum((self.claims["markets"][c] for c in {str(q["condition_id"]).lower() for q in late}), D(0))
+            windows = sorted({(q["start"], q["coin"]) for q in late})
+            names = "、".join(mk.window_name(coin, start) for start, coin in windows[:3]) \
+                + (f" 等 {len(windows)} 场" if len(windows) > 3 else "")
+            self.problem(f"{names} 赢了，结算 {CLAIM_LATE_S // 60} 分钟后还没被自动领取（账户里这几场能领 ${usd:.2f}）："
+                         + (self.x.redeem_problem() or "到网页上手动领取"), key="redeem-late")
 
     def apply_snapshot(self, rows: list[Row], began: float) -> None:
         self.snapshot = {r.id: r for r in rows}
@@ -2109,10 +2249,9 @@ class Engine:
             why = self.x.redeem_problem() if auto and payout > 0 else ""
             q.update(phase="settled", result=win, pnl=float(payout - cost), settled_at=now,
                      redeem="none" if foreign or payout <= 0 else "pending" if auto and not why else "manual")
-            if why:  # nothing tried six times over an hour: said once, claimed after a restart that brings the key
-                q["redeem_error"] = why
-                won = f"赢了 {mk.fmt(filled[win])} 份" if win in mk.SIDES else f"按 50/50 结算，可领回 {mk.fmt(payout)} 美元"
-                self.problem(f"{mk.window_name(q['coin'], q['start'])} {won}，{why}", key="redeem-key")
+            if why:  # claimed after a restart that brings the key. Not said now: Polymarket claims most wallets' wins
+                q["redeem_error"] = why   # itself half a minute after the end; one the account still holds CLAIM_LATE_S
+                                          # on is said then (reconcile_claims; 12-06: said for every win, needlessly)
             self.save(q)
             if foreign:
                 continue
@@ -2573,6 +2712,7 @@ class Engine:
                     await self.sync_clock()
                 await self.settle_pass()
                 await self.redeem_pass()
+                await self.claims_pass()
                 if self.now() - archive_at > 3600:
                     archive_at = self.now()
                     self.prune_memory()
@@ -3148,28 +3288,39 @@ class Engine:
         if self.balance_log:
             b = self.balance_log[-1]
             lines.append(f"ℹ️ 记账：{b['day'][5:]} {mk.hm(float(b['at']))[6:]} 记的合计 ${float(b['total']):.2f}（现金 ${float(b['cash']):.2f}"
-                         f" + 未结算 ${float(b['unsettled']):.2f} + 待领取 ${float(b['unclaimed']):.2f}），每天北京时间 0 点自动记一次")
+                         f" + 未结算 ${float(b['unsettled']):.2f} + 待领取 ${float(b['unclaimed']):.2f}），每天北京时间 0 点自动记一次"
+                         + balance_basis_note(b))
         going = self.withdrawing_usd()
         lines.append(f"ℹ️ 挂单合计：${self.reserved():.2f}" + (f"（上限 ${self.s.max_open_usd}）" if self.s.max_open_usd else "")
                      + (f"（其中 ${going:.2f} 正在撤）" if going else "")
                      + (f"；账户里另有 {len(self.unmanaged)} 张别的挂单 ${self.unmanaged_usd():.2f}" if self.unmanaged else ""))
-        claims = collections.Counter(str(q.get("redeem") or "") for q in self.ledger.rows.values())
-        queued, by_hand = claims["pending"] + claims["retry"], claims["failed"] + claims["manual"]
+        marks = collections.Counter(str(q.get("redeem") or "") for q in self.ledger.rows.values())
+        queued, by_hand = marks["pending"] + marks["retry"], marks["failed"] + marks["manual"]
+        held = self.claims_text()
+        relayer = ("polymarket.com → Settings → API Keys → Relayer API Keys 建一个，填到 Railway 的 "
+                   "POLY_RELAYER_API_KEY / POLY_RELAYER_API_KEY_ADDRESS")
         if not self.x.live:
             lines.append("ℹ️ 领取：模拟盘不领取")
         elif not self.s.auto_redeem:
-            lines.append("ℹ️ 领取：自动领取关着" + (f"；{by_hand} 场要到网页上领" if by_hand else ""))
+            lines.append("ℹ️ 领取：自动领取关着" + (f"；{by_hand} 场要到网页上领" if by_hand else "") + held)
+        elif self.x.redeem_problem() and self.claims and "markets" in self.claims:
+            # the account read: what Polymarket claimed by itself is known (12-06), what it did not is said
+            late, older = len({q["slug"] for q in self.late_claims()}), self.ledger.unclaimed_count()
+            lines.append(("⚠️" if late or older else "✅") + " 领取：没配 Relayer Key，本程序不领；赢的由 Polymarket 自动领取"
+                         "（结束后约半分钟到账）或到网页上领" + held
+                         + (f"；其中 {late} 场结算 {CLAIM_LATE_S // 60} 分钟后还没被领取，要到网页上领" if late else "")
+                         + (f"；更早的 {older} 场已归档、账户里还能领，到网页上领" if older else "")
+                         + (f"，或者配 Relayer Key 重启后自动补领：{relayer}" if late or older else ""))
         elif self.x.redeem_problem():
             older = self.ledger.unclaimed_count()
             lines.append("⚠️ 领取：没配 Relayer Key，赢的要到网页上手动领" + (f"（现在有 {by_hand} 场）" if by_hand else "")
                          + (f"；更早的 {older} 场已归档，配好后重启会自动补领（网页上领过的会跳过）" if older else "")
-                         + "。polymarket.com → Settings → API Keys → Relayer API Keys 建一个，填到 Railway 的 "
-                         "POLY_RELAYER_API_KEY / POLY_RELAYER_API_KEY_ADDRESS")
+                         + held + "。" + relayer)
         else:  # the archived claims too (audit 11-28: with the key configured they were not said)
             older = self.ledger.unclaimed_count()
             lines.append(("⚠️" if by_hand or older else "✅") + " 领取：会自动领取" + (f"；{queued} 场排着" if queued else "")
                          + (f"；{by_hand} 场领取失败，要到网页上领" if by_hand else "")
-                         + (f"；更早的 {older} 场领取失败已归档，重启会再领一次（网页上领过的会跳过）" if older else ""))
+                         + (f"；更早的 {older} 场领取失败已归档，重启会再领一次（网页上领过的会跳过）" if older else "") + held)
         worst, risk = self.exposure(), self.risk_hold()
         lines.append(("⛔" if risk else "✅") + f" 风控：未结算持仓最坏亏损 ${worst:.2f}"
                      + (f"（上限 ${self.s.max_exposure_usd}）" if self.s.max_exposure_usd else "（未设上限）")

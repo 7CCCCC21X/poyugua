@@ -48,7 +48,7 @@ class BalanceLogTest(unittest.IsolatedAsyncioTestCase):
         old = rec("doge", T0, 0, "down", {"down": [(100, 10)]}, redeem="failed")                 # archived, still owed
         e.save(waiting, owed, claimed, other, old)
         e.ledger.archive_old(clock.t)
-        self.assertEqual(e.holdings(), {"unsettled": 4.7, "unclaimed": 20.0})
+        self.assertEqual(e.holdings(), {"unsettled": 4.7, "unclaimed": 20.0, "unclaimed_basis": "paper"})
 
     async def test_none_while_blocked(self):
         e, clock, pub, x = make_engine()
@@ -69,7 +69,8 @@ class BalanceSheetTest(unittest.TestCase):
         rows = read(data)["余额"]
         self.assertEqual(rows[0][:4], ["日期", "记下的时刻（北京时间）", "模式", "现金 pUSD$"])
         self.assertEqual(rows[1][0], "2026-11-13")
-        self.assertEqual(rows[1][9:], ["", "0"])                                         # nothing before it to compare
+        self.assertEqual(rows[1][9:12], ["", "0", ""])                                   # nothing before it to compare
+        self.assertEqual(rows[1][12], "按本程序记录（模拟盘）")                         # an older version's, on paper
         self.assertEqual(rows[2][0], "2026-11-14")
         self.assertEqual([float(v) for v in rows[2][8:12]], [1000.6, 0.6, 0.6, 0.0])    # the change, the P&L, no gap
         empty, _ = export.build(records, MIDNIGHT + 60, 60, None, "全部", refusal_log=[], settings={}, settings_log=[], mode="模拟")

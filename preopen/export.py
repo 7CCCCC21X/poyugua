@@ -11,6 +11,7 @@ from typing import Any
 
 from . import config, journal, refusals
 from . import markets as mk
+from .ledger import balance_basis, balance_change
 from .xlsx import Sheet, workbook
 
 QUOTES_KEPT = 20_000      # the 全部报价 sheet: the latest this many quotes (all of them: /export csv)
@@ -165,13 +166,15 @@ def settings_sheet(values: dict[str, str], log: list[dict], versions: list[dict]
 
 
 BALANCE_HEAD = ["日期", "记下的时刻（北京时间）", "模式", "现金 pUSD$", "挂单占用$（含在现金里）", "挂单张数", "未结算持仓$（按成本）", "待领取$",
-                "合计$（现金+未结算+待领取）", "比上一次$", "前一天已结算盈亏$", "差额$（充值提现、奖励、费用、跨零点结算）"]
+                "合计$（现金+未结算+待领取）", "比上一次$", "前一天已结算盈亏$", "差额$（充值提现、奖励、费用、跨零点结算）",
+                "待领取怎么算的"]
 
 
 def balance_table(balances: list[dict], review: dict[str, Any], span: tuple[float, float] | None) -> list[list[Any]]:
     """The daily records (Engine.note_balance) in the span and the one just after it (the span's end): each beside the
     one before it, and the day before's settled P&L (the review's, else as known at the time): the difference is money
-    the ledger does not hold."""
+    the ledger does not hold. Beside a record of an older version, whose 待领取 counted the winnings claimed elsewhere
+    (12-06), the change leaves 待领取 out (ledger.balance_change), and the last column says how each counted it."""
     lo, hi = span or (float("-inf"), float("inf"))
     by_day = {d["day"]: d["pnl"] for d in review.get("by_day") or []}
     rows: list[list[Any]] = [BALANCE_HEAD]
@@ -179,12 +182,15 @@ def balance_table(balances: list[dict], review: dict[str, Any], span: tuple[floa
     for b in balances:
         at = float(b.get("at") or 0)
         if lo <= at < hi + 86400:
-            change = round(float(b["total"]) - float(prev["total"]), 4) if prev else None
+            change = round(balance_change(prev, b)[0], 4) if prev else None
             before = (mk.dt.date.fromisoformat(b["day"]) - mk.dt.timedelta(days=1)).isoformat()
             pnl = by_day.get(before, b.get("pnl_day_before"))
             rows.append([b["day"], mk.hm(at), b.get("mode", ""), b.get("cash"), b.get("reserved"), b.get("open_orders"),
                          b.get("unsettled"), b.get("unclaimed"), b.get("total"), change, pnl,
-                         round(change - float(pnl), 4) if change is not None and pnl is not None else None])
+                         round(change - float(pnl), 4) if change is not None and pnl is not None else None,
+                         balance_basis(b) + ("；比上一次不算待领取（上一条是旧版记的）" if prev and balance_change(prev, b)[1] else "")
+                         + (f"；更正了 {mk.hm(float(b['restated']['at']))[6:]} 记的那条（待领取 ${float(b['restated'].get('unclaimed') or 0):.2f}）"
+                            if isinstance(b.get("restated"), dict) and b["restated"].get("at") else "")])
         prev = b
     if len(rows) == 1:
         rows.append(["这段时间还没有记录：每天北京时间 0 点自动记一次（11-28 加上的，从那以后才有）"])
