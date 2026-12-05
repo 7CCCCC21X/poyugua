@@ -659,6 +659,14 @@ function renderTop(d) {
   $("stamp").textContent = "北京时间 " + d.now_text;
 }
 function card(k, v, s) { return `<div class="card"><div class="k">${esc(k)}</div><div class="v">${v}</div><div class="s">${s || ""}</div></div>`; }
+function cancelNote(t) {
+  // how late the cancels were confirmed after their time, and the orders past it whose cancel is not confirmed yet
+  if (!t) return "中位";
+  if (t.stuck) return `中位<br><span class="warn">${t.stuck} 张单过了撤单时间还没确认撤掉（最久 ${t.stuck_max} 秒），每 2 秒再撤；撤不掉的到${esc(t.backstop)}自己失效</span>`;
+  if (!t.n) return "中位";
+  const slow = t.max >= 5;
+  return `中位<br>比设定晚 ${t.median.toFixed(1)} 秒，最慢 <span class="${slow ? "warn" : ""}">${t.max.toFixed(1)} 秒</span>（最近 ${t.n} 次）`;
+}
 const REDEEM = {pending:"待领取", retry:"重试中", done:"已领取", failed:"领取失败", manual:"需手动领取", none:"—", "":""};
 const STATE = {open:"挂着", placing:"发送中", unknown:"状态不明", gone:"已撤/核对中", final:"已结束", rejected:"被拒", not_sent:"没发出", not_found:"没挂上"};
 function renderOverview(d) {
@@ -675,7 +683,7 @@ function renderOverview(d) {
     card("今天成交", `${t.fills || 0} 场`, `双边 ${t.both || 0}，已结算 ${t.settled || 0}`),
     card("今天盈亏", signed(t.pnl || 0), "已结算部分"),
     card("开放→挂上", d.lags.open == null ? "—" : d.lags.open + " 秒", "中位，从看到开放算起（V2 市场约在创建后 10 秒开放，旧市场 70～90 秒）"),
-    card("撤单确认", d.lags.cancel == null ? "—" : "开场前 " + d.lags.cancel + " 秒", "中位"),
+    card("撤单确认", d.lags.cancel == null ? "—" : "开场前 " + d.lags.cancel + " 秒", cancelNote(d.cancel_timing)),
     card("持仓最坏亏损", money(d.exposure), (d.limits.exposure ? `上限 ${money(d.limits.exposure)}` : "未设上限") +
       (d.limits.daily_loss ? `；日亏损上限 ${money(d.limits.daily_loss)}` : "") + (d.risk ? `<br><span class="warn">${esc(d.risk)}</span>` : "")),
   ].join("");
@@ -1259,6 +1267,14 @@ function renderChanges(list) {
     loadJournal({range: "since", from});   // from this change on, with no end: tomorrow's windows are in it too
   };
 }
+function punctualLine(p) {
+  // how late the cancels at their time were confirmed (records from 12-05 on keep their cancel time), and what came
+  // while a cancel was on its way
+  if (!p || !p.windows) return "";
+  const late = p.late5 ? `；<span class="warn">${p.late5} 场晚了 5 秒以上（${esc(p.worst.map((w) => `${w.window} ${w.late.toFixed(0)} 秒`).join("、"))}）</span>` : "";
+  const transit = p.transit_fills ? `；撤单在路上（过了撤单时间、还没确认）成交 ${p.transit_fills} 笔 ${shares(p.transit_shares)} 份，盈亏 ${signed(p.transit_pnl)}` : "";
+  return `<br><span class="muted">撤单准时：${p.windows} 场到点撤单，确认比设定晚中位 ${p.median.toFixed(1)} 秒、最慢 ${p.max.toFixed(1)} 秒</span>${late}<span class="muted">${transit}</span>`;
+}
 function renderReplay(C) {
   // what the button changes: one market chosen, its own cancel time; none, the global one; several (or markets with
   // a cancel time of their own), nothing. Never from the weekend's or the weekdays' sample alone.
@@ -1271,7 +1287,8 @@ function renderReplay(C) {
     (part && C.recommend ? '<br><span class="muted">' + (state.jDay !== "all" ? "只筛了周末/工作日" : "选了几个市场（或有市场单独设了撤单时间）") +
       "，不在这里改撤单时间：只选一个市场，或回到「全部」再看</span>" : "") +
     ((C.losses || []).length ? `<br>亏在哪：${esc(C.losses.map((t) => `${t.bucket} ${t.pnl >= 0 ? "+" : ""}${t.pnl.toFixed(2)}（赢 ${(t.win_rate * 100).toFixed(0)}%，保本 ${(t.breakeven * 100).toFixed(0)}%）`).join("；"))}` : "") +
-    (C.after_start || C.after_cancel ? `<br><span class="warn">⚠️ ${C.after_start} 笔开场后成交、${C.after_cancel} 笔撤单确认后成交：撤单或到期没及时生效</span>` : "");
+    (C.after_start || C.after_cancel ? `<br><span class="warn">⚠️ ${C.after_start} 笔开场后成交、${C.after_cancel} 笔撤单确认后成交：撤单或到期没及时生效</span>` : "") +
+    punctualLine(C.punctual);
   if (rec) $("cApply").onclick = () => act("set_cancel", `把${whose}撤单改成开场前 ${rec} 秒？距开场不足的时间和订单自己的到期时间会一起调整（和 Telegram 复盘的按钮一样），立即生效。`, {seconds: rec, market: target}).then((ok) => { if (ok) loadJournal({}, true); });
   const conf = C.confidence || {level: "低", notes: []};
   $("cConf").innerHTML = `可信度：<b class="${conf.level === "高" ? "good" : conf.level === "中" ? "" : "warn"}">${esc(conf.level)}</b>　<span class="muted">${esc(conf.notes.join("；"))}</span>`;

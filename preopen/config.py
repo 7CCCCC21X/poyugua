@@ -31,6 +31,8 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
                          "判为没发出但其实成交了的单补进账本；改绑后旧账户的归档不再计入、不再领取"),
     ("2026-11-29 12:00", "加 15 分钟、1 小时市场（默认不挂，网页「挂哪些市场」点亮）；每个市场可以单独设价格、份数、档位、"
                          "提前多久挂、撤单/到期/新挂截止、周末挂不挂"),
+    ("2026-12-05 19:00", "撤单更准时：到撤单时间当场就发（以前每秒查一次，平均晚 0.5 秒、最多晚 1 秒），撤单没成功的到点就重撤；"
+                         "到点的撤单排在别的杂项前面发"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration

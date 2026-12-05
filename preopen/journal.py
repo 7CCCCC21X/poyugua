@@ -54,6 +54,7 @@ CANCEL_SAMPLE = 20        # filled windows before the review names a best cancel
 END_SLACK_S = 2.0         # a cancel confirmed this much earlier than a candidate still counts as resting until it
 APPROX_MAX = 0.3          # fills timed by a snapshot above this share of the replay's: low confidence, no recommendation
 LAG_MAX_S = 30.0          # a window's cancel lag (decided to confirmed) above this is taken as this in the replay
+CANCEL_LATE_S = 5.0       # a cancel confirmed this long after its time is pointed out (as the engine's CANCEL_LATE_WARN_S)
 
 
 def num(value: Any) -> D:
@@ -425,6 +426,21 @@ def unverified_text(j: dict[str, Any]) -> str:
     which = "；".join(f"{x['coin']} {x['when']} 第{x['level']}档{x['sides']}方（记的 {x['filled']}）" for x in u["latest"][:3])
     return (f"⚠️ 有 {u['count']} 场的成交没能核实，按已知的记（可能少记或多记）：{which}"
             + ("…" if u["count"] > 3 else "") + "。请到 Polymarket 的成交记录核对；结算时能读到成交记录的会自动核实")
+
+
+def punctual_text(p: dict[str, Any] | None) -> str:
+    """The review's line on how punctual the cancels were ("" before a record kept its cancel time: 12-05 on)."""
+    if not p or not p.get("windows"):
+        return ""
+    line = (("⚠️" if p["late5"] else "✅") + f" 撤单准时：{p['windows']} 场到点撤单，确认比设定晚中位 {p['median']:.1f} 秒、"
+            f"最慢 {p['max']:.1f} 秒")
+    if p["late5"]:
+        line += (f"；{p['late5']} 场晚了 {CANCEL_LATE_S:.0f} 秒以上（" + "、".join(f"{w['window']} {w['late']:.0f} 秒" for w in p["worst"])
+                 + "），看那时「最近的问题」里交易所怎么说")
+    if p["transit_fills"]:
+        line += (f"；撤单在路上（过了撤单时间、还没确认）成交 {p['transit_fills']} 笔 {mk.fmt(D(str(round(p['transit_shares'], 2))))} 份，"
+                 f"盈亏 {p['transit_pnl']:+.2f}")
+    return line
 
 
 def settled_record(q: dict) -> bool:
@@ -1203,12 +1219,15 @@ class Replay:
         self.windows: list[tuple[float | None, list[tuple[float, str, D, D, bool]], int, int, str, float | None, bool]] = []
         self.waiting = 0
         self.after_start = self.after_cancel = 0
+        self.lates: list[tuple[float, str]] = []    # how long after its cancel time a window's cancel was confirmed
+        self.transit = [0, D(0), D(0), D(0)]        # fills, shares, cost, payout while a cancel was on its way
 
     def add(self, recs: list[tuple[dict, dict[str, D], tuple[dict, bool]]]) -> None:
         """One window whose story is over: its records (rested or filled), their fills and fill_events."""
         if any(any(f.values()) and not (q.get("phase") == "settled" and q.get("result") in RESULTS) for q, f, _ in recs):
             self.waiting += 1  # a fill without its result yet: the window waits, whole
             return
+        self.punctuality(recs)
         ends = [ended_by_cancel(q) for q, _, _ in recs]
         known = [e for e in ends if e is not None]
         events: list[tuple[float, str, D, D, bool]] = []
@@ -1236,12 +1255,47 @@ class Replay:
         self.windows.append((max(known) if known else None, events, approx_records, approx_events,
                              mk.name_of(recs[0][0]["coin"]), lag, lumped))
 
+    def punctuality(self, recs: list[tuple[dict, dict[str, D], tuple[dict, bool]]]) -> None:
+        """How late the window's cancel at its time was confirmed (its records closed at the cancel time keep that time
+        as cancel_due, since 12-05; older ones are not counted), the latest of its records; and the fills that came
+        while it was on its way, after the cancel time and before the confirmation (exact fill times only): what the
+        lateness cost."""
+        late = []
+        for q, _, (timed, quality) in recs:
+            if q.get("reason") != "到点撤单" or q.get("cancel_due") is None or q.get("cancel_lead") is None:
+                continue
+            due_lead, done_lead = q["start"] - float(q["cancel_due"]), float(q["cancel_lead"])
+            late.append(max(0.0, due_lead - done_lead))
+            if quality != EXACT:
+                continue
+            price, result = num(q["price"]), q.get("result")
+            for side, ev in timed.items():
+                for lead, sh in ev:
+                    if done_lead - END_SLACK_S <= lead < due_lead:
+                        self.transit[0] += 1
+                        self.transit[1] += sh
+                        self.transit[2] += sh * price
+                        self.transit[3] += sh * mk.paid(result, side)
+        if late:
+            q = recs[0][0]
+            self.lates.append((max(late), mk.window_name(q["coin"], int(q["start"]))))
+
+    def punctual(self) -> dict[str, Any]:
+        """The cancels' punctuality for the review (punctual_text says it)."""
+        lates = sorted(self.lates)
+        n, shares, cost, payout = self.transit
+        return {"windows": len(lates), "median": round(lates[len(lates) // 2][0], 2) if lates else None,
+                "max": round(lates[-1][0], 2) if lates else None, "late2": sum(1 for l, _ in lates if l > 2),
+                "late5": sum(1 for l, _ in lates if l > CANCEL_LATE_S),
+                "worst": [{"window": w, "late": round(l, 1)} for l, w in reversed(lates[-3:]) if l > CANCEL_LATE_S],
+                "transit_fills": n, "transit_shares": float(shares), "transit_pnl": float(round(payout - cost, 4))}
+
     def finish(self) -> dict[str, Any]:
         current = self.current
         out: dict[str, Any] = {"windows": 0, "rows": [], "groups": [], "actual": None, "baseline": None, "by_fill_time": [],
                                "by_coin": [], "current": current, "best": None, "recommend": None, "advice": "", "base": None,
                                "excluded": 0, "waiting": self.waiting, "approx": 0, "approx_share": 0.0, "filled": 0,
-                               "after_start": 0, "after_cancel": 0, "losses": [],
+                               "after_start": 0, "after_cancel": 0, "losses": [], "punctual": self.punctual(),
                                "confidence": {"level": "低", "notes": ["还没有结束的场次"]}}
         if not self.windows:
             out["advice"] = "还没有结束的场次可以复盘"
@@ -1670,6 +1724,8 @@ def cancel_notes(review: dict) -> list[list[Any]]:
                              ["可信度", f"{conf.get('level', '低')}：{'；'.join(conf.get('notes') or [])}"]]
     if review.get("after_start") or review.get("after_cancel"):
         rows.append(["注意", f"{review['after_start']} 笔开场后成交、{review['after_cancel']} 笔撤单确认后成交：撤单或到期没及时生效"])
+    if line := punctual_text(review.get("punctual")):
+        rows.append(["撤单准时", line.split(" ", 1)[1].removeprefix("撤单准时：")])
     if review["rows"]:
         rows.append(["说明", f"只能复盘「比当时撤得更早」：开场前 {review['base']} 秒以后单子已经撤了，那段时间会不会成交没有记录。"
                      f"另有 {review['excluded']} 场当时撤得更早，没算在内；{review['approx']} 场的成交时刻是快照看到的时间（偏晚几秒）"])
@@ -1754,6 +1810,8 @@ def review_text(records: list[dict], now: float, current: int | None = None, sco
                                  f"{c['after_cancel']} 笔在撤单确认后成交" if c["after_cancel"] else "") if x)
     if late:
         lines.append(f"⚠️ 有 {late}：撤单或到期没及时生效（比如那段时间撤单被交易所拒了），看「最近的问题」")
+    if line := punctual_text(c.get("punctual")):
+        lines.append(line)
     if line := unverified_text(j):
         lines.append(line)
     today, alltime = j["totals"]["today"], j["totals"]["all"]

@@ -78,6 +78,9 @@ ERROR_RETRY_S = 30        # a placement that raised
 FREE_REQUOTE_S = 3        # a withdrawn level is quoted again this long after its close (not its own failure)...
 COUNTED_REQUOTE_S = 60    # ...or after its own failure
 SPRINT_S = 2              # past the cancel time an open order is asked to be cancelled this often
+CANCEL_TICK_S = 1.0       # the cancel pass runs at least this often, and this long after the next cancel time (or a
+CANCEL_HAIR_S = 0.005     # failed cancel's retry) when that comes sooner: on the dot, not up to a second late (12-05)
+CANCEL_LATE_WARN_S = 5.0  # a cancel confirmed this long after its time (or an order still open so long after it) is said
 RETRY_S, RETRY_MAX_S = 15, 120   # before it: a failed cancel or read retried after this, doubling to the cap
 FINAL_DELAY_S = 5         # an order off the book has its final record read this long after it left
 GIVE_UP_S = 120           # an unknown placement the CLOB says it has no order for (its id being the hash) this long
@@ -227,6 +230,8 @@ class Engine:
         self.place_lags: collections.deque = collections.deque(maxlen=50)     # placed - createdAt
         self.open_lags: collections.deque = collections.deque(maxlen=50)      # placed - when the CLOB was first seen accepting
         self.cancel_lags: collections.deque = collections.deque(maxlen=50)    # seconds before the start the cancel was confirmed
+        self.cancel_lates: collections.deque = collections.deque(maxlen=50)   # ...and after its cancel time
+        self.next_cancel_at = float("inf")    # the next cancel time (or failed cancel's retry) the cancel pass saw
         self.errors: collections.deque = collections.deque(maxlen=ERRORS_KEPT)
         self.fills_pending: list[str] = []
         self.hold_note = ""
@@ -1347,7 +1352,12 @@ class Engine:
         """Withdraw what is due: each record at its cancel time (or paused) closes; its open orders are cancelled by id
         and an order of unknown state by its hash (an order the bot lost track of is still its own, and cannot outlive
         the start), the soonest windows first. Only orders the bot signed are touched; with PREOPEN_KEY_EXCLUSIVE=on
-        each window's market is also swept once at its cancel time (cancel-market-orders: every order of the key)."""
+        each window's market is also swept once at its cancel time (cancel-market-orders: every order of the key).
+        The orders due go out first, before the stray and ghost cancels and their reads (12-05: those went first, so a
+        slow read could hold the due cancels back). A record closed at its cancel time keeps that time (cancel_due), so
+        how late its cancel was confirmed is known; the next cancel time (or failed cancel's retry) is noted for the
+        loop to wake at (next_cancel_at)."""
+        self.next_cancel_at = nxt = float("inf")
         if self.blocked:
             return
         now = self.now()
@@ -1356,19 +1366,23 @@ class Engine:
         sweep: dict[str, dict] = {}
         exclusive = self.s.key_exclusive
         for q in self.open_quotes():
-            at_cancel = now >= q["start"] - self.ms(q["coin"]).cancel_s
+            cancel_at = q["start"] - self.ms(q["coin"]).cancel_s
+            at_cancel = now >= cancel_at
             if q["phase"] == "active":
                 if at_cancel:
+                    q["cancel_due"] = cancel_at
                     self.close(q, "到点撤单", free=True)
                 elif self.paused:
                     self.close(q, "暂停", free=True)
                 else:
+                    nxt = min(nxt, cancel_at)
                     continue
             if q["phase"] not in ("closing", "closed"):
                 continue
             if q["phase"] == "closing":
                 for side, o in q["orders"].items():
                     if now < float(o.get("retry") or 0):
+                        nxt = min(nxt, float(o["retry"]))
                         continue
                     if o["state"] == "open":
                         due.append((q, side))
@@ -1388,6 +1402,14 @@ class Engine:
                     sweep.setdefault(cid, {"slug": slug, "condition_id": cid})
         else:
             self.attempted.clear()
+        if due:
+            due.sort(key=lambda d: d[0]["start"])
+            await self.cancel_orders(due)
+            for q, side in due:   # a cancel that failed is asked again at its retry: the loop wakes for it
+                o = q["orders"][side]
+                if o["state"] in ("open", *UNSURE) and float(o.get("retry") or 0) > now:
+                    nxt = min(nxt, float(o["retry"]))
+        self.next_cancel_at = nxt
         if self.strays:
             ids, self.strays = list(self.strays), set()
             try:
@@ -1397,9 +1419,6 @@ class Engine:
                 self.strays |= set(ids)
                 LOG.warning("撤迟到的单失败：%s", error)
         await self.ghost_pass(now)
-        if due:
-            due.sort(key=lambda d: d[0]["start"])
-            await self.cancel_orders(due)
         for cid, q in sweep.items():
             if now - self.swept.get(cid, 0.0) < SWEEP_EVERY_S:
                 continue
@@ -1551,6 +1570,8 @@ class Engine:
                 if q["phase"] == "closing" and q["reason"] == "到点撤单" and oid in r.canceled:
                     self.cancel_lags.append(q["start"] - now)
                     q["cancel_lead"] = round(q["start"] - now, 2)
+                    if q.get("cancel_due") is not None:
+                        self.cancel_lates.append(max(0.0, now - float(q["cancel_due"])))
             elif o["state"] in UNSURE:
                 if oid in r.canceled:
                     o.update(state="gone", id=oid, gone=now, read_at=now + FINAL_DELAY_S, note="状态不明的单按订单哈希撤掉（它挂上了）")
@@ -2501,14 +2522,23 @@ class Engine:
             await self.sleep(5)
 
     async def cancel_loop(self) -> None:
-        """Alone in its task: a slow reconcile (its reads time out after 15 s) never holds a cancel back."""
+        """Alone in its task: a slow reconcile (its reads time out after 15 s) never holds a cancel back. A pass every
+        second, and one right at the next cancel time when that comes sooner (12-05: a pass a second sent a cancel up
+        to a second after its time, half a second on average)."""
         while not self.stop.is_set():
+            wait = CANCEL_TICK_S
             try:
                 await self.cancel_pass()
+                wait = self.cancel_wait()
             except Exception as error:
                 LOG.exception("撤单循环出错")
                 self.problem(f"撤单循环出错：{error}", key="cancel-loop")
-            await self.sleep(1.0)
+            await self.sleep(wait)
+
+    def cancel_wait(self) -> float:
+        """Seconds to the next cancel pass: CANCEL_TICK_S, or a hair past the next cancel time (or failed cancel's
+        retry) the last pass saw, when that comes sooner."""
+        return min(CANCEL_TICK_S, max(CANCEL_HAIR_S, self.next_cancel_at - self.now() + CANCEL_HAIR_S))
 
     async def reconcile_loop(self) -> None:
         while not self.stop.is_set():
@@ -2913,6 +2943,7 @@ class Engine:
             "next_listing": {"start": mk.hm(coming[0]), "expected": mk.hms(coming[1])} if coming else None,
             "lags": {"open": median(self.open_lags), "place": median(self.place_lags), "cancel": median(self.cancel_lags),
                      "listing": median(self.listing_lags)},
+            "cancel_timing": self.cancel_timing(now),
             "today": t, "hold": self.hold(), "budget_note": self.budget_note, "blocked": self.blocked,
             "pause_detail": self.pause_detail() if self.paused else "",
             "exposure": float(self.exposure()), "day_pnl": float(self.day_pnl()), "risk": self.risk_hold(),
@@ -2935,6 +2966,31 @@ class Engine:
         needs = {k: self.ms(k).window_usd for k in self.s.coins} or {"": self.s.window_usd}
         low, high = min(needs.values()), max(needs.values())
         return needs, low, high, f"${high:.2f}" if low == high else f"${low:.2f}～${high:.2f}"
+
+    def cancel_timing(self, now: float | None = None) -> dict[str, Any]:
+        """How punctual the cancels are: the last ones confirmed, how long after their cancel time (median, slowest);
+        and the orders past their cancel time whose cancel is not confirmed yet (refused, or no answer: asked again
+        every 2 s), until they expire on their own (expiry_s before the start)."""
+        now = self.now() if now is None else now
+        lates = sorted(self.cancel_lates)
+        stuck = [now - float(q["cancel_due"]) for q in self.open_quotes()
+                 if q["phase"] == "closing" and q.get("reason") == "到点撤单" and q.get("cancel_due") is not None
+                 and now - float(q["cancel_due"]) >= CANCEL_LATE_WARN_S and now < float(q["expiration"]) - GTD_THRESHOLD_S
+                 for o in q["orders"].values() if o["state"] == "open" or (o["state"] in UNSURE and o.get("hash"))]
+        expiries = {self.ms(k).expiry_s for k in self.s.coins} or {self.s.expiry_s}
+        return {"n": len(lates), "median": round(lates[len(lates) // 2], 2) if lates else None,
+                "max": round(lates[-1], 2) if lates else None, "stuck": len(stuck), "stuck_max": round(max(stuck), 1) if stuck else None,
+                "backstop": f"开场前 {expiries.pop()} 秒" if len(expiries) == 1 else "各市场自己的到期时间"}
+
+    def cancel_timing_text(self, t: dict[str, Any]) -> str:
+        """The cancel timing as a check line, marked ✅ / ⚠️ ("" before any cancel at its time)."""
+        if t["stuck"]:
+            return (f"⚠️ 到点没撤掉：{t['stuck']} 张单过了撤单时间还没确认撤掉（最久 {t['stuck_max']:.0f} 秒），每 2 秒再撤一次，"
+                    f"撤不掉的到{t['backstop']}自己失效；看「最近的问题」里交易所怎么说")
+        if not t["n"]:
+            return ""
+        return (("⚠️" if t["max"] >= CANCEL_LATE_WARN_S else "✅") + f" 撤单准时：最近 {t['n']} 次，确认比设定晚中位 {t['median']:.1f} 秒、"
+                f"最慢 {t['max']:.1f} 秒；撤不掉的单到{t['backstop']}自己失效")
 
     def current_cancel(self, keys: Any = None) -> int | None:
         """The cancel time a review of these markets (all that are quoted, when none is named) replays against: theirs
@@ -2983,9 +3039,13 @@ class Engine:
         elif self.place_lags:
             lags = sorted(self.place_lags)
             lines.append(f"创建→挂上：中位 {lags[len(lags) // 2]:.1f} 秒（最近 {len(lags)} 场）")
+        timing = self.cancel_timing(now)
         if self.cancel_lags:
             lags = sorted(self.cancel_lags)
-            lines.append(f"撤单确认：开场前中位 {lags[len(lags) // 2]:.1f} 秒")
+            lines.append(f"撤单确认：开场前中位 {lags[len(lags) // 2]:.1f} 秒" + (
+                f"，比设定晚中位 {timing['median']:.1f} 秒、最慢 {timing['max']:.1f} 秒（最近 {timing['n']} 次）" if timing["n"] else ""))
+        if timing["stuck"]:
+            lines.append(self.cancel_timing_text(timing))
         lines.append(f"今天（北京时间）：成交 {t['fills']} 场（双边 {t['both']}），已结算 {t['settled']} 场，盈亏 {t['pnl']:+.2f} 美元")
         if c["closing"] or c["unknown"]:
             lines.append(f"撤单/核对中 {c['closing']} 场" + (f"，状态未知 {c['unknown']} 张" if c["unknown"] else ""))
@@ -3067,6 +3127,8 @@ class Engine:
                    if o["state"] == "unknown"]
         lines.append(f"⚠️ 状态不明的单：{len(unknown)} 张，最久 {mk.span(max(unknown))}（按订单哈希核对中，约 2 分钟内有结论）"
                      if unknown else "✅ 状态不明的单：0")
+        if line := self.cancel_timing_text(self.cancel_timing(now)):
+            lines.append(line)
         if c["closing"]:
             lines.append(f"ℹ️ 撤单/核对中：{c['closing']} 场")
         lines.append("【资金】")
