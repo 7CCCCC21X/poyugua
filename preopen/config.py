@@ -33,6 +33,8 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
                          "提前多久挂、撤单/到期/新挂截止、周末挂不挂"),
     ("2026-12-05 19:00", "撤单更准时：到撤单时间当场就发（以前每秒查一次，平均晚 0.5 秒、最多晚 1 秒），撤单没成功的到点就重撤；"
                          "到点的撤单排在别的杂项前面发"),
+    ("2026-12-06 16:20", "交易所整批不认代币（invalid token id）、快速重试完还被拒时：每秒看一次这一场的公开盘口，有人挂上就马上挂"
+                         "（以前要等下一次 10 秒重试）；重读市场信息后多出来的那次重试去掉（以前约每 5 秒试一次，现在 10 秒）"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration

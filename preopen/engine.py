@@ -168,6 +168,14 @@ TOKEN_FAST_TRIES_V2 = 10  #  15:26  V2, asked every 0.2 s and sent at once: SOL,
                           # 6-7 s after. So the first order waits out the push with a margin, and a V2 token refused all
                           # the same is tried again after two seconds, ten times, then the slow way (a CTF one: half a
                           # second, forty times, as before).
+BOOK_WATCH_S = 1.0        # a window still refused "invalid token id" after its fast tries: its two public books are read
+BOOK_WATCH_MAX_S = 900    # this often, for at most this long, and it is tried at once when one of them, empty until then,
+                          # holds orders (someone's order rested: the matching engine knows the token now). 12-06 15:46
+                          # the engine refused everyone's orders on BTC and ETH 12-07 15:45 for 5 min 20 s, while SOL,
+                          # opened 9 s before, and the next batch were fine; the others' orders came back over a minute
+                          # (15:51:37 the first, a few hundred shares by 15:52:30), and a try every 10 s was up to 10 s
+                          # behind them. Nothing more is sent meanwhile (the 10 s tries go on): a request with a token the
+                          # engine does not know is refused whole, and the other windows' orders with it go again
 OPENINGS_KEPT = 120       # the latest fresh windows' openings kept: when each order request went and what it was answered
                           # (a few hours of them: the waits before the first order compared, openings_summary)
 OPENING_WATCH_S = 90      # ...for this long after the opening was seen
@@ -276,6 +284,8 @@ class Engine:
         self.accepted_at = 0.0                # when the CLOB last accepted an order (ends a refusal streak)
         self.last_refusal: tuple[float, str, str] | None = None   # (when, code, words) of the latest order refused
         self.token_refusals: dict[str, int] = {}  # slug -> "invalid token id" answers in a row
+        self.stuck: dict[str, dict] = {}      # slug -> a window still refused so after its fast tries: its books watched
+                                              # (stuck_pass): {"since": when, "empty": token -> book empty at the last read}
         self.refusal_log: collections.deque = collections.deque(maxlen=REFUSALS_KEPT)  # every refusal, for /rejects
         try:
             self.refusal_log.extend(json.loads(ledger.get("refusals") or "[]"))
@@ -769,7 +779,8 @@ class Engine:
         self.late_openings[listing.slug] = self.problem(
             f"{mk.window_name(listing.coin, listing.start)} 开放 {at - opened:.0f} 秒了第一档还没挂上"
             + ("：交易所回 " + "、".join(f"{what} ×{n}" for what, n in answers.most_common()) if answers else "")
-            + "；程序继续自动重试，挂上了再说一声", key="opening-late")
+            + "；程序继续自动重试" + ("（每秒看一次盘口，别人的单一挂上就马上挂）" if listing.slug in self.stuck else "")
+            + "，挂上了再说一声", key="opening-late")
 
     def openings_summary(self) -> list[str]:
         """The kept openings, a line for each wait before the first order (open_delay; one line when all waited alike):
@@ -1107,6 +1118,7 @@ class Engine:
         self.refused_at = {slug: at for slug, at in self.refused_at.items() if now - at < 86400}
         self.token_refusals = {slug: n for slug, n in self.token_refusals.items()
                                if (mk.parse_slug(slug) or ("", 0))[1] > now - 3600}
+        self.stuck = {slug: st for slug, st in self.stuck.items() if slug in self.token_refusals}
         self.late_openings = {slug: said for slug, said in self.late_openings.items()
                               if (mk.parse_slug(slug) or ("", 0))[1] > now - 3600}
 
@@ -1162,7 +1174,9 @@ class Engine:
         return (later, 0 if fresh else 1, listing.start)
 
     def enqueue(self, slug: str) -> None:
-        self.timers.pop(slug, None)
+        timer = self.timers.pop(slug, None)
+        if timer is not None:   # queued now: the retry it was parked for would queue it again later (12-06: a window
+            timer.cancel()      # read afresh after ten "invalid token id" went on with two 10 s retries, one every 5 s)
         if slug in self.queued or slug in self.placing or slug not in self.listings:
             return
         self.queued.add(slug)
@@ -1173,6 +1187,49 @@ class Engine:
             return
         loop = asyncio.get_running_loop()
         self.timers[slug] = loop.call_later(max(0.05, delay), self.enqueue, slug)
+
+    def stuck_text(self) -> str:
+        """For 🩺: the windows the matching engine still does not know, watched (stuck_pass); "" without one."""
+        now, names = self.now(), []
+        for slug, st in self.stuck.items():
+            if not (parsed := mk.parse_slug(slug)):
+                continue
+            opened = (self.openings.get(slug) or {}).get("opened")
+            age = f"开放 {now - float(opened):.0f} 秒" if opened else f"盯了 {now - st['since']:.0f} 秒"
+            names.append(f"{mk.window_name(*parsed)}（{age}，被拒 {self.token_refusals.get(slug, 0)} 次）")
+        return ("⏳ 交易所还不认代币，每秒看一次盘口、别人的单一挂上就马上挂：" + "、".join(names)) if names else ""
+
+    async def stuck_pass(self) -> float:
+        """The windows still refused "invalid token id" after their fast tries (self.stuck): the two public books of
+        each read; one whose book, empty at the last read (or this the first), holds orders now (someone's order
+        rested: the matching engine knows the token) is queued at once, its 10 s retry dropped (enqueue). A window
+        resting, or watched BOOK_WATCH_MAX_S, is watched no more. Returns the seconds to the next pass."""
+        now = self.now()
+        for slug in [s for s, st in self.stuck.items() if s not in self.token_refusals or now - st["since"] > BOOK_WATCH_MAX_S]:
+            del self.stuck[slug]
+        watched = [self.listings[slug] for slug in self.stuck if slug in self.listings]   # not one being read afresh
+        if not watched:
+            return BOOK_WATCH_S
+        tokens = [(listing, asset) for listing in watched for asset in (listing.up, listing.down)]
+        books = await asyncio.gather(*(self.pub.book(asset) for _, asset in tokens), return_exceptions=True)
+        wait = BOOK_WATCH_S
+        empty: dict[str, dict[str, bool]] = collections.defaultdict(dict)
+        for (listing, asset), book in zip(tokens, books):
+            if isinstance(book, PublicThrottled):
+                wait = max(wait, book.seconds)
+            elif isinstance(book, BaseException):
+                LOG.debug("盯盘口 %s：%s", listing.slug, book)
+            else:
+                empty[listing.slug][asset] = not (book and (book.get("bids") or book.get("asks")))
+        for listing in watched:
+            st, read = self.stuck.get(listing.slug), empty.get(listing.slug)
+            if st is None or not read:
+                continue
+            before, st["empty"] = st["empty"] or {}, {**(st["empty"] or {}), **read}
+            if any(not now_empty and before.get(asset, True) for asset, now_empty in read.items()):
+                LOG.info("%s 盘口有人挂上了（交易所认这场的代币了）：马上挂", mk.window_name(listing.coin, listing.start))
+                self.enqueue(listing.slug)
+        return wait
 
     def wanted(self, listing: mk.Listing) -> list[int]:
         """The levels of a window to quote now: none past the new-order cutoff; not one already live or being
@@ -1360,6 +1417,7 @@ class Engine:
                 if r.status == "open":
                     self.accepted_at, self.refused_streak = done, 0
                     self.token_refusals.pop(slug, None)
+                    self.stuck.pop(slug, None)
                 elif r.status in ("rejected", "not_sent") and r.code:
                     self.last_refusal = (done, r.code, r.message)
                 if r.wait > 0:
@@ -1372,9 +1430,13 @@ class Engine:
                     tries = self.token_refusals[slug] = self.token_refusals.get(slug, 0) + 1
                     again, fast = ((TOKEN_RETRY_V2_S, TOKEN_FAST_TRIES_V2) if listing.version == "v2"
                                    else (TOKEN_RETRY_S, TOKEN_FAST_TRIES))
-                    hold = Hold(f"交易所撮合引擎还不认这个代币（刚开放的市场常见），这一场 {again:g} 秒后再挂",
-                                again if tries < fast else TOKEN_SLOW_RETRY_S)
+                    slow = tries >= fast
+                    hold = Hold("交易所撮合引擎还不认这个代币（刚开放的市场常见），这一场 "
+                                + (f"{TOKEN_SLOW_RETRY_S:g} 秒后再挂" if slow else f"{again:g} 秒后再挂")
+                                + ("，盘口一有别人的单就马上挂" if tries == fast or slug in self.stuck else ""),
+                                TOKEN_SLOW_RETRY_S if slow else again)
                     if tries == fast:  # its tokens may have changed: the listing read afresh. Kept for /check, not
+                        self.stuck[slug] = {"since": done, "empty": None}   # its books watched from now (stuck_pass)
                         self.listings.pop(slug, None)   # sent: a window still not resting a minute on is (opening_watch)
                         self.problem(f"{mk.window_name(listing.coin, listing.start)} 连续 {tries} 次 invalid token id："
                                      f"重新读一遍这一场的市场信息再挂")
@@ -2797,6 +2859,17 @@ class Engine:
                 await self.sleep(5)
             await self.sleep(self.poll_wait())
 
+    async def stuck_loop(self) -> None:
+        """The books of the windows the matching engine does not know yet, a second (stuck_pass); idle without one."""
+        while not self.stop.is_set():
+            wait = BOOK_WATCH_S
+            if self.stuck:
+                try:
+                    wait = await self.stuck_pass()
+                except Exception as error:
+                    LOG.warning("盯盘口出错：%s", error)
+            await self.sleep(wait)
+
     async def scan_loop(self) -> None:
         """The full pass a minute, apart from the fast poll: a slow or failing pass never delays the next listing."""
         while not self.stop.is_set():
@@ -2983,7 +3056,8 @@ class Engine:
                  asyncio.create_task(self.cancel_loop(), name="cancel"),
                  asyncio.create_task(self.reconcile_loop(), name="reconcile"),
                  asyncio.create_task(self.account_loop(), name="account"),
-                 asyncio.create_task(self.settle_loop(), name="settle")]
+                 asyncio.create_task(self.settle_loop(), name="settle"),
+                 asyncio.create_task(self.stuck_loop(), name="stuck")]
         tasks += [asyncio.create_task(self.worker(), name=f"worker{i}") for i in range(self.s.workers)]
         self.notify(f"预挂机器人启动：{self.s.mode()}，{len(self.s.coins)} 个市场，接管 {kept} 场" + (f"，{changed} 场设置不同将重报" if changed else ""))
         try:
@@ -3536,6 +3610,8 @@ class Engine:
         public = getattr(self.pub, "health", None)
         health = public() if callable(public) else ""
         lines.append(("⚠️" if "失败" in health or "限流" in health else "✅") + f" 公共接口：{health or '—'}")
+        if text := self.stuck_text():
+            lines.append(text)
         if self.ghosts:
             lines.append(f"ℹ️ 按哈希待撤（判为没发出的）：{len(self.ghosts)}")
         if self.openings:
