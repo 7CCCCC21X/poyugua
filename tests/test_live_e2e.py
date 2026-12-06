@@ -733,6 +733,42 @@ class InvalidTokenTest(unittest.IsolatedAsyncioTestCase):
         e.save_refusals()
         self.assertIn("token_not_ready", e.ledger.get("refusals"))              # kept across a restart
 
+    async def test_the_orderbook_does_not_exist_is_the_same_and_holds_nothing_back(self):
+        """12-06 16:31, BTC 12-07 16:30 just opened: its orders answered one by one "the orderbook <its Up token> does
+        not exist". Words then not recognised, taken for the account's refusal: every new order held 30 s, at an
+        opening. They are the matching engine not knowing the market yet, as "invalid token id"."""
+        clock = Clock()
+        fake, pub = FakeClob(clock), FakePublic(clock)
+        s = seven_coins(clock, fake, pub)
+        e = make_engine(s, clock=clock, exchange=adapter(fake, s), public=pub)[0]
+        starts = mk.window_starts(clock.t, s)
+        fresh = pub.listed[mk.slug_of("btc", starts[0])]
+        unknown = set(json.loads(fresh["clobTokenIds"]))
+        real = fake.post_orders
+
+        async def post_orders(orders):   # answered order by order: the others rest, the fresh market's are refused
+            known = [o for o in orders if str(o.token_id) not in unknown]
+            accepted = iter(await real(known) if known else ())
+            return [N(ok=False, code="unknown", message=f"the orderbook {o.token_id} does not exist", order_id="", status="")
+                    if str(o.token_id) in unknown else next(accepted) for o in orders]
+        fake.post_orders = post_orders
+        await tick(e)
+        await tick(e, 1)
+        self.assertEqual(e.hold(), "")                                          # nothing paused for it
+        self.assertEqual(e.refused_streak, 0)
+        self.assertFalse(any("交易所拒单" in t for t in e.notes), e.notes)
+        self.assertGreaterEqual(e.token_refusals.get(fresh["slug"], 0), 1)      # retried on its own, as invalid token id
+        log = [x for x in e.refusal_log if x["slug"] == fresh["slug"]]
+        self.assertEqual({x["code"] for x in log}, {"token_not_ready"})
+        on_book = {o.condition_id for o in fake.live()}
+        self.assertNotIn(fresh["conditionId"], on_book)
+        self.assertEqual(len(on_book), 7 * len(starts) - 1)                     # every other window placed
+        unknown.clear()                                                         # the engine knows it now
+        for _ in range(3):
+            await tick(e, 1)
+        self.assertIn(fresh["conditionId"], {o.condition_id for o in fake.live()})
+        self.assertIn("交易所原话：the orderbook", refusals.text(e.refusal_log, clock.t, 24))
+
     async def test_a_token_never_known_is_read_again_and_waits_longer(self):
         clock = Clock()
         fake, pub = FakeClob(clock), FakePublic(clock)

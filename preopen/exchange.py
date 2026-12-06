@@ -39,7 +39,7 @@ RATE_RECOVER_S = 30       # ...and every this long without one it grows half aga
 CANCEL_CHUNK = 200              # DELETE /orders takes up to 1000 ids; a chunk is also kept within the local cancel bucket's burst
 # The CLOB's refusal messages (docs: resources/error-codes, "Order Processing Errors"). They come per order in a 200, or
 # for the whole request as a 400 (`not enough balance / allowance` among them): the words decide the code, not the status.
-REFUSALS = (
+REFUSALS: tuple[tuple[str | tuple[str, ...], str], ...] = (
     ("not enough balance / allowance", "not_enough_balance"),
     ("crosses book", "post_only_would_cross"),
     ("crosses the book", "post_only_would_cross"),
@@ -59,6 +59,9 @@ REFUSALS = (
     ("order timed out", "timed_out"),
     ("invalid token id", "token_not_ready"),       # the matching engine has not registered the market's tokens yet
     ("no orderbook exists", "token_not_ready"),
+    (("orderbook", "does not exist"), "token_not_ready"),   # 12-06 16:31, BTC 12-07 16:30 just opened: "the orderbook
+                                                          # <its Up token> does not exist" (once taken for words not
+                                                          # recognised, it held every new order 30 s)
     ("could not insert order", "insert_failed"),
     ("cancel-only", "cancel_only"),
     ("post-only mode", "post_only_mode"),
@@ -77,9 +80,10 @@ NO_SPLIT = {"auth", "banned", "closed_only"}   # a whole request refused for the
 
 
 def refusal_code(message: str, fallback: str) -> str:
+    """The code of a refusal's words (REFUSALS: a needle, or a tuple of needles all found), else `fallback`."""
     text = (message or "").lower()
     for needle, code in REFUSALS:
-        if needle in text:
+        if all(n in text for n in needle) if isinstance(needle, tuple) else needle in text:
             return code
     return fallback
 

@@ -35,6 +35,7 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
                          "到点的撤单排在别的杂项前面发"),
     ("2026-12-06 16:20", "交易所整批不认代币（invalid token id）、快速重试完还被拒时：每秒看一次这一场的公开盘口，有人挂上就马上挂"
                          "（以前要等下一次 10 秒重试）；重读市场信息后多出来的那次重试去掉（以前约每 5 秒试一次，现在 10 秒）"),
+    ("2026-12-06 16:46", "交易所回「the orderbook … does not exist」按不认代币处理：只重试那一场，不再暂停所有市场的新挂 30 秒"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration

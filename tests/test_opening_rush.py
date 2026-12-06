@@ -92,6 +92,8 @@ class OpeningRushTest(unittest.IsolatedAsyncioTestCase):
         unpark(e)
         await drain(e)
         self.assertEqual(len([t for t in e.notes if "接口冷却 1 秒" in t]), 1)
+        (said,) = [t for t in e.notes if "接口冷却" in t]               # why it is said, and whose doing it was
+        self.assertTrue(said.endswith(f"（离最近一场开放 {clock.t - e.last_opened:.0f} 秒；私钥额度够用，是交易所另一道限流）"), said)
         self.assertFalse(x.limited[-1]["rush"])
         self.assertNotIn("rush", e.refusal_log[-1])
         self.assertEqual(refusals.summary(e.refusal_log, clock.t, 24)[0]["code"], "rate_limited")
@@ -104,6 +106,9 @@ class OpeningRushTest(unittest.IsolatedAsyncioTestCase):
             await drain(e)
             self.assertEqual(len([t for t in e.notes if "接口冷却" in t]), 1, kind)
             self.assertFalse(x.limited[-1]["rush"], kind)
+            (said,) = [t for t in e.notes if "接口冷却" in t]
+            self.assertIn("（离最近一场开放 ", said)
+            self.assertIn({"own": "本程序自己发得太密，已自动减速）", "signer": "：可能有别的程序在用同一把私钥下单）"}[kind], said)
 
     async def test_the_pace_line_counts_the_rush_apart(self):
         x = LiveExchange(settings())

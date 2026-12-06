@@ -899,6 +899,24 @@ class Engine:
             last["rush"] = rush
         return rush
 
+    def limited_why(self) -> str:
+        """Why a 429 of an order request is said, not taken for an opening's rush (opening_rush): how long after the
+        latest opening seen it came, and whose doing it was by the adapter's count (note_limited's kind)."""
+        last = (self.x.last_limited() if hasattr(self.x, "last_limited") else None) or {}
+        kind, left, remaining = last.get("kind"), last.get("own_left"), last.get("remaining")
+        parts = [f"离最近一场开放 {self.now() - self.last_opened:.0f} 秒" if self.last_opened else "这次启动后还没见过新市场开放"]
+        if kind == "own":
+            parts.append("本程序自己发得太密，已自动减速")
+        elif kind == "signer":
+            parts.append("交易所说这个私钥的额度" + (f"只剩 {float(remaining):.0f} 张" if remaining is not None else "不够")
+                         + (f"，按本程序自己发的量应该还有 {float(left):.0f} 张" if left is not None else "")
+                         + "：可能有别的程序在用同一把私钥下单")
+        elif kind == "elsewhere":
+            parts.append("私钥额度" + (f"还剩 {float(remaining):.0f} 张、" if remaining is not None else "") + "够用，是交易所另一道限流")
+        elif kind == "unreported":
+            parts.append("交易所没说是哪道限流")
+        return "（" + "；".join(parts) + "）"
+
     def cancel_throttled(self, reason: str, seconds: float) -> None:
         """A cancel refused before processing (429, a restart): the cooldown, and a withdrawal asks again only after it."""
         self.set_cooldown(reason, seconds)
@@ -1421,7 +1439,9 @@ class Engine:
                 elif r.status in ("rejected", "not_sent") and r.code:
                     self.last_refusal = (done, r.code, r.message)
                 if r.wait > 0:
-                    self.set_cooldown(f"{r.code}：{r.message[:120]}", r.wait, say=not (rush and r.code == "rate_limited"))
+                    said = not (rush and r.code == "rate_limited")
+                    self.set_cooldown(f"{r.code}：{r.message[:120]}" + (self.limited_why() if said and r.code == "rate_limited" else ""),
+                                      r.wait, say=said)
                 if r.code == "market_not_ready":
                     listing.accepting = False
                     hold = Hold("市场还没开放下单", ARM_RETRY_S)
