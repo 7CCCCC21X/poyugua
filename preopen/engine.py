@@ -168,6 +168,17 @@ TOKEN_FAST_TRIES_V2 = 10  #  15:26  V2, asked every 0.2 s and sent at once: SOL,
                           # second, forty times, as before).
 OPENINGS_KEPT = 40        # the latest fresh windows' openings kept: when each order request went and what it was answered
 OPENING_WATCH_S = 90      # ...for this long after the opening was seen
+OPENING_RUSH_S = 15       # a 429 this soon after a market was seen opening is the exchange's opening rush, not the bot's
+                          # doing. 12-06, public market WebSocket beside a probe (BTC, ETH, three openings): the CLOB's
+                          # `ao` shows 1.7-2.8 s before the exchange announces the market (new_market); within half a
+                          # second of that announcement 70-220 orders of other bots land on a BTC book, then come again in
+                          # waves about a second apart (50-200 a quarter second: those refused retrying after their
+                          # Retry-After of 1 s) for about 3 s. The bot's first order, 3 s after it saw `ao`, lands in
+                          # it: answered 429 (Retry-After 1-2 s) at nearly every opening, it rests on the retry. Waited
+                          # out as told and counted (🩺, 🧾, the page), not sent to Telegram: a 429 of the bot's own pace,
+                          # of another program on the signer, or away from the openings still is (set_cooldown)
+OPENING_LATE_S = 60       # a fresh window's nearest level not resting this long after its opening: said once (what the
+                          # exchange answered meanwhile), and again when it rests
 WAIT_MARGIN_S = 0.05      # a window refused with a wait (a 429's Retry-After) is tried again this long after it ends
 TWINS_ALERT = 6           # this many of the bot's own kind of orders on the account, not the bot's: another copy runs
 REFUSALS_KEPT = 300       # the latest refusals kept for /rejects (also across restarts)
@@ -293,6 +304,8 @@ class Engine:
         self.v2_hold_until = 0.0              # V2 markets wait (their approval seems missing) until then
         self.idle_ask_at = 0.0                # the next CLOB "accepting?" read of a long-idle listing not before then
         self.openings: dict[str, dict] = {}   # slug -> a fresh window's opening: its order requests and their answers
+        self.last_opened = 0.0                # when a market was last seen opening (its 429s are the rush: OPENING_RUSH_S)
+        self.late_openings: dict[str, bool] = {}   # slug -> its first level was late (OPENING_LATE_S): said on Telegram?
         self.v2_refreshed = 0.0               # when the CLOB was last asked to read the allowances afresh
         self.cancel_wait_until = 0.0          # a cancel refused before processing (429, a restart): asked again after this
         self._risk: tuple[Any, str] = (None, "")
@@ -314,24 +327,26 @@ class Engine:
     def now(self) -> float:
         return self.clock() + self.skew
 
-    def notify(self, text: str, key: str = "", every_s: float = 600) -> None:
+    def notify(self, text: str, key: str = "", every_s: float = 600) -> bool:
+        """Sent to Telegram, at most once in `every_s` for one `key`. Returns whether it went (not held back by that)."""
         LOG.info("通知：%s", text)
         if key:
             last = self.notified.get(key, 0.0)
             if self.now() - last < every_s:
-                return
+                return False
             self.notified[key] = self.now()
         if self.notify_cb:
             try:
                 self.notify_cb(text, key)
             except Exception as error:  # a notification never stops the bot
                 LOG.warning("通知发送失败：%s", error)
+        return True
 
-    def problem(self, text: str, key: str = "") -> None:
+    def problem(self, text: str, key: str = "") -> bool:
+        """Logged and kept for /check's 最近的问题; with a key also sent (notify). Returns whether it was sent."""
         LOG.warning(text)
         self.errors.append((self.now(), text))
-        if key:
-            self.notify(f"⚠️ {text}", key)
+        return self.notify(f"⚠️ {text}", key) if key else False
 
     def _index(self, q: dict) -> None:
         self.by_slug[q["slug"]].add(q["key"])
@@ -658,20 +673,24 @@ class Engine:
         self.balance_at = 0.0
         self.problem(text, key="balance")
 
-    def log_refusal(self, listing: mk.Listing, q: dict, r: Placed, at: float) -> None:
+    def log_refusal(self, listing: mk.Listing, q: dict, r: Placed, at: float, rush: bool = False) -> None:
         """A window's orders refused: kept with the exchange's words and the circumstances (how long after the listing
         and the opening, how many orders the request held), for /rejects to tell the real cause. A refusal of the whole
-        request before processing (429, a restart) is one entry however many windows it caught."""
+        request before processing (429, a restart) is one entry however many windows it caught. `rush`: a 429 of a
+        market's opening rush (opening_rush), grouped apart in /rejects."""
         last = self.refusal_log[-1] if self.refusal_log else None
         if r.wait > 0 and last and last.get("code") == r.code and at - float(last["at"]) <= 2:
             last["windows"] = int(last.get("windows") or 1) + 1
             return
-        self.refusal_log.append({
+        entry = {
             "at": round(at, 2), "slug": q["slug"], "coin": q["coin"], "start": q["start"], "level": int(q["level"]),
             "code": r.code, "words": (r.message or "")[:300], "status": r.status, "http": r.http, "batch": r.batch,
             "whole": r.whole, "listed_ago": round(at - listing.created, 1) if listing.created else None,
             "opened_ago": round(at - listing.opened, 2) if listing.opened else None,
-            "up": listing.up, "down": listing.down, "cid": listing.condition_id})
+            "up": listing.up, "down": listing.down, "cid": listing.condition_id}
+        if rush:
+            entry["rush"] = True
+        self.refusal_log.append(entry)
         if at - self.refusals_saved_at >= REFUSALS_SAVE_S:
             self.save_refusals()
 
@@ -711,18 +730,65 @@ class Engine:
     def note_opening(self, listing: mk.Listing, sent: float, done: float, outcome: str) -> None:
         """A fresh window's order request, for /check's 最近开盘: sent and answered this long after its opening was
         seen, and what the answer was. Only until its first level rests, or OPENING_WATCH_S on."""
-        if not listing.opened or done - listing.opened > OPENING_WATCH_S:
-            return
         o = self.openings.get(listing.slug)
+        opened = float(o["opened"]) if o else listing.opened   # the first opening seen (a listing read afresh opens again)
+        if not opened or done - opened > OPENING_WATCH_S:
+            return
         if o is None:
             while len(self.openings) >= OPENINGS_KEPT:
                 self.openings.pop(next(iter(self.openings)))
             o = self.openings[listing.slug] = {"coin": listing.coin, "start": listing.start, "version": listing.version,
                                                "opened": listing.opened, "tries": [], "rested": None}
         if o["rested"] is None and len(o["tries"]) < 30:
-            o["tries"].append((round(sent - listing.opened, 1), round(done - listing.opened, 1), outcome))
+            o["tries"].append((round(sent - opened, 1), round(done - opened, 1), outcome))
             if outcome == "挂上":
-                o["rested"] = round(done - listing.opened, 1)
+                o["rested"] = round(done - opened, 1)
+
+    def opening_watch(self, listing: mk.Listing, rested: bool, at: float) -> None:
+        """A fresh window's nearest level after a request for it: said when it has not rested OPENING_LATE_S after the
+        opening (once, with what the exchange answered meanwhile; on Telegram at most once in 10 minutes), and again when
+        it rests after that, if the first was sent. Until then its 429s and "invalid token id" are not said one by one."""
+        o = self.openings.get(listing.slug)
+        if o is None:
+            return
+        opened = float(o["opened"])
+        if rested:
+            if o["rested"] is None:   # rested after the timeline's watch
+                o["rested"] = round(at - opened, 1)
+            if self.late_openings.pop(listing.slug, False):
+                self.notify(f"✅ {mk.window_name(listing.coin, listing.start)} 第一档挂上了（开放后 {at - opened:.0f} 秒）")
+            return
+        if o["rested"] is not None or at - opened < OPENING_LATE_S or listing.slug in self.late_openings:
+            return
+        answers = collections.Counter(what.split(" 等")[0] for _, _, what in o["tries"])
+        self.late_openings[listing.slug] = self.problem(
+            f"{mk.window_name(listing.coin, listing.start)} 开放 {at - opened:.0f} 秒了第一档还没挂上"
+            + ("：交易所回 " + "、".join(f"{what} ×{n}" for what, n in answers.most_common()) if answers else "")
+            + "；程序继续自动重试，挂上了再说一声", key="opening-late")
+
+    def openings_summary(self) -> str:
+        """The kept openings in a line, for /check: how many rested at the first request, after the opening rush's 429s
+        alone, after other refusals; how many not yet; the median seconds from the opening seen to resting."""
+        kept = list(self.openings.values())
+        if not kept:
+            return ""
+        first = rush = other = 0
+        for o in kept:
+            if o["rested"] is None:
+                continue
+            refused = [what for _, _, what in o["tries"] if what != "挂上"]
+            if not refused:
+                first += 1
+            elif all(what.startswith("429") for what in refused):
+                rush += 1
+            else:
+                other += 1
+        waiting = len(kept) - first - rush - other
+        times = sorted(float(o["rested"]) for o in kept if o["rested"] is not None)
+        parts = [f"{n} 场{what}" for n, what in ((first, "第一次就挂上"), (rush, "先被开盘限流（429）、等 1～2 秒重发挂上"),
+                                                 (other, "被别的原因拒过后挂上"), (waiting, "还没挂上")) if n]
+        return (f"最近 {len(kept)} 场开放：" + "，".join(parts)
+                + (f"；开放到挂上中位 {times[len(times) // 2]:.1f} 秒" if times else ""))
 
     def openings_text(self, limit: int = 10) -> list[str]:
         """The latest openings, newest first: "SOL 11-26 16:00 V2：2.6→429 等2秒；4.7→挂上(4.9)" (seconds after the
@@ -734,16 +800,33 @@ class Engine:
                          f"（{mk.hms(o['opened'])} 开放）：{tries or '还没发单'}")
         return lines
 
-    def set_cooldown(self, reason: str, seconds: float) -> None:
+    def set_cooldown(self, reason: str, seconds: float, say: bool = True) -> None:
         """A refusal before processing (429, a restart, a timeout): every placement waits. Said once per cooldown: one
-        refused request answers for every window in it, and each would say it again."""
+        refused request answers for every window in it, and each would say it again; not at all (`say` false) for a
+        market's opening rush (OPENING_RUSH_S): waited out as the exchange asks and counted in 🩺 and 🧾 (12-06: said at
+        nearly every opening, on Telegram every ten minutes all day)."""
         now = self.now()
         fresh = now >= self.cooldown_until
         until = now + max(1.0, min(float(seconds), 600.0))
         if until > self.cooldown_until:
             self.cooldown_until, self.cooldown_reason = until, reason
-        if fresh:
+        if fresh and say:
             self.problem(f"接口冷却 {seconds:.0f} 秒：{reason}", key="cooldown")
+        elif fresh:
+            LOG.info("开盘限流，等 %.0f 秒再发：%s", seconds, reason)
+
+    def opening_rush(self) -> bool:
+        """Whether the 429 just answered came in a market's opening rush: within OPENING_RUSH_S of one seen opening, and
+        not of the bot's own pace nor of another program spending the signer's tokens (the adapter's kinds "own" and
+        "signer": those are said). Marked on the adapter's record of that 429 (the other windows of the same request read
+        it there), for 🩺, 🧾 and the page to count apart."""
+        last = self.x.last_limited() if hasattr(self.x, "last_limited") else None
+        if last is not None and "rush" in last:
+            return bool(last["rush"])
+        rush = self.now() - self.last_opened <= OPENING_RUSH_S and (last is None or last.get("kind") not in ("own", "signer"))
+        if last is not None:
+            last["rush"] = rush
+        return rush
 
     def cancel_throttled(self, reason: str, seconds: float) -> None:
         """A cancel refused before processing (429, a restart): the cooldown, and a withdrawal asks again only after it."""
@@ -964,6 +1047,8 @@ class Engine:
         self.refused_at = {slug: at for slug, at in self.refused_at.items() if now - at < 86400}
         self.token_refusals = {slug: n for slug, n in self.token_refusals.items()
                                if (mk.parse_slug(slug) or ("", 0))[1] > now - 3600}
+        self.late_openings = {slug: said for slug, said in self.late_openings.items()
+                              if (mk.parse_slug(slug) or ("", 0))[1] > now - 3600}
 
     def sweep(self) -> None:
         """Every listed window in range with a level to quote and not queued is queued (a hold that cleared, a level
@@ -1118,7 +1203,7 @@ class Engine:
                          else ARM_RETRY_S if age < ARM_FAST_UNTIL_S else ARM_SLOW_S)
                 return Hold("市场还没开放下单", retry)
             listing.accepting = True
-            listing.opened = self.now()
+            listing.opened = self.last_opened = self.now()
             levels = self.wanted(listing)  # judged again after the await
             if not levels:
                 return None
@@ -1194,6 +1279,8 @@ class Engine:
         by_ref = {r.ref: r for r in results}
         done = self.now()
         hold: Hold | None = None
+        # a 429 in a market's opening rush: waited out and counted, not said (OPENING_RUSH_S)
+        rush = any(r.code == "rate_limited" and r.wait > 0 for r in results) and self.opening_rush()
         first = [by_ref.get(f"{q['key']}/{side}") for q in quotes if int(q["level"]) == 0 for side in mk.SIDES]
         if first and all(first):  # the nearest level's request, for the opening's timeline
             bad = next((r for r in first if r.status != "open"), None)
@@ -1201,6 +1288,7 @@ class Engine:
                               f"429 等{bad.wait:g}秒" if bad.code == "rate_limited" else
                               {"token_not_ready": "不认代币", "market_not_ready": "没开放", "not_enough_balance": "余额不足"}.get(
                                   bad.code, bad.code or bad.status) + (f" 等{bad.wait:g}秒" if bad.wait > 0 else ""))
+            self.opening_watch(listing, bad is None, done)
         waits = [r.wait for r in results if r.wait > 0]
         token_counted = False   # "invalid token id": once a request, however many levels were in it
         for q in quotes:
@@ -1213,7 +1301,7 @@ class Engine:
                 elif r.status in ("rejected", "not_sent") and r.code:
                     self.last_refusal = (done, r.code, r.message)
                 if r.wait > 0:
-                    self.set_cooldown(f"{r.code}：{r.message[:120]}", r.wait)
+                    self.set_cooldown(f"{r.code}：{r.message[:120]}", r.wait, say=not (rush and r.code == "rate_limited"))
                 if r.code == "market_not_ready":
                     listing.accepting = False
                     hold = Hold("市场还没开放下单", ARM_RETRY_S)
@@ -1224,10 +1312,10 @@ class Engine:
                                    else (TOKEN_RETRY_S, TOKEN_FAST_TRIES))
                     hold = Hold(f"交易所撮合引擎还不认这个代币（刚开放的市场常见），这一场 {again:g} 秒后再挂",
                                 again if tries < fast else TOKEN_SLOW_RETRY_S)
-                    if tries == fast:  # its tokens may have changed: the listing read afresh
-                        self.listings.pop(slug, None)
+                    if tries == fast:  # its tokens may have changed: the listing read afresh. Kept for /check, not
+                        self.listings.pop(slug, None)   # sent: a window still not resting a minute on is (opening_watch)
                         self.problem(f"{mk.window_name(listing.coin, listing.start)} 连续 {tries} 次 invalid token id："
-                                     f"重新读一遍这一场的市场信息再挂", key="token-refresh")
+                                     f"重新读一遍这一场的市场信息再挂")
                 if r.code == "not_enough_balance" and listing.version == "v2" and \
                         not (getattr(self.x, "v2_allowance", None) or 0) >= self.ms(listing.coin).window_usd:
                     # a V2 market refused while ExchangeV3's allowance is not known granted: the V2 approval, most likely
@@ -1247,7 +1335,7 @@ class Engine:
                             if (by_ref.get(f"{q['key']}/{side}") or Placed("", "")).status in ("rejected", "not_sent")
                             and (by_ref.get(f"{q['key']}/{side}") or Placed("", "")).code), None)
             if refused is not None:
-                self.log_refusal(listing, q, refused, done)
+                self.log_refusal(listing, q, refused, done, rush=rush and refused.code == "rate_limited")
             if states <= {"not_sent", "rejected"} and all(retryable(c) for c in codes):
                 ghosted = False
                 prev = self.refused_at.get(slug)
@@ -3075,7 +3163,7 @@ class Engine:
             "coverage": self.coverage(),
             "rate": rate, "rate_note": refusals.rate_note(rate), "twins": self.twins(),
             "refusals": [{k: g[k] for k in ("code", "title", "count", "last_text", "words", "evidence", "action")}
-                         for g in refusals.summary(self.refusal_log, now, 24)[:6]],
+                         for g in refusals.summary(self.refusal_log, now, 24) if g["code"] != refusals.RUSH][:6],
             "unmanaged": len(self.unmanaged), "unmanaged_usd": float(self.unmanaged_usd()),
             "windows": c["windows"], "resting": c["resting"], "unknown": c["unknown"], "closing": c["closing"],
             "withdrawing": c["resting_closing"], "withdrawing_usd": float(self.withdrawing_usd()),   # of resting, reserved
@@ -3259,8 +3347,8 @@ class Engine:
             when, code, words = self.last_refusal
             help_ = REFUSAL_HELP.get(code, "")
             lines.append(f"⚠️ 最近一次被拒（{mk.span(now - when)}前）：{code} {words[:120]}" + (f"。{help_}" if help_ else ""))
-        hour = refusals.summary(self.refusal_log, now, 1)
-        if hour:
+        hour = [g for g in refusals.summary(self.refusal_log, now, 1) if g["code"] != refusals.RUSH]  # the opening
+        if hour:                                                                                    # rush: 下单速度
             lines.append(f"⚠️ 最近 1 小时拒单 {sum(g['count'] for g in hour)} 次："
                          + "，".join(f"{g['title']} × {g['count']}" for g in hour[:3]) + "（点 🧾 拒单 看原因和证据）")
         unknown = [now - float(o.get("unknown_at") or now) for q in self.open_quotes() for o in q["orders"].values()
@@ -3374,6 +3462,9 @@ class Engine:
                 line += f"；设置超过档位上限，按 {rs['cap']:g} 跑"
             if rs["limited_hour"]:
                 line += f"；最近 1 小时被限流（429）{rs['limited_hour']} 次：" + refusals.rate_note(rs)
+            if rs.get("rush_hour"):
+                line += (f"；最近 1 小时开盘限流 {rs['rush_hour']} 次（新市场开放那一刻别的机器人的单一起涌进来，交易所让晚到的"
+                         "等 1～2 秒再发；本程序照它说的等一下重发就挂上，不是发太快，不推送）")
             lines.append(line)
         listed_until = max((l.start for l in self.listings.values()), default=0)
         front = self.frontier(now)
@@ -3387,6 +3478,7 @@ class Engine:
             lines.append(f"ℹ️ 按哈希待撤（判为没发出的）：{len(self.ghosts)}")
         if self.openings:
             lines.append("【最近开盘】看到开放后几秒发单→结果（挂上的括号里是挂上的秒数）")
+            lines.append("  " + self.openings_summary())
             lines += self.openings_text()
         recent = [(ts, text) for ts, text in self.errors if now - ts < 600]
         lines.append("【最近 10 分钟的问题】" + ("" if recent else "无"))

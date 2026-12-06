@@ -40,6 +40,12 @@ EXPLAIN: dict[str, tuple[str, str, str]] = {
                      "自动压到上限以下；新场次开放那一刻只挂第一档，深档 30 秒后再挂，减少开放时的瞬间下单量。"
                      "本程序自己发得不多还被限流，看「证据」里交易所报的剩余额度：只剩很少，是同一个私钥还有别的程序在下单；"
                      "交易所没报额度，就不是按私钥限的"),
+    "opening_rush": ("开盘限流（429）",
+                     "新市场开放那一刻（交易所广播新市场的那一秒），几百张别的机器人的单同时涌进来，交易所让晚到的先等 1～2 秒"
+                     "（12-06 实测 BTC 三场：广播后半秒内进来 70～220 张，之后大约每隔 1 秒再来一波、每 0.25 秒 50～200 张，"
+                     "持续约 3 秒）；本程序看到开放 3 秒后才发第一张单，常赶上这一波",
+                     "按交易所给的秒数等一下再发，一般第二次就挂上；不算本程序发太快，不减速，不推送 Telegram。"
+                     "开放 1 分钟第一档还没挂上才推送，挂上了再说一声"),
     "restarting": ("交易所撮合引擎在重启（425）", "交易所维护或重启", "几秒后自动重试"),
     "trading_disabled": ("交易所暂停了交易", "交易所维护", "等交易所恢复，自动重试"),
     "cancel_only": ("交易所只许撤单", "交易所维护", "等交易所恢复，自动重试"),
@@ -56,12 +62,18 @@ EXPLAIN: dict[str, tuple[str, str, str]] = {
 DEFAULT = ("交易所的原话没见过", "看下面交易所的原话",
            "先当成账户层面的问题：全部新挂暂停 30 秒再试；如果别的场次都能挂、只有这一场一直被拒，就只算这一场的问题。把原话发给开发者")
 NUMBERS = "❶❷❸❹❺❻❼❽❾❿"
-ACCOUNT_WIDE = {"rate_limited", "restarting", "timed_out", "insert_failed", "auth", "banned", "closed_only", "trading_disabled",
-                "cancel_only", "post_only_mode", "not_enough_balance"}
+RUSH = "opening_rush"   # a 429 in a market's opening rush (Engine.opening_rush): grouped apart from the bot's own pace
+ACCOUNT_WIDE = {"rate_limited", RUSH, "restarting", "timed_out", "insert_failed", "auth", "banned", "closed_only",
+                "trading_disabled", "cancel_only", "post_only_mode", "not_enough_balance"}
 
 
 def explain(code: str) -> tuple[str, str, str]:
     return EXPLAIN.get(code, DEFAULT)
+
+
+def cause(entry: dict) -> str:
+    """What a refusal log entry is grouped and named by: its code, or RUSH for a 429 of a market's opening rush."""
+    return RUSH if entry.get("rush") else str(entry.get("code") or "")
 
 
 STATUS = {"rejected": "被拒", "not_sent": "没发出", "unknown": "结果不明"}
@@ -77,7 +89,7 @@ def table(log: Iterable[dict], span: tuple[float, float] | None = None) -> list[
         at = float(e["at"])
         rows.append([f"{mk.hm(at)[:5]} {mk.hms(at)}",
                      mk.window_name(e["coin"], int(e["start"])) if e.get("coin") and e.get("start") else e.get("slug", ""),
-                     int(e["level"]) + 1 if e.get("level") is not None else None, explain(str(e.get("code") or ""))[0],
+                     int(e["level"]) + 1 if e.get("level") is not None else None, explain(cause(e))[0],
                      e.get("words") or "", e.get("http"), STATUS.get(str(e.get("status") or ""), e.get("status") or ""),
                      "是" if e.get("whole") else "", e.get("batch"), int(e.get("windows") or 1), e.get("listed_ago"),
                      e.get("opened_ago")])
@@ -99,7 +111,7 @@ def rate_note(rate: dict | None) -> str:
     if kinds.get("elsewhere"):
         x = last_of["elsewhere"]
         parts.append(f"{kinds['elsewhere']} 次不是按私钥的额度限的：最近一次请求 {x.get('orders')} 张单时，交易所报这个签名地址的额度还剩 "
-                     f"{float(x['remaining']):.0f} 张（满 {x.get('burst')} 张），够用；是交易所另一道限流，多在新市场开放的那几秒。"
+                     f"{float(x['remaining']):.0f} 张（满 {x.get('burst')} 张），够用；是交易所另一道限流（新市场开放那几秒的另算作开盘限流）。"
                      "按它给的秒数等一下再发，本程序不用减速；也说明没有别的程序在用这把私钥的额度")
     if kinds.get("own"):
         parts.append(f"{kinds['own']} 次是本程序自己发得太密，已自动减速、之后慢慢恢复")
@@ -121,7 +133,7 @@ def summary(log: Iterable[dict], now: float, hours: float = 24, rate: dict | Non
     `rate` (the exchange's rate_status) adds the bot's own pace to a 429's evidence."""
     groups: dict[str, list[dict]] = defaultdict(list)
     for e in recent(log, now, hours):
-        groups[str(e.get("code") or "")].append(e)
+        groups[cause(e)].append(e)
     out = []
     for code, es in sorted(groups.items(), key=lambda kv: -len(kv[1])):
         title, why, action = explain(code)
@@ -132,7 +144,7 @@ def summary(log: Iterable[dict], now: float, hours: float = 24, rate: dict | Non
             near = [x for x in opened if x < 5]
             if opened and 2 * len(near) >= len(es):
                 evidence.append(f"{len(near)}/{len(es)} 次在新场次开放后 5 秒内（中位 {statistics.median(near):.1f} 秒）"
-                                + ("" if code == "rate_limited" else "：开放那一刻同时下单太多"))
+                                + ("" if code in ("rate_limited", RUSH) else "：开放那一刻同时下单太多"))
             opened = listed = []
         if opened:
             soon = sum(1 for x in opened if x < 5)
@@ -184,7 +196,7 @@ def text(log: Iterable[dict], now: float, hours: float = 24, rate: dict | None =
             when.append(f"同一请求 {e['batch']} 张单")
         if int(e.get("windows") or 1) > 1:
             when.append(f"一次挡住 {e['windows']} 场")
-        lines.append(f"  {mk.hms(float(e['at']))} {mk.window_name(e['coin'], int(e['start']))} {explain(str(e.get('code') or ''))[0]}"
+        lines.append(f"  {mk.hms(float(e['at']))} {mk.window_name(e['coin'], int(e['start']))} {explain(cause(e))[0]}"
                      + (f"（{'，'.join(when)}）" if when else ""))
     lines += ["", "点「🔬 现场检测」，现在就去交易所查这些场次认不认"]
     return "\n".join(lines)

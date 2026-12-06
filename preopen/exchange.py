@@ -486,16 +486,23 @@ class LiveExchange:
             self.orders.rate = min(cap, self.orders.rate * 1.5)
             self.backoff_at = now
 
+    def last_limited(self) -> dict[str, Any] | None:
+        """The latest 429's record (note_limited): the engine marks there whether it came in a market's opening rush
+        ("rush", Engine.opening_rush)."""
+        return self.limited[-1] if self.limited else None
+
     def rate_status(self) -> dict[str, Any]:
-        """The order pace for /check and 🧾 拒单: now, the cap, the tier, the 429s of the last hour, how many of each kind
-        (note_limited; `others`: all but the bot's own) and the latest of each kind."""
-        hour = [x for x in self.limited if time.time() - x["at"] <= 3600]
+        """The order pace for /check and 🧾 拒单: now, the cap, the tier, the 429s of the last hour but the opening rush's
+        (`limited_hour`; those in `rush_hour`), how many of each kind (note_limited; `others`: all but the bot's own) and
+        the latest of each kind."""
+        recent = [x for x in self.limited if time.time() - x["at"] <= 3600]
+        hour = [x for x in recent if not x.get("rush")]
         cap, _ = self.order_cap()
         tier = TIER_LIMITS.get(self.tier.lower())
         kinds = collections.Counter(x.get("kind") or "own" for x in hour)
         return {"rate": round(self.orders.rate, 1), "cap": round(cap, 1), "configured": self.configured[0], "tier": self.tier,
-                "tier_rate": tier[0] if tier else None, "limited_hour": len(hour), "others": len(hour) - kinds["own"],
-                "kinds": dict(kinds), "last": hour[-1] if hour else None,
+                "tier_rate": tier[0] if tier else None, "limited_hour": len(hour), "rush_hour": len(recent) - len(hour),
+                "others": len(hour) - kinds["own"], "kinds": dict(kinds), "last": hour[-1] if hour else None,
                 "last_of": {kind: next(x for x in reversed(hour) if (x.get("kind") or "own") == kind) for kind in kinds}}
 
     async def start(self) -> None:
