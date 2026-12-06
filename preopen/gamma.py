@@ -171,7 +171,8 @@ class PublicApi:
         return bool(value) if value is not None else None
 
     async def book(self, asset: str) -> dict | None:
-        data = await self._get(f"{CLOB}/book", params={"token_id": asset})
+        """A token's book as it is now (a fresh read: the queue at an opening is told by it, Engine.read_queue)."""
+        data = await self._get(f"{CLOB}/book", params={"token_id": asset, "_": str(time.time_ns())})
         return data if isinstance(data, dict) else None
 
     async def server_time(self) -> float | None:

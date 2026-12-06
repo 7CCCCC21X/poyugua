@@ -31,6 +31,7 @@ import json
 import logging
 import re
 import sqlite3
+import statistics
 import time
 from dataclasses import dataclass
 from decimal import Decimal as D
@@ -42,7 +43,7 @@ from . import refusals
 from .config import GTD_THRESHOLD_S, Settings
 from .exchange import (MATCHED_STATES, WINDOW_CODES, Cancelled, Exchange, OrderSpec, Placed, Row, Throttled, refusal_code,
                        retryable, unrecognised)
-from .gamma import PublicThrottled
+from .gamma import PublicThrottled, depth_at
 from .ledger import (ENDED, MAY_REST, NEVER_PLACED, Ledger, balance_basis_note, balance_change, quote_key,
                      unclaimed)
 
@@ -151,7 +152,8 @@ TOKEN_RETRY_S = 0.5       # a market whose tokens the matching engine does not k
 TOKEN_FAST_TRIES = 40     # the seconds after a market opens): its window alone is tried again this often, this many times (20 s);
 TOKEN_SLOW_RETRY_S = 10   # then this often, and the listing is read again from Gamma once (its tokens may have changed)
 OPEN_SETTLE_S = 0.6       # a market just seen accepting: its first order goes this long after (a CTF market),
-OPEN_SETTLE_V2_S = 3.0    # ...or this long (a V2 one). An order sent before the matching engine knows the token is not
+OPEN_SETTLE_V2_S = 3.0    # ...or this long (a V2 one; a market's PREOPEN_OPEN_DELAY_SECONDS, when set, instead: open_delay).
+                          # An order sent before the matching engine knows the token is not
 TOKEN_RETRY_V2_S = 2.0    # just refused ("invalid token id"): what follows is refused too, for seconds. Live 11-25:
 TOKEN_FAST_TRIES_V2 = 10  #  15:26  V2, asked every 0.2 s and sent at once: SOL, BNB, HYPE refused 40 times in a row, 20 s
                           #         and more (a try every half second);
@@ -166,7 +168,8 @@ TOKEN_FAST_TRIES_V2 = 10  #  15:26  V2, asked every 0.2 s and sent at once: SOL,
                           # 6-7 s after. So the first order waits out the push with a margin, and a V2 token refused all
                           # the same is tried again after two seconds, ten times, then the slow way (a CTF one: half a
                           # second, forty times, as before).
-OPENINGS_KEPT = 40        # the latest fresh windows' openings kept: when each order request went and what it was answered
+OPENINGS_KEPT = 120       # the latest fresh windows' openings kept: when each order request went and what it was answered
+                          # (a few hours of them: the waits before the first order compared, openings_summary)
 OPENING_WATCH_S = 90      # ...for this long after the opening was seen
 OPENING_RUSH_S = 15       # a 429 this soon after a market was seen opening is the exchange's opening rush, not the bot's
                           # doing. 12-06, public market WebSocket beside a probe (BTC, ETH, three openings): the CLOB's
@@ -306,6 +309,7 @@ class Engine:
         self.openings: dict[str, dict] = {}   # slug -> a fresh window's opening: its order requests and their answers
         self.last_opened = 0.0                # when a market was last seen opening (its 429s are the rush: OPENING_RUSH_S)
         self.late_openings: dict[str, bool] = {}   # slug -> its first level was late (OPENING_LATE_S): said on Telegram?
+        self.side_tasks: set[asyncio.Task] = set()  # short reads off the order path (read_queue), kept till they end
         self.v2_refreshed = 0.0               # when the CLOB was last asked to read the allowances afresh
         self.cancel_wait_until = 0.0          # a cancel refused before processing (429, a restart): asked again after this
         self._risk: tuple[Any, str] = (None, "")
@@ -738,7 +742,8 @@ class Engine:
             while len(self.openings) >= OPENINGS_KEPT:
                 self.openings.pop(next(iter(self.openings)))
             o = self.openings[listing.slug] = {"coin": listing.coin, "start": listing.start, "version": listing.version,
-                                               "opened": listing.opened, "tries": [], "rested": None}
+                                               "opened": listing.opened, "tries": [], "rested": None,
+                                               "delay": self.open_delay(listing)}
         if o["rested"] is None and len(o["tries"]) < 30:
             o["tries"].append((round(sent - opened, 1), round(done - opened, 1), outcome))
             if outcome == "挂上":
@@ -766,39 +771,94 @@ class Engine:
             + ("：交易所回 " + "、".join(f"{what} ×{n}" for what, n in answers.most_common()) if answers else "")
             + "；程序继续自动重试，挂上了再说一声", key="opening-late")
 
-    def openings_summary(self) -> str:
-        """The kept openings in a line, for /check: how many rested at the first request, after the opening rush's 429s
-        alone, after other refusals; how many not yet; the median seconds from the opening seen to resting."""
-        kept = list(self.openings.values())
-        if not kept:
-            return ""
-        first = rush = other = 0
-        for o in kept:
-            if o["rested"] is None:
-                continue
-            refused = [what for _, _, what in o["tries"] if what != "挂上"]
-            if not refused:
-                first += 1
-            elif all(what.startswith("429") for what in refused):
-                rush += 1
-            else:
-                other += 1
-        waiting = len(kept) - first - rush - other
-        times = sorted(float(o["rested"]) for o in kept if o["rested"] is not None)
-        parts = [f"{n} 场{what}" for n, what in ((first, "第一次就挂上"), (rush, "先被开盘限流（429）、等 1～2 秒重发挂上"),
-                                                 (other, "被别的原因拒过后挂上"), (waiting, "还没挂上")) if n]
-        return (f"最近 {len(kept)} 场开放：" + "，".join(parts)
-                + (f"；开放到挂上中位 {times[len(times) // 2]:.1f} 秒" if times else ""))
+    def openings_summary(self) -> list[str]:
+        """The kept openings, a line for each wait before the first order (open_delay; one line when all waited alike):
+        how many rested at the first request, after the opening rush's 429s alone, after "invalid token id", after other
+        refusals; how many not yet; the median seconds from the opening seen to resting, and the median shares ahead
+        at the price when it rested (read_queue). The way to tell whether an earlier first order gets nearer the front."""
+        groups: dict[Any, list[dict]] = collections.defaultdict(list)
+        for o in self.openings.values():
+            groups[o.get("delay")].append(o)
+        lines = []
+        for delay, kept in sorted(groups.items(), key=lambda kv: -1.0 if kv[0] is None else float(kv[0])):
+            first = rush = token = other = 0
+            for o in kept:
+                if o["rested"] is None:
+                    continue
+                refused = [what for _, _, what in o["tries"] if what != "挂上"]
+                if not refused:
+                    first += 1
+                elif all(what.startswith("429") for what in refused):
+                    rush += 1
+                elif any(what.startswith("不认代币") for what in refused):
+                    token += 1
+                else:
+                    other += 1
+            waiting = len(kept) - first - rush - token - other
+            times = [float(o["rested"]) for o in kept if o["rested"] is not None]
+            ahead = [n for o in kept for n in (o.get("ahead") or ()) if n is not None]
+            parts = [f"{n} 场{what}" for n, what in ((first, "第一次就挂上"), (rush, "先被开盘限流（429）、等 1～2 秒重发挂上"),
+                                                     (token, "先被拒成不认代币（invalid token id）后挂上"),
+                                                     (other, "被别的原因拒过后挂上"), (waiting, "还没挂上")) if n]
+            wait = "?" if delay is None else f"{float(delay):g}"
+            head = (f"最近 {len(kept)} 场开放（开放后 {wait} 秒发第一张单）" if len(groups) == 1
+                    else f"开放后 {wait} 秒发的 {len(kept)} 场")
+            tail = f"；开放到挂上中位 {statistics.median(times):.1f} 秒" if times else ""
+            if ahead:
+                tail += f"，挂上时同价排在前面中位 {statistics.median(ahead):.0f} 份（{len(ahead)} 边读到）"
+            lines.append(head + "：" + "，".join(parts) + tail)
+        return lines
 
     def openings_text(self, limit: int = 10) -> list[str]:
-        """The latest openings, newest first: "SOL 11-26 16:00 V2：2.6→429 等2秒；4.7→挂上(4.9)" (seconds after the
-        opening was seen: sent→answer; a resting one with when it was answered)."""
+        """The latest openings, newest first: "SOL 11-26 16:00 V2（16:00:03 开放，等 3 秒发）：3.1→429 等2秒；5.2→挂上(5.3)；
+        挂上时同价排在前面 涨 900 / 跌 640 份" (seconds after the opening was seen: sent→answer; a resting one with when
+        it was answered; then what rested ahead of it at its price, read_queue)."""
         lines = []
         for o in sorted(self.openings.values(), key=lambda o: -o["opened"])[:limit]:
             tries = "；".join(f"{sent:g}→{what}" + (f"({done:g})" if what == "挂上" else "") for sent, done, what in o["tries"])
+            wait = f"，等 {float(o['delay']):g} 秒发" if o.get("delay") is not None else ""
+            ahead = o.get("ahead")
             lines.append(f"  {mk.window_name(o['coin'], o['start'])} {'V2' if o['version'] == 'v2' else '旧'}"
-                         f"（{mk.hms(o['opened'])} 开放）：{tries or '还没发单'}")
+                         f"（{mk.hms(o['opened'])} 开放{wait}）：{tries or '还没发单'}"
+                         + (f"；挂上时同价排在前面 涨 {self.shares_text(ahead[0])} / 跌 {self.shares_text(ahead[1])} 份"
+                            if ahead else ""))
         return lines
+
+    @staticmethod
+    def shares_text(n: Any) -> str:
+        return "?" if n is None else f"{n:g}"
+
+    def open_delay(self, listing: mk.Listing) -> float:
+        """How long after a market is seen open its first order goes: its own PREOPEN_OPEN_DELAY_SECONDS (or the global
+        one), else by its version (OPEN_SETTLE_V2_S, OPEN_SETTLE_S)."""
+        delay = self.ms(listing.coin).open_delay_s
+        return float(delay) if delay is not None else OPEN_SETTLE_V2_S if listing.version == "v2" else OPEN_SETTLE_S
+
+    def read_queue(self, listing: mk.Listing, q: dict, at: float) -> None:
+        """Right after a fresh window's nearest level rests, once: what rests at its price on each side's book, less its
+        own (live; a paper order is on no book) — at most this many shares are ahead of it in the queue (what came in
+        between its resting and the read counts too; a side whose own order the read does not show yet is unknown).
+        Read off the order path (a public book read each side), for 🩺 最近开盘: whether an earlier first order
+        (PREOPEN_OPEN_DELAY_SECONDS) gets nearer the front."""
+        o = self.openings.get(listing.slug)
+        if o is None or "ahead" in o or at - float(o["opened"]) > OPENING_WATCH_S or not (listing.up and listing.down):
+            return
+        o["ahead"] = None   # asked: once
+        price, own = float(q["price"]), float(q["shares"]) if self.x.live else 0.0
+
+        async def read() -> None:
+            try:
+                books = await asyncio.gather(self.pub.book(listing.up), self.pub.book(listing.down))
+            except Exception as error:   # throttled or failed: the timeline goes without it
+                LOG.debug("排队位置 %s：%s", listing.slug, error)
+                return
+            if all(isinstance(b, dict) for b in books):
+                sizes = [depth_at(b, "bids", price) for b in books]
+                o["ahead"] = tuple(None if size < own - 1e-9 else round(size - own, 2) for size in sizes)
+
+        task = asyncio.get_running_loop().create_task(read(), name=f"queue {listing.slug}")
+        self.side_tasks.add(task)
+        task.add_done_callback(self.side_tasks.discard)
 
     def set_cooldown(self, reason: str, seconds: float, say: bool = True) -> None:
         """A refusal before processing (429, a restart, a timeout): every placement waits. Said once per cooldown: one
@@ -1209,7 +1269,7 @@ class Engine:
                 return None
             if why := self.hold():
                 return Hold(why, self.hold_retry())
-        settle = listing.opened + (OPEN_SETTLE_V2_S if listing.version == "v2" else OPEN_SETTLE_S) - self.now()
+        settle = listing.opened + self.open_delay(listing) - self.now()
         if listing.opened and settle > 0:
             return Hold("市场刚开放：等撮合引擎认它的代币再发第一张单", settle)
         opened_ago = self.now() - listing.opened if listing.opened else None
@@ -1289,6 +1349,8 @@ class Engine:
                               {"token_not_ready": "不认代币", "market_not_ready": "没开放", "not_enough_balance": "余额不足"}.get(
                                   bad.code, bad.code or bad.status) + (f" 等{bad.wait:g}秒" if bad.wait > 0 else ""))
             self.opening_watch(listing, bad is None, done)
+            if bad is None:
+                self.read_queue(listing, next(q for q in quotes if int(q["level"]) == 0), done)
         waits = [r.wait for r in results if r.wait > 0]
         token_counted = False   # "invalid token id": once a request, however many levels were in it
         for q in quotes:
@@ -3478,7 +3540,7 @@ class Engine:
             lines.append(f"ℹ️ 按哈希待撤（判为没发出的）：{len(self.ghosts)}")
         if self.openings:
             lines.append("【最近开盘】看到开放后几秒发单→结果（挂上的括号里是挂上的秒数）")
-            lines.append("  " + self.openings_summary())
+            lines += ["  " + line for line in self.openings_summary()]
             lines += self.openings_text()
         recent = [(ts, text) for ts, text in self.errors if now - ts < 600]
         lines.append("【最近 10 分钟的问题】" + ("" if recent else "无"))

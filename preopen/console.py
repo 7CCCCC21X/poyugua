@@ -26,6 +26,20 @@ CARDS_CACHE_S = 600       # the cards' days before today: worked out again after
 MARKETS_CACHE_S = 600     # the markets with records (for the filters): asked of the ledger this often
 
 
+
+def settings_diff(old: config.Settings, new: config.Settings) -> list[str]:
+    """What a change changed, "NAME before → after": the global values, then a market's own (PREOPEN_MARKET_SETTINGS:
+    the values it sets or did set, by the market's name; a change of one market's value once read "数值没变")."""
+    before, after = config.current_values(old), config.current_values(new)
+    diff = [f"{k} {before[k] or '（空）'} → {after[k] or '（空）'}" for k in after
+            if before.get(k) != after.get(k) and k != "PREOPEN_MARKET_SETTINGS"]
+    for key in sorted(set(old.market_settings) | set(new.market_settings)):
+        mine = set(old.market_settings.get(key, {})) | set(new.market_settings.get(key, {}))
+        b, a = config.current_values(old.for_market(key)), config.current_values(new.for_market(key))
+        diff += [f"{mk.name_of(key)} {k} {b[k] or '（空）'} → {a[k] or '（空）'}" for k in config.MARKET_KEYS
+                 if k in mine and b[k] != a[k]]
+    return diff
+
 class Console:
     def __init__(self, engine: Any, env: dict[str, str], path: Path, overrides: dict[str, str],
                  notify: Callable[[str], None] | None = None):
@@ -331,9 +345,7 @@ class Console:
         except ConfigError as error:
             return False, f"没保存：{error}"
         old = self.engine.s
-        before = config.current_values(old)
-        after = config.current_values(new)
-        diff = [f"{k} {before[k] or '（空）'} → {after[k] or '（空）'}" for k in after if before.get(k) != after.get(k) and k != "PREOPEN_MARKET_SETTINGS"]
+        diff = settings_diff(old, new)
         if new.live != old.live and (body.get("reset_all") or body.get("reset")) and not body.get("confirm_live"):
             # a reset that would switch the mode (the page's LIVE back to the environment's) is made only once the
             # switch itself was confirmed: the page asks so, and says from what to what
@@ -394,8 +406,7 @@ class Console:
             new = config.from_env({**self.env, **trial})
         except ConfigError as error:
             return False, f"没保存：{error}"
-        before, after = config.current_values(self.engine.s), config.current_values(new)
-        diff = [f"{k} {before[k] or '（空）'} → {after[k] or '（空）'}" for k in after if before.get(k) != after.get(k) and k != "PREOPEN_MARKET_SETTINGS"]
+        diff = settings_diff(self.engine.s, new)
         config.save_overrides(self.path, trial)
         self.overrides = trial
         self.engine.apply_settings(new, via=f"{via}：{what}")

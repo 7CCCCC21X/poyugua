@@ -78,8 +78,8 @@ class OpeningRushTest(unittest.IsolatedAsyncioTestCase):
         await drain(e)
         self.assertEqual({q["slug"] for q in quotes(e, "active")}, set(slugs))   # both rest on the retry
         self.assertEqual([t for t in e.notes if not t.startswith("📒")], [])     # the day's record aside: nothing said
-        summary = e.openings_summary()
-        self.assertTrue(summary.startswith("最近 2 场开放："), summary)
+        summary, = e.openings_summary()
+        self.assertTrue(summary.startswith("最近 2 场开放（开放后 0.6 秒发第一张单）："), summary)
         self.assertIn("1 场先被开盘限流（429）、等 1～2 秒重发挂上", summary)
         self.assertIn("1 场第一次就挂上", summary)                      # held by the cooldown, sent as it ended
         self.assertIn(summary, e.check_text())
@@ -192,15 +192,17 @@ class OpeningRushTest(unittest.IsolatedAsyncioTestCase):
 
     def test_the_openings_in_one_line(self):
         e = make_engine()[0]
-        self.assertEqual(e.openings_summary(), "")
-        base = {"coin": "btc", "start": T0 + 3600, "version": "v2", "opened": T0}
-        e.openings = {"a": {**base, "tries": [(3.0, 3.1, "挂上")], "rested": 3.1},
+        self.assertEqual(e.openings_summary(), [])
+        base = {"coin": "btc", "start": T0 + 3600, "version": "v2", "opened": T0, "delay": 3.0}
+        e.openings = {"a": {**base, "tries": [(3.0, 3.1, "挂上")], "rested": 3.1, "ahead": (900, 640)},
                       "b": {**base, "tries": [(3.0, 3.1, "429 等1秒"), (4.2, 4.3, "挂上")], "rested": 4.3},
                       "c": {**base, "tries": [(3.0, 3.1, "不认代币"), (5.1, 5.2, "挂上")], "rested": 5.2},
+                      "e": {**base, "tries": [(3.0, 3.1, "余额不足"), (5.1, 5.2, "挂上")], "rested": 5.2},
                       "d": {**base, "tries": [(3.0, 3.1, "429 等2秒")], "rested": None}}
-        self.assertEqual(e.openings_summary(),
-                         "最近 4 场开放：1 场第一次就挂上，1 场先被开盘限流（429）、等 1～2 秒重发挂上，1 场被别的原因拒过后挂上，"
-                         "1 场还没挂上；开放到挂上中位 4.3 秒")
+        self.assertEqual(e.openings_summary(), [
+            "最近 5 场开放（开放后 3 秒发第一张单）：1 场第一次就挂上，1 场先被开盘限流（429）、等 1～2 秒重发挂上，"
+            "1 场先被拒成不认代币（invalid token id）后挂上，1 场被别的原因拒过后挂上，1 场还没挂上；开放到挂上中位 4.8 秒，"
+            "挂上时同价排在前面中位 770 份（2 边读到）"])
 
     def test_a_listing_read_afresh_keeps_its_first_opening_on_the_timeline(self):
         e = make_engine()[0]

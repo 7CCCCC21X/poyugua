@@ -79,6 +79,7 @@ class FakePublic:
         self.not_accepting: set[str] = set()
         self.asked: list[list[str]] = []
         self.accept_asks = 0
+        self.books: dict[str, dict] = {}   # a token's book as the CLOB answers it (others: empty, or None when unlisted)
 
     def list_window(self, coin: str, start: int, **kw) -> dict:
         m = gamma_market(coin, start, **kw)
@@ -106,6 +107,8 @@ class FakePublic:
         return condition_id not in self.not_accepting
 
     async def book(self, asset):
+        if asset in self.books:
+            return self.books[asset]
         return {"bids": [], "asks": []} if any(asset in (mk.outcome_ids(m) or []) for m in self.listed.values()) else None
 
     async def clob_market(self, condition_id):

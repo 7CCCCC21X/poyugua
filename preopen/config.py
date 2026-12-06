@@ -66,6 +66,8 @@ class Settings:
     cancel_s: int = 60                 # cancel this long before the start
     expiry_s: int = 30                 # the orders expire (GTD) this long before the start: the backstop of the cancel
     entry_s: int = 300                 # no new order this close to the start
+    open_delay_s: float | None = None  # a market just seen open: its first order this long after (None: by its version,
+                                       # the engine's OPEN_SETTLE_V2_S / OPEN_SETTLE_S; PREOPEN_OPEN_DELAY_SECONDS)
     max_open_usd: D = D("0")           # the bot's own resting orders in all at most this (0 = no cap; markets don't share)
     max_exposure_usd: D = D("0")       # the worst case of the unsettled positions (one-sided fills) at most this (0 = off)
     max_daily_loss_usd: D = D("0")     # today's settled loss at most this, then no new quote until Beijing midnight (0 = off)
@@ -117,8 +119,14 @@ class Settings:
                  f"开场前 {m.cancel_s} 秒撤单" if m.cancel_s != g.cancel_s else "",
                  f"{m.expiry_s} 秒到期" if m.expiry_s != g.expiry_s else "",
                  f"{m.entry_s} 秒内不新挂" if m.entry_s != g.entry_s else "",
+                 m.open_delay_text() if m.open_delay_s != g.open_delay_s else "",
                  ("周末也挂" if m.quotes_weekend(key) else "周末不挂") if m.quotes_weekend(key) != g.quotes_weekend(key) else ""]
         return "，".join(x for x in parts if x) or "现在和全局一样（是单独设的：以后改全局，它不跟着变）"
+
+    def open_delay_text(self) -> str:
+        """When a market's first order goes after it opens, as the operator reads it."""
+        return ("开放后自动等（" + OPEN_DELAY_AUTO + "）再发第一张单" if self.open_delay_s is None
+                else f"开放后 {fmt_num(D(str(self.open_delay_s)))} 秒发第一张单")
 
     def quotes_weekend(self, key: str = "") -> bool:
         """Whether a market's windows starting on the weekend are quoted: the weekend on, or (PREOPEN_WEEKEND=btc) the
@@ -252,7 +260,10 @@ def parse_coins(raw: str | None) -> tuple[str, ...]:
 # what each market may have of its own (PREOPEN_MARKET_SETTINGS): the strategy; the money, the limits and the rest
 # stay the account's
 MARKET_KEYS = ("PREOPEN_PRICE_CENTS", "PREOPEN_SHARES", "PREOPEN_LEVELS", "PREOPEN_AHEAD_MINUTES", "PREOPEN_DEEP_AHEAD_MINUTES",
-               "PREOPEN_CANCEL_SECONDS", "PREOPEN_EXPIRY_SECONDS", "PREOPEN_ENTRY_SECONDS", "PREOPEN_WEEKEND")
+               "PREOPEN_CANCEL_SECONDS", "PREOPEN_EXPIRY_SECONDS", "PREOPEN_ENTRY_SECONDS", "PREOPEN_WEEKEND",
+               "PREOPEN_OPEN_DELAY_SECONDS")
+OPEN_DELAY_AUTO = "V2 市场 3 秒、旧市场 0.6 秒"   # PREOPEN_OPEN_DELAY_SECONDS empty: the engine's OPEN_SETTLE_V2_S / OPEN_SETTLE_S
+OPEN_DELAY_MAX_S = 10
 
 
 def parse_market_settings(raw: str | None) -> dict[str, dict[str, str]]:
@@ -273,7 +284,7 @@ def parse_market_settings(raw: str | None) -> dict[str, dict[str, str]]:
             raise ConfigError(f"PREOPEN_MARKET_SETTINGS 里 {market} 的值要是 {{变量: 值}}")
         bad = [k for k in values if k not in MARKET_KEYS]
         if bad:
-            raise ConfigError(f"{market_label(key)} 不能单独设置 {','.join(bad)}（能单独设置的：价格、份数、深档、提前多久挂、撤单/到期/新挂截止、周末）")
+            raise ConfigError(f"{market_label(key)} 不能单独设置 {','.join(bad)}（能单独设置的：价格、份数、深档、提前多久挂、撤单/到期/新挂截止、周末、开放后几秒发第一张单）")
         if values:
             out[key] = {k: str(v).strip() for k, v in values.items()}
     return out
@@ -299,7 +310,19 @@ def parse_strategy(g: Any) -> dict[str, Any]:
         raise ConfigError(f"PREOPEN_AHEAD_MINUTES={ahead_min} 太小：要大于新单截止（{entry_s} 秒）再加 5 分钟")
     weekend, weekend_coins = parse_weekend(g("PREOPEN_WEEKEND"))
     return {"levels": levels, "ahead_s": ahead_min * 60, "deep_ahead_s": deep_min * 60, "cancel_s": cancel_s,
-            "expiry_s": expiry_s, "entry_s": entry_s, "weekend": weekend, "weekend_coins": weekend_coins}
+            "expiry_s": expiry_s, "entry_s": entry_s, "weekend": weekend, "weekend_coins": weekend_coins,
+            "open_delay_s": parse_open_delay(g("PREOPEN_OPEN_DELAY_SECONDS"))}
+
+
+def parse_open_delay(raw: str | None) -> float | None:
+    """PREOPEN_OPEN_DELAY_SECONDS: how long after a market is seen open its first order goes. Empty (or auto): by the
+    market's version (OPEN_DELAY_AUTO); else 0-10 seconds, to a tenth (the opening is asked about every 0.2 s)."""
+    if raw is None or raw.strip().lower() in ("", "auto", "自动"):
+        return None
+    value = parse_decimal("PREOPEN_OPEN_DELAY_SECONDS", raw, D(0), D(0), D(OPEN_DELAY_MAX_S))
+    if value != value.quantize(D("0.1")):
+        raise ConfigError(f"PREOPEN_OPEN_DELAY_SECONDS={raw!r}：最多一位小数（如 0.3）")
+    return float(value)
 
 
 def parse_levels(price_raw: str | None, shares_raw: str | None, levels_raw: str | None) -> tuple[Level, ...]:
@@ -467,7 +490,8 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_MARKETS", "挂哪些市场", "5 分钟、15 分钟、1 小时各一排，点亮要挂的，可多选；关掉的撤掉已挂的单，再点亮就恢复。"
                         "all = 七个币的 5 分钟（15 分钟、1 小时要单独点亮）"),
     ("PREOPEN_MARKET_SETTINGS", "按市场单独设置", "选一个市场，单独设它的价格、份数、深档、提前多久挂、撤单/到期/新挂截止、周末挂不挂；"
-                                "没单独设的跟着上面的全局设置走。资金和风控（挂单上限、最坏亏损、日亏损）是全账户共用的"),
+                                "没单独设的跟着上面的全局设置走。资金和风控（挂单上限、最坏亏损、日亏损）是全账户共用的。"
+                                "开放后几秒发第一张单也能单独设：先在一个市场上试"),
     ("PREOPEN_PRICE_CENTS", "每边价格（¢）", "0.1～50：涨跌两边都按这个价挂买单（默认 49）。超过 50 两边都成交就亏"),
     ("PREOPEN_SHARES", "每边份数", "5～100000：每场每边挂这么多份（Polymarket 最少 5 份；≥50 份才可能拿流动性奖励）"),
     ("PREOPEN_LEVELS", "更深的价格档位", "第 2 档起，价格x份数、逗号分隔、价格逐档递减、最多再 7 档，如 48x20,47x40；空 = 只挂第一档"),
@@ -477,6 +501,11 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_EXPIRY_SECONDS", "开场前几秒订单自动失效", "0～3600：撤单发不出去时的兜底（默认 30）"),
     ("PREOPEN_ENTRY_SECONDS", "距开场不足几秒不再新挂", "至少比撤单多 60 秒、比到期多 150 秒（GTD 订单要求到期在 3 分钟后；默认 300）"),
     ("PREOPEN_WEEKEND", "周末也挂", "off = 北京时间周六 00:00 到周一 08:00 开始的场次不挂；btc = 周末只挂 BTC（5 分钟、15 分钟、1 小时都算），别的币周末不挂"),
+    ("PREOPEN_OPEN_DELAY_SECONDS", "开放后等几秒发第一张单",
+     "0～10 秒：新市场开放（交易所说能下单）后等这么多秒再发第一张单。空 = 自动（" + OPEN_DELAY_AUTO + "）。"
+     "发早了可能被拒成 invalid token id（交易所还没登记这一场的代币；11-25 实测连带整个账户后面几秒的单都被拒）；"
+     "3 秒正好赶上开盘那一波别的机器人的单，几乎每次先被 429 让等 1～2 秒（12-06 实测）。"
+     "想排得更靠前，先在「按市场单独设置」里给一个市场试 0.3～2 秒，看 🩺 体检【最近开盘】按秒数分开的对比：几场被拒、几秒挂上、挂上时同价前面排了多少份"),
     ("PREOPEN_MAX_OPEN_USD", "挂单合计上限（$）", "0 = 不限。Polymarket 按市场分别核对余额：每一场的挂单合计不超过余额就能挂，"
      "各场不共用，所以余额够一场就能挂全部场次，挂单合计可以是余额的很多倍。设了这个数，本程序全部挂单合计最多这么多，开场最近的先挂"),
     ("PREOPEN_MAX_EXPOSURE_USD", "持仓最坏亏损上限（$）", "0 = 不限：还没结算的场次里，单边成交（没配对的份数）最坏会亏的钱到了这个数，就不再新挂，并撤掉会加大单边风险的挂单（成交少的那一边只留够配平的），结算后自动恢复"),
@@ -509,6 +538,8 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_EXPIRY_SECONDS": {"kind": "number", "group": "预挂", "presets": ["10", "20", "30", "45"], "unit": "秒"},
     "PREOPEN_ENTRY_SECONDS": {"kind": "number", "group": "预挂", "presets": ["180", "240", "300", "600"], "unit": "秒"},
     "PREOPEN_WEEKEND": {"kind": "choice", "group": "预挂", "options": [["on", "on 周末照挂"], ["off", "off 周末不挂"], ["btc", "btc 周末只挂 BTC"]]},
+    "PREOPEN_OPEN_DELAY_SECONDS": {"kind": "text", "group": "预挂", "presets": ["", "0.3", "1", "2", "3"], "unit": "秒",
+                                   "empty": "自动（" + OPEN_DELAY_AUTO + "）", "placeholder": "秒数，如 0.3"},
     "PREOPEN_MAX_OPEN_USD": {"kind": "number", "group": "资金", "presets": ["0", "50", "100", "500", "1000", "5000", "20000"], "unit": "$", "zero": "不限"},
     "PREOPEN_MAX_EXPOSURE_USD": {"kind": "number", "group": "资金", "presets": ["0", "20", "50", "100", "500"], "unit": "$", "zero": "不限"},
     "PREOPEN_MAX_DAILY_LOSS_USD": {"kind": "number", "group": "资金", "presets": ["0", "20", "50", "100", "500"], "unit": "$", "zero": "不限"},
@@ -585,6 +616,7 @@ def current_values(s: Settings) -> dict[str, str]:
         "PREOPEN_EXPIRY_SECONDS": str(s.expiry_s),
         "PREOPEN_ENTRY_SECONDS": str(s.entry_s),
         "PREOPEN_WEEKEND": "on" if s.weekend else (",".join(s.weekend_coins) or "off"),
+        "PREOPEN_OPEN_DELAY_SECONDS": "" if s.open_delay_s is None else fmt_num(D(str(s.open_delay_s))),
         "PREOPEN_MAX_OPEN_USD": fmt_num(s.max_open_usd),
         "PREOPEN_MAX_EXPOSURE_USD": fmt_num(s.max_exposure_usd),
         "PREOPEN_MAX_DAILY_LOSS_USD": fmt_num(s.max_daily_loss_usd),

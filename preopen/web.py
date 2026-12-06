@@ -726,7 +726,7 @@ function renderOverview(d) {
 const SECTIONS = [["run", "运行", "运行", ["LIVE"]],
   ["markets", "挂哪些市场", "市场", ["PREOPEN_MARKETS"]],
   ["price", "价格和份数", "价格", ["PREOPEN_PRICE_CENTS", "PREOPEN_SHARES", "PREOPEN_LEVELS"]],
-  ["time", "时间和周末", "时间", ["PREOPEN_AHEAD_MINUTES", "PREOPEN_DEEP_AHEAD_MINUTES", "PREOPEN_CANCEL_SECONDS", "PREOPEN_EXPIRY_SECONDS", "PREOPEN_ENTRY_SECONDS", "PREOPEN_WEEKEND"]],
+  ["time", "时间和周末", "时间", ["PREOPEN_AHEAD_MINUTES", "PREOPEN_DEEP_AHEAD_MINUTES", "PREOPEN_CANCEL_SECONDS", "PREOPEN_EXPIRY_SECONDS", "PREOPEN_ENTRY_SECONDS", "PREOPEN_WEEKEND", "PREOPEN_OPEN_DELAY_SECONDS"]],
   ["own", "按市场单独设置", "单独设置", ["PREOPEN_MARKET_SETTINGS"]],
   ["money", "资金与风控", "资金", []],
   ["adv", "高级参数（很少需要改）", "高级", []]];
@@ -751,6 +751,7 @@ function settingsSummary(d) {
     ["price", "每边", [`${val("PREOPEN_PRICE_CENTS")}¢×${val("PREOPEN_SHARES")}`].concat(deeper).join("、")],
     ["time", "时间", `开场前 ${val("PREOPEN_AHEAD_MINUTES")} 分钟内挂${deep}；开场前 ${val("PREOPEN_CANCEL_SECONDS")} 秒撤单、${val("PREOPEN_EXPIRY_SECONDS")} 秒到期、${val("PREOPEN_ENTRY_SECONDS")} 秒内不新挂`],
     ["time", "周末", lab("PREOPEN_WEEKEND")],
+    ["time", "第一张单", `开放后等多久：${lab("PREOPEN_OPEN_DELAY_SECONDS")}`],
     ["own", "单独设置", own.length ? own.map((m) => m.label).join("、") : "没有（全部跟随全局）"],
     ["money", "资金", `挂单合计上限 ${lab("PREOPEN_MAX_OPEN_USD")} · 最坏亏损上限 ${lab("PREOPEN_MAX_EXPOSURE_USD")} · 日亏损上限 ${lab("PREOPEN_MAX_DAILY_LOSS_USD")}`]];
   return `<section class="sec"><h2>现在的设置<span class="chips jump">${SECTIONS.map(([k, , short]) => `<button type="button" class="chip" data-jump="${k}">${short}</button>`).join("")}</span></h2>` +
@@ -830,7 +831,7 @@ function marketsCard(it) {
     const picks = f.kind === "choice" ? f.options.filter(([k]) => name !== "PREOPEN_WEEKEND" || k === "on" || k === "off")   // which coins on the weekend: global
       .map(([k, label]) => `<button type="button" class="chip ${k === v ? "on" : ""}" aria-pressed="${k === v}" aria-label="${esc(m.label)} 的${esc(g.label)}：${esc(label)}" data-mset="${name}" data-value="${esc(k)}">${esc(label)}</button>`).join("")
       : (f.presets || []).map((p) => `<button type="button" class="chip ${String(p) === String(v) ? "on" : ""}" aria-pressed="${String(p) === String(v)}" aria-label="${esc(m.label)} 的${esc(g.label)}：${esc(optionLabel(f, p))}" data-mset="${name}" data-value="${esc(p)}">${esc(optionLabel(f, p))}</button>`).join("");
-    const input = f.kind === "choice" ? "" : `<div class="custom"><input id="min-${name}" value="${esc(v)}" aria-label="${esc(m.label)} 的${esc(g.label)}：自定义值" placeholder="${f.kind === "text" ? "如 48x20,47x40" : "自定义"}"><button class="small" data-msave="${name}" aria-label="保存 ${esc(m.label)} 的${esc(g.label)}">保存</button></div>`;
+    const input = f.kind === "choice" ? "" : `<div class="custom"><input id="min-${name}" value="${esc(v)}" aria-label="${esc(m.label)} 的${esc(g.label)}：自定义值" placeholder="${esc(f.placeholder || (f.kind === "text" ? "如 48x20,47x40" : "自定义"))}"><button class="small" data-msave="${name}" aria-label="保存 ${esc(m.label)} 的${esc(g.label)}">保存</button></div>`;
     return `<div class="mrow"><div class="head"><span class="name">${esc(g.label)}</span><span><span class="val">${esc(optionLabel(f, v))}</span> ` +
       (own ? `<span class="own">单独设置</span> <span class="muted small">（全局是 ${esc(optionLabel(f, g.value))}）</span> · <button type="button" class="link" data-mreset="${name}">改回跟随全局</button>`
         : '<span class="muted small">跟随全局</span>') +
@@ -860,7 +861,7 @@ function settingControl(it) {
     ctl = '<div class="chips">' + f.options.map(([k, label]) => `<button type="button" class="chip ${k === v ? "on" : ""}" aria-pressed="${k === v}" aria-label="${esc(it.label)}：${esc(label)}" data-set="${it.name}" data-value="${esc(k)}">${esc(label)}</button>`).join("") + "</div>";
   } else {
     ctl = '<div class="chips">' + (f.presets || []).map((p) => `<button type="button" class="chip ${String(p) === String(v) ? "on" : ""}" aria-pressed="${String(p) === String(v)}" aria-label="${esc(it.label)}：${esc(optionLabel(f, p))}" data-set="${it.name}" data-value="${esc(p)}">${esc(optionLabel(f, p))}</button>`).join("") + "</div>" +
-      `<div class="custom"><input id="in-${it.name}" value="${esc(v)}" aria-label="${esc(it.label)}：自定义值" placeholder="${f.kind === "text" ? "如 48x20,47x40" : "自定义"}"><button class="small" data-save="${it.name}" aria-label="保存${esc(it.label)}">保存</button></div>`;
+      `<div class="custom"><input id="in-${it.name}" value="${esc(v)}" aria-label="${esc(it.label)}：自定义值" placeholder="${esc(f.placeholder || (f.kind === "text" ? "如 48x20,47x40" : "自定义"))}"><button class="small" data-save="${it.name}" aria-label="保存${esc(it.label)}">保存</button></div>`;
   }
   return ctl;
 }
