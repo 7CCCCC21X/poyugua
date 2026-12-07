@@ -9,6 +9,6 @@
     "restartPolicyType": "ALWAYS",
     "healthcheckPath": null,
     "overlapSeconds": "0",
-    "drainingSeconds": "30"
+    "drainingSeconds": "60"
   }
 }

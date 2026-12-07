@@ -484,7 +484,7 @@ class MainTest(unittest.TestCase):
             config.save_overrides(config.control_path(db), {"PREOPEN_SHARES": "20", "PREOPEN_PRICE_CENTS": "99"})
             seen, execs = {}, []
 
-            async def fake_run(settings, env, kept, dropped):
+            async def fake_run(settings, env, kept, dropped, hold=""):
                 seen.update(settings=settings, kept=kept, dropped=dropped)
                 return True  # the console asked for a restart
 

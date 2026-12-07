@@ -137,17 +137,21 @@ class Ledger:
     def archived_between(self, lo: float, hi: float, newest_first: bool = False, batch: int = 2000) -> Iterator[dict]:
         """The archived records of the windows starting from `lo` to `hi`, in start order (or the newest first), read a
         batch at a time: the lock is held for a batch, not for the whole read (the loops keep writing meanwhile), and a
-        long archive never sits in memory at once."""
+        long archive never sits in memory at once. Each batch goes on from where the last one ended: the (start, key)
+        it ended at is a row value the index on (start, key) seeks to, the range's own end the only other term (audit
+        12-07: "start > ? OR (start = ? AND key > ?)", or the range's other end beside the row value, had SQLite scan
+        from the start of the range for every batch: 1.15 s against 0.13 s for 300 000 records)."""
         lo = -1e18 if lo == float("-inf") else lo
         hi = 1e18 if hi == float("inf") else hi
-        at, key = (hi + 1, "\uffff") if newest_first else (lo - 1, "")
-        sql = ("SELECT key, start, data FROM archive WHERE start >= ? AND start < ? AND (start < ? OR (start = ? AND key < ?)) "
+        at, key = (hi, "") if newest_first else (lo, "")   # (lo, "") < every row from lo; (hi, "") > every row before hi
+        sql = ("SELECT key, start, data FROM archive WHERE (start, key) < (?, ?) AND start >= ? "
                "ORDER BY start DESC, key DESC LIMIT ?" if newest_first else
-               "SELECT key, start, data FROM archive WHERE start >= ? AND start < ? AND (start > ? OR (start = ? AND key > ?)) "
+               "SELECT key, start, data FROM archive WHERE (start, key) > (?, ?) AND start < ? "
                "ORDER BY start, key LIMIT ?")
+        end = lo if newest_first else hi
         while True:
             with self.lock:
-                rows = self.conn.execute(sql, (lo, hi, at, at, key, batch)).fetchall()
+                rows = self.conn.execute(sql, (at, key, end, batch)).fetchall()
             for _, _, data in rows:
                 yield json.loads(data)
             if len(rows) < batch:

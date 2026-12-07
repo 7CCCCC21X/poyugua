@@ -42,6 +42,9 @@ CONFIRM_PAUSE = "pause!"  # callback data of the inline 确认 button: the handl
 CONFIRM_RESUME = "resume!"  # ...and of resuming (the web page asks first too)
 REPORT_BUTTONS = ("set_", "chk_", "exp_", "rev_", "day_")   # buttons under a report: the report stays, the answer comes after it
 CANCEL = "cancel"
+UPDATES_AT_ONCE = 4       # commands and taps handled at once: a slow one (an export, a withdrawal) does not hold ⏸ or 🛑 back
+CALLBACK_WAIT_S = 5.0     # a tap's result waited for this long before the tap is answered "处理中…" (Telegram drops an
+                          # answer later than about 15 s, and the button spins till then); the result follows
 
 HELP = ("按钮：📊 状态、🩺 体检、🧾 拒单、📈 复盘、📤 导出、🔎 探测、🌐 网页、⏸ 暂停（会先确认）、▶️ 恢复；左下角菜单按钮打开网页控制台。\n"
         "命令：/status 状态 /check 体检 /rejects [小时] 拒单原因 /probe [小时] 只读探测 /review [时间] [币种] 复盘 /export [时间] 导出复盘 Excel（/export csv = CSV 文件；对账用 /export 账本、/export 成交） /web 网页 "
@@ -193,12 +196,21 @@ class Telegram:
         data = str(cb.get("data") or "")
         result = "只接受管理员的操作"
         markup, files = None, []
+        answered = False
         if mine:
             if data == CANCEL:
                 result = "已取消"
             else:
+                task = asyncio.ensure_future(handle("/" + data, []))
+                done, _ = await asyncio.wait({task}, timeout=CALLBACK_WAIT_S)
+                if not done:  # a slow one: the tap answered now, its result after (audit 12-07: answered only when
+                    answered = True   # done, a slow one's answer came too late for Telegram and was lost)
+                    try:
+                        await self._post("answerCallbackQuery", callback_query_id=cb.get("id"), text="处理中…")
+                    except Exception as error:
+                        LOG.warning("Telegram 按钮应答失败：%s", self.scrub(error))
                 try:
-                    reply = await handle("/" + data, [])
+                    reply = await task
                     result = reply.text if isinstance(reply, Reply) else str(reply)
                     if isinstance(reply, Reply):
                         markup, files = reply.markup, reply.files
@@ -206,7 +218,8 @@ class Telegram:
                     LOG.exception("按钮 %s 出错", data)
                     result = f"操作出错：{error}"
         try:
-            await self._post("answerCallbackQuery", callback_query_id=cb.get("id"), text=result[:190])
+            if not answered:
+                await self._post("answerCallbackQuery", callback_query_id=cb.get("id"), text=result[:190])
             if mine and msg.get("message_id") and data.startswith(REPORT_BUTTONS):
                 # a button under a report (the review, the export's choice): the report stays, its buttons go, the
                 # result comes as a message of its own (with its own buttons and files)
@@ -221,6 +234,10 @@ class Telegram:
             LOG.warning("Telegram 按钮应答失败：%s", self.scrub(error))
 
     async def commands(self, handle: Handler) -> None:
+        """Updates read in order and handled side by side, UPDATES_AT_ONCE at most (audit 12-07: one at a time, a slow
+        export or withdrawal held every command after it back, ⏸ and 🛑 too)."""
+        slots = asyncio.Semaphore(UPDATES_AT_ONCE)
+        running: set[asyncio.Task] = set()
         while True:
             try:
                 updates = await self._post("getUpdates", offset=self.offset, timeout=30,
@@ -231,10 +248,23 @@ class Telegram:
                 continue
             for u in updates or []:
                 self.offset = max(self.offset, int(u.get("update_id", 0)) + 1)
-                if u.get("callback_query"):
-                    await self.on_callback(u["callback_query"], handle)
-                elif u.get("message"):
-                    await self.on_message(u["message"], handle)
+                if not (u.get("callback_query") or u.get("message")):
+                    continue
+                await slots.acquire()
+                task = asyncio.create_task(self.on_update(u, handle, slots))
+                running.add(task)
+                task.add_done_callback(running.discard)
+
+    async def on_update(self, u: dict, handle: Handler, slots: asyncio.Semaphore) -> None:
+        try:
+            if u.get("callback_query"):
+                await self.on_callback(u["callback_query"], handle)
+            else:
+                await self.on_message(u["message"], handle)
+        except Exception:
+            LOG.exception("Telegram 处理消息出错")
+        finally:
+            slots.release()
 
     async def run(self, handle: Handler) -> None:
         await self.setup()

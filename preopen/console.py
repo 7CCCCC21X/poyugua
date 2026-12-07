@@ -351,13 +351,18 @@ class Console:
             # switch itself was confirmed: the page asks so, and says from what to what
             return False, (f"没保存：这会把模式从「{old.mode()}」切到「{new.mode()}」（环境变量 LIVE），要先确认："
                            "在网页上点「恢复」时会问")
+        if old.live and not new.live:
+            # leaving live trading: LIVE=off is saved only once no live order may rest (switch_live). Saved first, a
+            # restart in the middle (a deploy, a crash) came back in paper mode with live orders resting unwatched
+            # (audit 12-07)
+            return await self.switch_live(new, trial)
         previous = self.overrides
         config.save_overrides(self.path, trial)
         self.overrides = trial
         if new.live != old.live:
             ok, text = await self.switch_live(new)
-            if not ok:  # the switch did not happen: LIVE stays what it was, saved so (a restart must not go to paper
-                config.save_overrides(self.path, previous)   # trading with live orders left behind)
+            if not ok:  # the switch did not happen: LIVE stays what it was, saved so
+                config.save_overrides(self.path, previous)
                 self.overrides = previous
             return ok, text
         self.engine.apply_settings(new)
@@ -388,7 +393,14 @@ class Console:
         mine = {} if reset_all else dict(own.get(key, {}))
         for k in reset or []:
             mine.pop(k, None)
-        mine.update({k: str(v).strip() for k, v in (values or {}).items()})
+        for k, v in (values or {}).items():
+            v = str(v).strip()
+            if v == "" and k not in config.MARKET_EMPTY_OWN:
+                # a field emptied is "follow the global one": kept as "", the market took the built-in default (cancel
+                # 60 s, 48¢ …) while the global said otherwise (audit 12-07)
+                mine.pop(k, None)
+            else:
+                mine[k] = v
         if mine:
             own[key] = mine
         else:
@@ -416,17 +428,21 @@ class Console:
         self.notify("🛠 改了设置：" + text)
         return True, text
 
-    async def switch_live(self, new: config.Settings) -> tuple[bool, str]:
+    async def switch_live(self, new: config.Settings, trial: dict[str, str] | None = None) -> tuple[bool, str]:
         """LIVE switched on the page; the process starts again in the new mode. Leaving live trading: nothing new is
         placed from the first moment (the stop is set before anything else, signed orders not sent yet are dropped,
         a request in flight is waited for), then the bot's orders are cancelled (by id, an unknown one by its hash; with
         PREOPEN_KEY_EXCLUSIVE=on every open order of the API key at once). The paper ledger knows nothing of live
         orders, so the switch is made only once none may rest: otherwise the bot stays live and paused, the cancels go
-        on, and it says so (audit 11-27: it switched all the same, and orders up to a day ahead rested unwatched)."""
+        on, and it says so (audit 11-27: it switched all the same, and orders up to a day ahead rested unwatched).
+        The settings (trial, with LIVE=off) are saved only then; till then a pause is on record, so a restart in the
+        middle comes back live and paused, its orders watched (audit 12-07)."""
         e = self.engine
         if e.s.live and not new.live:
+            was = (e.paused, dict(e.pause_note))
             e.stopping = "切换到模拟盘"
             e.drop_unsent("切换到模拟盘")
+            e.pause("切换到模拟盘中", "撤完真实挂单才切；中途重启会以实盘、暂停的状态回来，挂单照常盯着", close=False)
             await e.let_placements_finish(15)
             if e.s.key_exclusive:
                 try:
@@ -441,6 +457,17 @@ class Console:
                 text = (f"没切换：还有 {left} 张真实挂单没确认撤掉。已暂停新挂，撤单继续；过一两分钟在 🩺 体检里看挂单清零了再切")
                 self.notify("⚠️ " + text)
                 return False, text
+            if trial is not None:
+                try:
+                    config.save_overrides(self.path, trial)
+                except OSError as error:
+                    e.stopping = ""
+                    e.pause("切换到模拟盘没完成", f"设置文件没存上（{error}）")
+                    text = f"没切换：真实挂单都已撤掉，但设置文件没存上（{error}）。已暂停新挂，过一会再试"
+                    self.notify("⚠️ " + text)
+                    return False, text
+                self.overrides = trial
+            e.restore_pause(*was)   # the live ledger as it was: a later switch back is not found paused by this one
             text = "已切到模拟盘：真实挂单都已撤掉，程序正在重启"
         else:
             text = "已切到真实交易，程序正在重启（约半分钟后开始挂单）"

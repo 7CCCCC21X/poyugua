@@ -297,6 +297,9 @@ class Engine:
         self.restart = False                  # set by the console (a LIVE switch): main() starts the process again
         self.attempted: dict[str, tuple[str, int]] = {}  # condition id -> (slug, start) of every market an order was sent to
         self.strays: set[str] = set()         # order ids that came back after their record was judged: cancelled
+        self.stray_at = 0.0                   # until the CLOB says cancelled or off the book (asked again this often)
+        self.canceling: set[str] = set()      # ids and hashes whose cancel is in flight: not sent again meanwhile (the
+                                              # cancel loop and a withdrawal run passes of their own; audit 12-07)
         self.by_hash: dict[str, tuple[str, str]] = {}    # order hash -> (record key, side)
         self.ghosts: dict[str, dict] = self.read_ghosts()   # hash -> {start, slug, side} of an order judged refused
                                               # before processing: cancelled by its hash all the same (a misread refusal
@@ -635,7 +638,8 @@ class Engine:
         side behind, nearest level first, a resting order once the remainders kept would exceed the gap: each share
         bought within it pairs one already bought, one more would be one-sided the other way. 11-19 review: a record
         with a fill used to keep both sides, its filled side's remainder free to fill on."""
-        records = [q for q in self.quotes_of(slug) if q["phase"] != "settled"]
+        records = [q for q in self.quotes_of(slug) if q["phase"] != "settled" and not q.get("foreign")]   # another
+        # account's fills (改绑) are not this one's position (audit 12-07: they made a window look one-sided, or hid it)
         got = {side: sum((dnum(q["orders"][side].get("filled")) for q in records), D(0)) for side in mk.SIDES}
         active = sorted((q for q in records if q["phase"] == "active"), key=lambda q: (int(q["level"]), int(q["attempt"])))
         if got["up"] == got["down"]:
@@ -1429,13 +1433,17 @@ class Engine:
         waits = [r.wait for r in results if r.wait > 0]
         token_counted = False   # "invalid token id": once a request, however many levels were in it
         for q in quotes:
+            answers = {side: by_ref.get(f"{q['key']}/{side}") for side in mk.SIDES}
+            # one side rested and the other's token is unknown yet: the count of refusals is not reset by the rest
+            # (it was, and the window was placed, half rested and withdrawn every 2 s, never reaching the slow retry or
+            # the book watch; audit 12-07): the slow retry and the watch at once, its known token's book left out
+            half = [side for side, r in answers.items() if r is not None and r.status == "open"] \
+                if any(r is not None and r.code == "token_not_ready" for r in answers.values()) else []
             for side in mk.SIDES:
-                r = by_ref.get(f"{q['key']}/{side}") or Placed("", "unknown", code="missing", message="没有应答")
+                r = answers[side] or Placed("", "unknown", code="missing", message="没有应答")
                 self.apply_placed(q, side, r, done)
                 if r.status == "open":
                     self.accepted_at, self.refused_streak = done, 0
-                    self.token_refusals.pop(slug, None)
-                    self.stuck.pop(slug, None)
                 elif r.status in ("rejected", "not_sent") and r.code:
                     self.last_refusal = (done, r.code, r.message)
                 if r.wait > 0:
@@ -1447,19 +1455,24 @@ class Engine:
                     hold = Hold("市场还没开放下单", ARM_RETRY_S)
                 if r.code == "token_not_ready" and not token_counted:  # once a request: its orders were sent together
                     token_counted = True
-                    tries = self.token_refusals[slug] = self.token_refusals.get(slug, 0) + 1
                     again, fast = ((TOKEN_RETRY_V2_S, TOKEN_FAST_TRIES_V2) if listing.version == "v2"
                                    else (TOKEN_RETRY_S, TOKEN_FAST_TRIES))
+                    before = self.token_refusals.get(slug, 0)
+                    tries = self.token_refusals[slug] = max(before + 1, fast) if half else before + 1
                     slow = tries >= fast
-                    hold = Hold("交易所撮合引擎还不认这个代币（刚开放的市场常见），这一场 "
+                    hold = Hold(("交易所撮合引擎只认这一场的一个代币（另一边 invalid token id），这一场 " if half else
+                                 "交易所撮合引擎还不认这个代币（刚开放的市场常见），这一场 ")
                                 + (f"{TOKEN_SLOW_RETRY_S:g} 秒后再挂" if slow else f"{again:g} 秒后再挂")
-                                + ("，盘口一有别人的单就马上挂" if tries == fast or slug in self.stuck else ""),
+                                + ("，盘口一有别人的单就马上挂" if before < fast <= tries or slug in self.stuck else ""),
                                 TOKEN_SLOW_RETRY_S if slow else again)
-                    if tries == fast:  # its tokens may have changed: the listing read afresh. Kept for /check, not
-                        self.stuck[slug] = {"since": done, "empty": None}   # its books watched from now (stuck_pass)
-                        self.listings.pop(slug, None)   # sent: a window still not resting a minute on is (opening_watch)
-                        self.problem(f"{mk.window_name(listing.coin, listing.start)} 连续 {tries} 次 invalid token id："
-                                     f"重新读一遍这一场的市场信息再挂")
+                    if before < fast <= tries:  # its tokens may have changed: the listing read afresh. Kept for /check,
+                        # not sent: a window still not resting a minute on is (opening_watch). Its books watched from now
+                        # (stuck_pass); the token already known (the side that rested) is not what is waited for
+                        self.stuck[slug] = {"since": done, "empty": {listing.asset(h): False for h in half} or None}
+                        self.listings.pop(slug, None)
+                        self.problem(f"{mk.window_name(listing.coin, listing.start)} " +
+                                     (f"只挂上了{'、'.join(mk.SIDES_CN[h] for h in half)}方，另一边 invalid token id：" if half
+                                      else f"连续 {tries} 次 invalid token id：") + "重新读一遍这一场的市场信息再挂")
                 if r.code == "not_enough_balance" and listing.version == "v2" and \
                         not (getattr(self.x, "v2_allowance", None) or 0) >= self.ms(listing.coin).window_usd:
                     # a V2 market refused while ExchangeV3's allowance is not known granted: the V2 approval, most likely
@@ -1502,9 +1515,7 @@ class Engine:
                 # ever left on the book unmanaged.
                 for gside, o in q["orders"].items():
                     if o["state"] == "not_sent" and o.get("hash"):
-                        self.ghosts[o["hash"]] = {"start": int(q["start"]), "slug": q["slug"], "side": gside,
-                                                  "price": str(q["price"]), "shares": str(q["shares"]),
-                                                  "record": json.loads(json.dumps(q))}  # restored if it filled after all
+                        self.ghost(q, gside)
                         ghosted = True
                 if ghosted:
                     self.keep_ghosts()
@@ -1519,9 +1530,18 @@ class Engine:
                 continue
             if states == {"open"}:
                 self.rested(q, listing, done)
+                self.token_refusals.pop(slug, None)   # both its tokens known: the count of refusals starts again
+                self.stuck.pop(slug, None)
             elif states <= {"open", "unknown"}:
                 pass  # the lost answers are looked for by their hashes; withdrawn if not found within UNKNOWN_GRACE_S
             else:
+                if any(o["state"] == "not_sent" and o.get("hash") for o in q["orders"].values()):
+                    # a side judged refused before processing, the other resting: cancelled by its hash all the same,
+                    # as when both are (it was left alone: a misread refusal's order rested unwatched; audit 12-07)
+                    for gside, o in q["orders"].items():
+                        if o["state"] == "not_sent" and o.get("hash"):
+                            self.ghost(q, gside)
+                    self.keep_ghosts()
                 codes = [o.get("code", "") for o in q["orders"].values() if o["state"] != "open"]
                 self.close(q, "单边没挂上：" + "；".join(f"{mk.SIDES_CN[s]} {o['state']} {o.get('code', '')} {o['error'][:80]}".strip()
                                                     for s, o in q["orders"].items() if o["state"] != "open"),
@@ -1536,6 +1556,18 @@ class Engine:
                     self.problem(f"{mk.window_name(q['coin'], q['start'])} {mk.SIDES_CN[side]} {o['state']}：{o.get('code')} {o['error'][:120]}",
                                  key=f"reject-{o.get('code')}")
         return hold
+
+    def ghost(self, q: dict, side: str) -> None:
+        """A send judged refused before processing: its hash cancelled all the same until answered (ghost_pass), the
+        record kept with it, restored if it filled after all. The record's other side is left out of the copy unless
+        it too was not sent: a side that rested is the record's own (restored twice, it would be counted twice)."""
+        rec = json.loads(json.dumps(q))
+        for other, o in rec["orders"].items():
+            if other != side and o.get("state") not in ("not_sent", "rejected"):
+                rec["orders"][other] = {"asset": o.get("asset", ""), "state": "not_sent", "id": "", "hash": "", "salt": 0,
+                                        "filled": "0", "error": "", "note": "这一边在原记录里"}
+        self.ghosts[q["orders"][side]["hash"]] = {"start": int(q["start"]), "slug": q["slug"], "side": side,
+                                                  "price": str(q["price"]), "shares": str(q["shares"]), "record": rec}
 
     def rested(self, q: dict, listing: mk.Listing | None, at: float) -> None:
         """Both sides of a record are on the book: when, and how long after the listing and the opening."""
@@ -1582,12 +1614,14 @@ class Engine:
     def close_all(self, reason: str) -> int:
         if self.blocked:
             return 0
-        n = 0
+        closed = []
         for q in self.open_quotes():
             if q["phase"] == "active":
-                self.close(q, reason, free=True)
-                n += 1
-        return n
+                self.close(q, reason, free=True, save=False)
+                closed.append(q)
+        if closed:
+            self.save(*closed)   # one write for all (one a record: a pause's cancels waited for each; audit 12-07)
+        return len(closed)
 
     async def cancel_pass(self, sweep_all: bool = False) -> None:
         """Withdraw what is due: each record at its cancel time (or paused) closes; its open orders are cancelled by id
@@ -1606,24 +1640,28 @@ class Engine:
         due: list[tuple[dict, str]] = []
         sweep: dict[str, dict] = {}
         exclusive = self.s.key_exclusive
+        closed: list[dict] = []
         for q in self.open_quotes():
             cancel_at = q["start"] - self.ms(q["coin"]).cancel_s
             at_cancel = now >= cancel_at
             if q["phase"] == "active":
                 if at_cancel:
                     q["cancel_due"] = cancel_at
-                    self.close(q, "到点撤单", free=True)
+                    self.close(q, "到点撤单", free=True, save=False)
                 elif self.paused:
-                    self.close(q, "暂停", free=True)
+                    self.close(q, "暂停", free=True, save=False)
                 else:
                     nxt = min(nxt, cancel_at)
                     continue
+                closed.append(q)
             if q["phase"] not in ("closing", "closed"):
                 continue
             if q["phase"] == "closing":
                 for side, o in q["orders"].items():
                     if now < float(o.get("retry") or 0):
                         nxt = min(nxt, float(o["retry"]))
+                        continue
+                    if (o.get("id") or o.get("hash")) in self.canceling:   # its cancel in flight (another pass's)
                         continue
                     if o["state"] == "open":
                         due.append((q, side))
@@ -1643,6 +1681,8 @@ class Engine:
                     sweep.setdefault(cid, {"slug": slug, "condition_id": cid})
         else:
             self.attempted.clear()
+        if closed:   # one write for the records closed now (one each held the due cancels back; audit 12-07)
+            self.save(*closed)
         if due:
             due.sort(key=lambda d: d[0]["start"])
             await self.cancel_orders(due)
@@ -1651,14 +1691,24 @@ class Engine:
                 if o["state"] in ("open", *UNSURE) and float(o.get("retry") or 0) > now:
                     nxt = min(nxt, float(o["retry"]))
         self.next_cancel_at = nxt
-        if self.strays:
+        if self.strays and now >= self.stray_at:
             ids, self.strays = list(self.strays), set()
             try:
                 r = await self.x.cancel(ids)
-                self.strays |= {i for i in ids if i not in r.canceled and i not in r.not_canceled}
+                # done when cancelled, or refused as off the book (filled, cancelled, gone); refused in other words it
+                # may rest, and is asked again (audit 12-07: any refusal dropped it, the order left resting unwatched)
+                self.strays |= {i for i in ids if i not in r.canceled
+                                and (i not in r.not_canceled or not off_book(r.not_canceled[i]))}
+                if r.throttle:
+                    self.cancel_throttled(*r.throttle)
+            except Throttled as t:
+                self.strays |= set(ids)
+                self.cancel_throttled(t.reason, t.seconds)
             except Exception as error:
                 self.strays |= set(ids)
                 LOG.warning("撤迟到的单失败：%s", error)
+            if self.strays:
+                self.stray_at = now + SWEEP_EVERY_S
         await self.ghost_pass(now)
         for cid, q in sweep.items():
             if now - self.swept.get(cid, 0.0) < SWEEP_EVERY_S:
@@ -1710,9 +1760,15 @@ class Engine:
                 return
             if r.throttle:
                 self.cancel_throttled(*r.throttle)
-        for h in ids:  # answered (cancelled, not cancelled, or left out of an answered chunk: the CLOB has no such
-            if h not in r.unanswered and h in self.ghosts:  # order); a chunk refused or failed is asked again (11-19)
-                self.ghosts[h]["answered"] = "canceled" if h in r.canceled else "not_canceled"
+        for h in ids:  # answered (cancelled, not cancelled as off the book, or left out of an answered chunk: the CLOB
+            if h in r.unanswered or h not in self.ghosts:   # has no such order); a chunk refused or failed is asked
+                continue                                     # again (11-19)
+            said = r.not_canceled.get(h)
+            if h in r.canceled:
+                self.ghosts[h]["answered"] = "canceled"
+            elif said is None or off_book(said):
+                self.ghosts[h]["answered"] = "not_canceled"
+            # refused in other words: it may rest, asked again (audit 12-07: any refusal was taken for an answer)
         told = []
         for h, g in [(h, g) for h, g in self.ghosts.items() if g.get("answered")]:
             # every answered one is read (audit 11-28: one eaten whole before its cancel was answered "not cancelled",
@@ -1722,6 +1778,9 @@ class Engine:
             except Exception as error:
                 LOG.debug("读被拒单 %s 失败：%s", h, error)
                 continue   # read again at the next pass (until its window starts)
+            if row is not None and row.resting:   # on the book all the same: cancelled again, read again after
+                g.pop("answered", None)            # (audit 12-07: dropped once read, it rested unwatched)
+                continue
             del self.ghosts[h]
             if row is None:
                 continue
@@ -1758,9 +1817,14 @@ class Engine:
         return True
 
     async def cancel_orders(self, due: list[tuple[dict, str]]) -> None:
-        """Cancel by id (an order of unknown state by its hash)."""
+        """Cancel by id (an order of unknown state by its hash); while the request is in flight its ids are not sent
+        again by another pass (the cancel loop's and a withdrawal's)."""
+        due = [(q, side) for q, side in due if (q["orders"][side]["id"] or q["orders"][side]["hash"]) not in self.canceling]
+        if not due:
+            return
         ids = [q["orders"][side]["id"] or q["orders"][side]["hash"] for q, side in due]
         now = self.now()
+        self.canceling.update(ids)
         try:
             r = await self.x.cancel(ids)
         except Throttled as t:
@@ -1771,6 +1835,8 @@ class Engine:
             self.problem(f"撤单失败（{len(ids)} 张）：{error}", key="cancel-error")
             self.retry_later(due, now)
             return
+        finally:
+            self.canceling.difference_update(ids)
         if r.throttle:
             self.cancel_throttled(*r.throttle)
         touched = self.mark_cancelled(r)
@@ -1779,9 +1845,9 @@ class Engine:
             self.retry_later(missing, now, r.throttle[1] if r.throttle else 0.0)
             if r.error:
                 self.problem(f"撤单只完成一部分：{len(missing)} 张没收到答复（{r.error[:120]}），稍后重撤", key="cancel-error")
-        for q, side in due:
-            if q["key"] not in touched:
-                self.save(q)
+        rest = {q["key"]: q for q, _ in due if q["key"] not in touched}
+        if rest:
+            self.save(*rest.values())
 
     def mark_cancelled(self, r: Cancelled) -> set[str]:
         """Orders the CLOB cancelled, or would not cancel (already matched, already gone): off the book, their final
@@ -2051,8 +2117,15 @@ class Engine:
                 self.problem(f"{mk.window_name(q['coin'], q['start'])} {mk.SIDES_CN[side]}方的最终成交读不到，按已知的记，请核对", key="unverified")
                 self.save(q)
                 return
-            self.note_fill(q, side, fills.get(o["id"], D(0)), at=float(o.get("gone") or self.now()))
+            got = fills.get(o["id"], D(0))
+            self.note_fill(q, side, got, at=float(o.get("gone") or self.now()))
             o.update(state="final", final_at=self.now(), by_trades=True, note=(o.get("note") or "") + "；最终记录读不到，按成交记录")
+            if q["phase"] == "active" and got < dnum(q["shares"]) * (1 - PAIR_DUST) \
+                    and self.now() < q["start"] - self.ms(q["coin"]).cancel_s:
+                # off the book short of its size and no record to say why (cancelled, expired, gone with the market):
+                # the window is withdrawn as for a cancel the record shows. It stayed open, the other side resting on
+                # its own with nothing to pair what it bought (audit 12-07)
+                self.close(q, f"{mk.SIDES_CN[side]}方挂单离开盘口、交易所查不到记录（成交 {mk.fmt(got)} 份）", free=True, save=False)
             self.save(q)
             return
         self.note_fill(q, side, row.matched, at=float(o.get("gone") or self.now()))
@@ -2712,15 +2785,22 @@ class Engine:
         drop = getattr(self.x, "drop_unsent", None)
         return drop(why) if callable(drop) else 0
 
-    def pause(self, why: str = "手动暂停", detail: str = "") -> int:
-        """Stop placing and withdraw everything; when and why kept (across a restart too) for 📊, 🩺 and the page."""
+    def pause(self, why: str = "手动暂停", detail: str = "", close: bool = True) -> int:
+        """Stop placing and withdraw everything; when and why kept (across a restart too) for 📊, 🩺 and the page.
+        close=False: the pause on record only, the caller withdraws (switching to paper trading: its own reason)."""
         self.drop_unsent("已暂停")
         self.paused = True
         self.put("paused", "1")
         self.pause_note = {"at": self.now(), "why": why, "detail": detail}
         self.put("pause_note", json.dumps(self.pause_note, ensure_ascii=False))
         LOG.warning("暂停：%s %s", why, detail)
-        return self.close_all("暂停")
+        return self.close_all("暂停") if close else 0
+
+    def restore_pause(self, paused: bool, note: dict[str, Any]) -> None:
+        """The pause as it was before a pause on record for a while (switch_live), nothing else done."""
+        self.paused, self.pause_note = paused, dict(note) if paused else {}
+        self.put("paused", "1" if paused else "0")
+        self.put("pause_note", json.dumps(self.pause_note, ensure_ascii=False) if self.pause_note else "")
 
     def pause_text(self) -> str:
         """Since when and why: "11-23 03:12 起：本程序的挂单在别处被成批撤掉"."""
@@ -2804,7 +2884,14 @@ class Engine:
                 break
             pause = max(WITHDRAW_PAUSE_S, min(self.cancel_wait_until - self.now(), 10.0))
             await asyncio.sleep(max(0.0, min(pause, end - time.monotonic())))
-        return sum(1 for q in self.open_quotes() for o in q["orders"].values() if o["state"] in MAY_REST)
+        return self.may_rest()
+
+    def may_rest(self) -> int:
+        """Orders that may still rest: the records' (MAY_REST), the late answers' (strays) and the sends judged
+        refused not answered for yet (ghosts): a switch to paper trading or the exit counts them all (audit 12-07)."""
+        now = self.now()
+        return (sum(1 for q in self.open_quotes() for o in q["orders"].values() if o["state"] in MAY_REST)
+                + len(self.strays) + sum(1 for g in self.ghosts.values() if not g.get("answered") and now < float(g.get("start") or 0)))
 
     def withdraw_waits(self, begun: float) -> int:
         """The orders a withdrawal begun at `begun` still waits for: an open one (its cancel not answered); one whose
@@ -2826,6 +2913,9 @@ class Engine:
                         n += float(o.get("hash_answered") or 0) < begun
                     elif self.s.key_exclusive and now < q["start"]:
                         n += not q.get("swept")
+        # an order that answered after its record was judged, a send judged refused: cancelled until the CLOB answers
+        # (audit 12-07: not waited for, the exit or a switch to paper trading left them resting)
+        n += len(self.strays) + sum(1 for g in self.ghosts.values() if not g.get("answered") and now < float(g.get("start") or 0))
         return n
 
     async def wind_down(self, tasks: list[asyncio.Task]) -> int:
@@ -2841,12 +2931,16 @@ class Engine:
             t.cancel()
         await asyncio.gather(*loops, return_exceptions=True)
         await self.let_placements_finish(PLACING_DRAIN_S)
+        self.drop_unsent("程序退出")   # signed and not sent: not sent now (audit 12-07: the sender went on after the
+        stop = getattr(self.x, "stop_sending", None)   # workers, and could send them after the exit's cancels)
+        if callable(stop):
+            stop()
         for t in workers:
             t.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
         for h in self.timers.values():
             h.cancel()
-        resting = sum(1 for q in self.open_quotes() for o in q["orders"].values() if o["state"] in MAY_REST)
+        resting = self.may_rest()
         if self.s.cancel_on_exit:
             resting = await self.withdraw_all("程序退出", deadline_s=30)
             LOG.info("退出撤单完成，可能还挂着 %d 张", resting)
@@ -3044,6 +3138,8 @@ class Engine:
                 q["redeem"] = "none"   # its winnings are the other account's to claim
         try:
             self.save(*everything, strict=True)
+            self.ledger.put("ghosts", "{}")   # the other account's sends: not cancelled nor restored as this one's
+            self.ghosts = {}                  # (audit 12-07)
             self.ledger.put("identity", self.x.identity())
         except (sqlite3.Error, OSError) as error:
             self.write_failed(error)

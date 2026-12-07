@@ -9,7 +9,8 @@ fills and the problems, and pause / resume.
 
 Signing in: inside Telegram the page is a Mini App (the bot's menu button), and the request carries Telegram's signed
 initData, checked with the bot token and the admin's user id: no password. In a browser, WEB_KEY once (a cookie keeps
-the session for 30 days). Railway gives the service a domain (Settings -> Networking -> Generate Domain) and the PORT
+the session for 30 days: the cookie is signed with a secret the server keeps, not computed from WEB_KEY, and
+changing WEB_KEY ends every session). Railway gives the service a domain (Settings -> Networking -> Generate Domain) and the PORT
 it routes to; the server listens there.
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import time
 import urllib.parse
 from typing import Any
@@ -26,6 +28,7 @@ from typing import Any
 LOG = logging.getLogger(__name__)
 COOKIE = "preopen_session"
 SESSION_DAYS = 30
+SESSION_S = SESSION_DAYS * 86400
 INIT_DATA_MAX_AGE_S = 7 * 86400
 LOGIN_FAILS_MAX = 20                # wrong keys (a login or a Bearer header) from one source in LOGIN_WINDOW_S: that
 LOGIN_WINDOW_S = 600                # source is refused for a while
@@ -36,6 +39,11 @@ HEADER_BYTES_MAX = 16 * 1024
 REQUEST_READ_S = 15                 # the whole request (line, headers, body) read within this, not each line
 CONNECTIONS_MAX = 32                # connections served at once; more are answered 503 at once (the console shares the
                                     # trading process: a flood of slow connections must not tie it up)
+SOURCE_CONNECTIONS_MAX = 8          # ...and from one source (WebServer.source): one address cannot take them all (audit
+                                    # 12-07: 32 slow uploads from one address shut everyone out, the operator's stop too)
+WRITE_S = 15                        # an answer written within this: a client that stops reading is dropped, not waited for
+CLOSE_S = 3                         # the console's close waits this long for connections still open, then goes on (a
+                                    # stuck one held a restart for good)
 REASONS = {200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
            405: "Method Not Allowed", 413: "Payload Too Large", 429: "Too Many Requests", 431: "Request Header Fields Too Large",
            500: "Internal Server Error", 503: "Service Unavailable"}
@@ -45,8 +53,24 @@ class TooLarge(ValueError):
     pass
 
 
-def session_token(web_key: str) -> str:
-    return hmac.new(web_key.encode(), b"preopen-web-session", hashlib.sha256).hexdigest()
+def session_token(web_key: str, secret: bytes, issued: int) -> str:
+    """A browser's session: when it was issued, signed with a secret the server keeps (the ledger's, across restarts)
+    and WEB_KEY's hash. Audit 12-07: it was HMAC(WEB_KEY, a fixed word), a cookie anyone could compute from a guess
+    of WEB_KEY and try at full speed (only logins and Bearer headers were limited), good for ever, and a leaked one let
+    WEB_KEY be guessed offline. Now a guess of WEB_KEY makes no cookie, one ends SESSION_DAYS after it was issued, and
+    all of them end when WEB_KEY changes."""
+    key = secret + hashlib.sha256(web_key.encode()).digest()
+    return f"{int(issued)}." + hmac.new(key, f"preopen-web-session|{int(issued)}".encode(), hashlib.sha256).hexdigest()
+
+
+def session_ok(token: str, web_key: str, secret: bytes, now: float) -> bool:
+    """A session cookie this server issued for this WEB_KEY, within SESSION_DAYS (and not from the future)."""
+    issued, dot, _ = (token or "").partition(".")
+    if not (web_key and dot and issued.isascii() and issued.isdigit() and len(issued) <= 12):
+        return False
+    if not now - SESSION_S <= int(issued) <= now + 300:
+        return False
+    return hmac.compare_digest(token, session_token(web_key, secret, int(issued)))
 
 
 def check_init_data(init_data: str, bot_token: str, admins: Any, now: float | None = None) -> bool:
@@ -83,14 +107,17 @@ class WebServer:
     coroutines review(query), price_detail(query), csv(kind, query), xlsx(query) (query: the review's filter: time,
     coins, sort), change(body) and action(body)."""
 
-    def __init__(self, port: int, app: Any, web_key: str = "", bot_token: str = "", admin_id: str = "", host: str = "0.0.0.0"):
+    def __init__(self, port: int, app: Any, web_key: str = "", bot_token: str = "", admin_id: str = "", host: str = "0.0.0.0",
+                 session_secret: bytes | None = None):
         self.port, self.host = port, host
         self.app = app
         self.web_key, self.bot_token, self.admin_id = web_key, bot_token, admin_id
+        self.secret = session_secret or os.urandom(32)   # the sessions' signing secret (main keeps one in the ledger)
         self.server: asyncio.base_events.Server | None = None
         self.fails: dict[str, list[float]] = {}   # source -> when its keys were wrong (a login, a Bearer header)
         self.fails_all: list[float] = []
         self.busy = 0                               # connections being served
+        self.serving: dict[str, int] = {}           # ...of each source
 
     @property
     def sign_in_ready(self) -> bool:
@@ -103,16 +130,18 @@ class WebServer:
     async def close(self) -> None:
         if self.server is not None:
             self.server.close()
-            await self.server.wait_closed()
+            try:  # Python 3.12 waits for every connection to end: one that hangs must not hold the exit or a restart
+                await asyncio.wait_for(self.server.wait_closed(), CLOSE_S)
+            except asyncio.TimeoutError:
+                LOG.warning("网页控制台：还有连接没断开，不等了")
 
     def authorized(self, headers: dict[str, str]) -> bool:
         if check_init_data(headers.get("x-telegram-init-data", ""), self.bot_token, self.admin_id):
             return True
         if not self.web_key:
             return False
-        token = session_token(self.web_key)
         cookies = dict(part.strip().split("=", 1) for part in headers.get("cookie", "").split(";") if "=" in part)
-        if hmac.compare_digest(cookies.get(COOKIE, ""), token):
+        if session_ok(cookies.get(COOKIE, ""), self.web_key, self.secret, time.time()):
             return True
         bearer = headers.get("authorization", "")
         return bearer.startswith("Bearer ") and hmac.compare_digest(bearer[7:].strip(), self.web_key)
@@ -125,12 +154,16 @@ class WebServer:
         return forwarded[-1] if forwarded else headers.get("_peer", "") or "?"
 
     def locked(self, source: str, now: float) -> bool:
-        """Too many wrong keys lately, from this source or from all of them: refused without a look at the key."""
+        """Too many wrong keys lately, from this source or from all of them: refused without a look at the key. Every
+        source's old failures go (audit 12-07: only the asking source's did, so the sources once wrong piled up)."""
         self.fails_all = [t for t in self.fails_all if now - t < LOGIN_WINDOW_S]
-        mine = self.fails[source] = [t for t in self.fails.get(source, []) if now - t < LOGIN_WINDOW_S]
-        for s in [s for s, ts in self.fails.items() if not ts]:
-            del self.fails[s]
-        return len(mine) >= LOGIN_FAILS_MAX or len(self.fails_all) >= LOGIN_FAILS_ALL
+        for s in list(self.fails):
+            kept = [t for t in self.fails[s] if now - t < LOGIN_WINDOW_S]
+            if kept:
+                self.fails[s] = kept
+            else:
+                del self.fails[s]
+        return len(self.fails.get(source, ())) >= LOGIN_FAILS_MAX or len(self.fails_all) >= LOGIN_FAILS_ALL
 
     def failed(self, source: str, now: float) -> None:
         self.fails.setdefault(source, []).append(now)
@@ -165,8 +198,8 @@ class WebServer:
                 self.failed(source, now)
                 await asyncio.sleep(1.0)
                 return self._json(401, {"error": "wrong key"})
-            cookie = (f"{COOKIE}={session_token(self.web_key)}; Path=/; Max-Age={SESSION_DAYS * 86400}; HttpOnly; Secure; "
-                      "SameSite=Lax")
+            cookie = (f"{COOKIE}={session_token(self.web_key, self.secret, int(now))}; Path=/; Max-Age={SESSION_S}; HttpOnly; "
+                      "Secure; SameSite=Lax")
             return self._json(200, {"ok": True}, [("Set-Cookie", cookie)])
         if not path.startswith("/api/"):
             return 404, "text/plain", b"not found", []
@@ -233,8 +266,9 @@ class WebServer:
                 return self._json(400, {"error": str(error)})
         return 404, "text/plain", b"not found", []
 
-    async def _read(self, reader: asyncio.StreamReader) -> tuple[str, str, dict[str, str], bytes]:
-        """One request: its line, at most HEADERS_MAX header lines of HEADER_BYTES_MAX bytes in all, its body."""
+    async def _read_head(self, reader: asyncio.StreamReader) -> tuple[str, str, dict[str, str], int]:
+        """One request's line and at most HEADERS_MAX header lines of HEADER_BYTES_MAX bytes in all, and the length of
+        its body (read once its source is known to have a connection to spare)."""
         line = await reader.readline()
         parts = line.decode("latin-1").split()
         if len(parts) < 2:
@@ -253,22 +287,32 @@ class WebServer:
         length = int(headers.get("content-length") or 0)
         if length > MAX_BODY or length < 0:
             raise TooLarge("body")
-        body = await reader.readexactly(length) if length else b""
-        return parts[0].upper(), parts[1], headers, body
+        return parts[0].upper(), parts[1], headers, length
+
+    @staticmethod
+    async def _skip_input(reader: asyncio.StreamReader) -> None:
+        """What came already is read off the line, a tenth of a second at most, before a refusal: a socket closed on
+        unread bytes resets, and the client would see that instead of the answer."""
+        try:
+            await asyncio.wait_for(reader.read(MAX_BODY), 0.1)
+        except (asyncio.TimeoutError, ConnectionError, ValueError):
+            pass
+
+    @staticmethod
+    async def _write(writer: asyncio.StreamWriter, data: bytes) -> None:
+        """The answer, within WRITE_S: a client that stops reading is cut off."""
+        try:
+            writer.write(data)
+            await asyncio.wait_for(writer.drain(), WRITE_S)
+        except (ConnectionError, RuntimeError, asyncio.TimeoutError):
+            writer.transport.abort()
+        finally:
+            writer.close()
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if self.busy >= CONNECTIONS_MAX:  # too many at once: refused at once (what came already is read off the line, a
-            try:                          # tenth of a second at most: a socket closed on unread bytes resets, and the
-                await asyncio.wait_for(reader.read(MAX_BODY), 0.1)   # client would see that instead of the 503)
-            except (asyncio.TimeoutError, ConnectionError, ValueError):
-                pass
-            try:
-                writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                await writer.drain()
-            except (ConnectionError, RuntimeError):
-                pass
-            finally:
-                writer.close()
+        if self.busy >= CONNECTIONS_MAX:  # too many at once: refused at once
+            await self._skip_input(reader)
+            await self._write(writer, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         self.busy += 1
         try:
@@ -278,11 +322,22 @@ class WebServer:
 
     async def _answer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         status, ctype, payload, extra = 500, "text/plain", b"", []
+        source = ""
         try:
-            method, target, headers, body = await asyncio.wait_for(self._read(reader), REQUEST_READ_S)
+            loop = asyncio.get_running_loop()
+            end = loop.time() + REQUEST_READ_S   # the whole request (line, headers, body) within this
+            method, target, headers, length = await asyncio.wait_for(self._read_head(reader), REQUEST_READ_S)
             peer = writer.get_extra_info("peername")
             headers["_peer"] = str(peer[0]) if isinstance(peer, tuple) and peer else ""   # set here, never by the client
-            status, ctype, payload, extra = await self.respond(method, target, headers, body)
+            who = self.source(headers)
+            if self.serving.get(who, 0) >= SOURCE_CONNECTIONS_MAX:   # this source has its share: its body not waited for
+                await self._skip_input(reader)
+                status, ctype, payload = 429, "text/plain", b"too many connections"
+            else:
+                source = who
+                self.serving[source] = self.serving.get(source, 0) + 1
+                body = await asyncio.wait_for(reader.readexactly(length), max(0.0, end - loop.time())) if length else b""
+                status, ctype, payload, extra = await self.respond(method, target, headers, body)
         except TooLarge as error:
             status, ctype, payload = (413 if str(error) == "body" else 431), "text/plain", b"too large"
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError, ValueError):
@@ -292,14 +347,14 @@ class WebServer:
             status, ctype, payload = 500, "text/plain", b"error"
         head = [f"HTTP/1.1 {status} {REASONS.get(status, 'OK')}", f"Content-Type: {ctype}", f"Content-Length: {len(payload)}",
                 "Cache-Control: no-store", "Connection: close", "X-Content-Type-Options: nosniff",
-                "Referrer-Policy: no-referrer"] + [f"{k}: {v}" for k, v in extra]
+                "Referrer-Policy: no-referrer", "Strict-Transport-Security: max-age=31536000"] + [f"{k}: {v}" for k, v in extra]
         try:
-            writer.write(("\r\n".join(head) + "\r\n\r\n").encode("utf-8") + payload)
-            await writer.drain()
-        except (ConnectionError, RuntimeError):
-            pass
+            await self._write(writer, ("\r\n".join(head) + "\r\n\r\n").encode("utf-8") + payload)
         finally:
-            writer.close()
+            if source:
+                self.serving[source] -= 1
+                if self.serving[source] <= 0:
+                    del self.serving[source]
 
 
 PAGE = r"""<!doctype html>

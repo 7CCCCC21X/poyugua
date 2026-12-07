@@ -52,7 +52,7 @@ class ExchangeTest(unittest.IsolatedAsyncioTestCase):
                                      [position("0xef", "2.25")])
         self.assertEqual(await x.claimable(), {"0xab": D("15.5"), "0xef": D("2.25")})   # by market; lost ones out
         self.assertEqual(c.list_positions.asked, [{"user": x.wallet, "status": "REDEEMABLE", "filter_type": "CASH",
-                                                   "filter_amount": CLAIM_FLOOR, "page_size": 500}])
+                                                   "filter_amount": CLAIM_FLOOR, "include_archived": True, "page_size": 500}])
         c.list_positions = Positions([position("0xab", "1")], RuntimeError("page 2 failed"))
         with self.assertRaises(RuntimeError):                                             # a part read is no answer
             await x.claimable()

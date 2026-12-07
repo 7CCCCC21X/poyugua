@@ -36,11 +36,49 @@ from preopen.web import WebServer
 LOG = logging.getLogger("preopen")
 
 
-def setup_logging(level: str) -> None:
-    logging.basicConfig(level=getattr(logging, level, logging.INFO), format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-                        stream=sys.stdout)
+class Redacting(logging.Formatter):
+    """Every log line with the secrets' own words blotted out, tracebacks too: a library that ever puts a key in an
+    error's words (a request's URL, a header) does not write it to the logs (audit 12-07: a net under the fields kept
+    out of repr and the Telegram token scrubbed from its errors)."""
+
+    def __init__(self, fmt: str, secrets: list[str]):
+        super().__init__(fmt)
+        words = {w for s in secrets if s for w in (s, s.removeprefix("0x"))}
+        self.secrets = sorted((w for w in words if len(w) >= 8), key=len, reverse=True)
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        for word in self.secrets:
+            if word in text:
+                text = text.replace(word, "***")
+        return text
+
+
+def secrets_of(settings: config.Settings) -> list[str]:
+    return [settings.private_key, settings.relayer_key, settings.clob_key, settings.clob_secret, settings.clob_passphrase,
+            settings.telegram_token, settings.web_key]
+
+
+def setup_logging(level: str, secrets: list[str] | None = None) -> None:
+    fmt = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+    logging.basicConfig(level=getattr(logging, level, logging.INFO), format=fmt, stream=sys.stdout)
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(Redacting(fmt, secrets or []))
     for noisy in ("httpx", "httpcore", "hpack", "polymarket"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def web_secret(ledger: Ledger) -> bytes:
+    """The web sessions' signing secret (web.session_token): made once and kept in the ledger, so a restart (every
+    deploy) keeps a browser signed in; never shown or exported. Changing WEB_KEY still ends every session."""
+    try:
+        secret = bytes.fromhex(ledger.get("web_session_secret"))
+    except ValueError:
+        secret = b""
+    if len(secret) < 32:
+        secret = os.urandom(32)
+        ledger.put("web_session_secret", secret.hex())
+    return secret
 
 
 WEB_HOWTO = ("网页控制台还没开：在 Railway 打开这个服务 → Settings → Networking → Generate Domain 生成一个域名，"
@@ -304,7 +342,8 @@ def export_raw(engine: Engine, args: list[str], read: Any = None) -> Reply:
                  "· .jsonl.gz：解压后一行一条记录（一个币一个 5 分钟的一档、一次报价），和数据库里存的一模一样：订单号（就是订单哈希）、"
                  "每一笔成交的时刻和份数、怎么结束的、结果、盈亏、领取状态、备注；时间都是 Unix 秒。\n"
                  "· 账本附加 .json：现在的参数、每次改参数、交易逻辑的每次更新、拒单记录、每天 0 点记的余额（balance_log）。\n"
-                 "里面没有私钥、API Key 和钱包地址。要和交易所对账，再发 /export 成交 拿交易所那边的成交记录，按订单号对上。"
+                 "里面没有私钥和 API Key，也没有钱包地址；但领取记录里有链上交易哈希，在 Polygonscan 上凭哈希能查到钱包地址，"
+                 "发给别人前请注意。要和交易所对账，再发 /export 成交 拿交易所那边的成交记录，按订单号对上。"
                  + (f"\n⚠️ 记录太多，只发了最早的 {n} 条（每个文件最多 40 MB）：后面的用更短的时间再导，比如 /export 账本 7" if cut else ""),
                  files=files)
 
@@ -374,7 +413,8 @@ async def export_trades(engine: Engine, args: list[str]) -> Reply:
     return Reply(f"📤 {label or '全部'}的交易所成交记录：{n} 笔" + (f"（{'、'.join(f'{k} {v}' for k, v in statuses.most_common())}）" if rows else "")
                  + "，文件马上发过来。\n· 解压后一行一笔成交，是交易所接口原样给的：成交号、状态（CONFIRMED 已上链；FAILED 链上失败，没拿到份额）、"
                  "成交时间、价格、份数、手续费率、链上交易哈希；maker_orders 里的 order_id 就是账本里的订单号。\n"
-                 "· 按成交时间：包含这段时间开场的场次提前挂单时的成交。账户标识（API Key 编号、钱包地址，别人的也一样）都去掉了。"
+                 "· 按成交时间：包含这段时间开场的场次提前挂单时的成交。账户标识（API Key 编号、钱包地址，别人的也一样）都去掉了；"
+                 "但链上交易哈希还在，在 Polygonscan 上凭哈希能查到钱包地址，发给别人前请注意。"
                  + (f"\n⚠️ 成交太多，只发了 {n} 笔：用更短的时间再导" if cut else ""), files=files)
 
 
@@ -457,8 +497,9 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
 
 
 async def run(settings: config.Settings, env: dict[str, str] | None = None, overrides: dict[str, str] | None = None,
-              dropped: list[str] | None = None) -> bool:
-    """Run until stopped. True when the console asked for a restart (a LIVE switch)."""
+              dropped: list[str] | None = None, hold: str = "") -> bool:
+    """Run until stopped. True when the console asked for a restart (a LIVE switch). `hold`: why the bot starts paused
+    (the page's saved settings could not be read)."""
     env = dict(os.environ) if env is None else env
     ledger = Ledger(settings.ledger_path)
     pub = PublicApi()
@@ -471,6 +512,10 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
         LOG.warning(note)
     for note in dropped or []:
         engine.notify(f"⚠️ {note}")
+    if hold:
+        engine.pause("网页保存的设置文件坏了", hold)
+        engine.notify(f"⚠️ {hold}：已按环境变量启动并暂停新挂（不按不确定的设置下单）。到网页上把市场、价格、风控重新设好，"
+                      "再点「恢复挂单」或发 /resume")
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -482,7 +527,7 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
     web = None
     if settings.web_port:
         web = WebServer(settings.web_port, console, web_key=settings.web_key, bot_token=settings.telegram_token,
-                        admin_id=settings.telegram_admins)
+                        admin_id=settings.telegram_admins, session_secret=web_secret(ledger))
         try:
             await web.start()
         except OSError as error:
@@ -543,14 +588,17 @@ def main(argv: list[str]) -> int:
     try:
         config.from_env(env)  # the environment alone must hold
         path = config.control_path((env.get("PREOPEN_DB") or "data/preopen.sqlite3").strip())
-        saved = config.load_overrides(path)
+        try:
+            saved, unreadable = config.load_overrides(path), ""
+        except config.OverridesUnreadable as error:
+            saved, unreadable = {}, str(error)
         settings, kept, dropped = config.effective(env, saved)
     except config.ConfigError as error:
         print(f"设置有误：{error}", file=sys.stderr)
         return 2
-    if kept != saved:
-        config.save_overrides(path, kept)  # a saved value that no longer holds is dropped, once
-    setup_logging(settings.log_level)
+    setup_logging(settings.log_level, secrets_of(settings))
+    if unreadable:
+        LOG.error("%s", unreadable)
     cmd = argv[0] if argv else "run"
     if cmd == "probe":
         try:
@@ -575,14 +623,20 @@ def main(argv: list[str]) -> int:
     if cmd != "run":
         print(__doc__)
         return 2
+    os.umask(0o077)   # the ledger, its journal and the saved settings readable by this user alone
     try:
         lock = acquire_lock(settings.ledger_path)
     except InstanceLocked as error:
         LOG.error("%s", error)
         time.sleep(30)  # the platform starts it again: not in a tight loop
         return 3
+    hold = ""
+    if unreadable:  # started on the environment's values, paused: the page's markets, prices and limits are not known
+        hold = unreadable + config.set_aside(path)
+    elif kept != saved:  # a saved value that no longer holds is dropped, once: by the running bot alone, holding the
+        config.save_overrides(path, kept)   # lock (audit 12-07: `status` and `probe` rewrote it, lock or not)
     try:
-        restart = asyncio.run(run(settings, env, kept, dropped))
+        restart = asyncio.run(run(settings, env, kept, dropped, hold=hold))
     finally:
         if lock is not None:
             lock.close()

@@ -36,6 +36,9 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
     ("2026-12-06 16:20", "交易所整批不认代币（invalid token id）、快速重试完还被拒时：每秒看一次这一场的公开盘口，有人挂上就马上挂"
                          "（以前要等下一次 10 秒重试）；重读市场信息后多出来的那次重试去掉（以前约每 5 秒试一次，现在 10 秒）"),
     ("2026-12-06 16:46", "交易所回「the orderbook … does not exist」按不认代币处理：只重试那一场，不再暂停所有市场的新挂 30 秒"),
+    ("2026-12-07 14:20", "按 12-07 安全审查修复：切模拟盘等真实挂单撤完才保存；单子离开盘口又查不到记录、没吃满的，整场撤掉；"
+                         "迟到的单和判为没发出的单撤到交易所明确答复为止，退出和切换会等它们；一边挂上、另一边不认代币时直接慢重试并盯盘口；"
+                         "暂停后已取出待发的单不再发出；单张超时按退避；超过 15 张时 14 张一批；设置文件坏了时暂停启动"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration
@@ -44,6 +47,12 @@ ENTRY_MARGIN_S = 30      # extra room for latency and clock skew on the stated e
 
 class ConfigError(ValueError):
     """A setting that cannot be used; the message names the variable."""
+
+
+class OverridesUnreadable(ConfigError):
+    """The page's saved settings could not be read (a damaged file, not a {"env": {...}} one): the file is set aside
+    and the bot starts paused, not on the environment's values in their place (audit 12-07: it started on them without
+    a word, the page's markets, prices and risk limits gone)."""
 
 
 @dataclass(frozen=True)
@@ -265,6 +274,9 @@ def parse_coins(raw: str | None) -> tuple[str, ...]:
 MARKET_KEYS = ("PREOPEN_PRICE_CENTS", "PREOPEN_SHARES", "PREOPEN_LEVELS", "PREOPEN_AHEAD_MINUTES", "PREOPEN_DEEP_AHEAD_MINUTES",
                "PREOPEN_CANCEL_SECONDS", "PREOPEN_EXPIRY_SECONDS", "PREOPEN_ENTRY_SECONDS", "PREOPEN_WEEKEND",
                "PREOPEN_OPEN_DELAY_SECONDS")
+# a market's own value that may be empty: only the first level; the wait by the market's version. Any other emptied is
+# "follow the global one" (Console.change_market)
+MARKET_EMPTY_OWN = ("PREOPEN_LEVELS", "PREOPEN_OPEN_DELAY_SECONDS")
 OPEN_DELAY_AUTO = "V2 市场 3 秒、旧市场 0.6 秒"   # PREOPEN_OPEN_DELAY_SECONDS empty: the engine's OPEN_SETTLE_V2_S / OPEN_SETTLE_S
 OPEN_DELAY_MAX_S = 10
 
@@ -565,34 +577,79 @@ def control_path(db_path: str) -> Path:
 
 
 def load_overrides(path: Path) -> dict[str, str]:
+    """The page's saved settings; none when there is no file. One that cannot be read as {"env": {...}} raises
+    OverridesUnreadable (the running bot sets it aside: set_aside)."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
-        return {}
+    except OSError as error:
+        raise OverridesUnreadable(f"网页保存的设置读不出来（{error}）") from None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("env") or {}, dict):
+            raise ValueError('不是 {"env": {...}}')
+    except ValueError as error:
+        raise OverridesUnreadable(f"网页保存的设置文件坏了（{str(error)[:80]}）") from None
     return {str(k): str(v) for k, v in (data.get("env") or {}).items() if str(k) in CONTROL_KEY_SET}
 
 
+def set_aside(path: Path) -> str:
+    """A saved-settings file that cannot be read, renamed to <name>.bad (kept to be looked at, not read again): the
+    words that say so ("" when it could not be renamed)."""
+    bad = path.with_name(path.name + ".bad")
+    try:
+        os.replace(path, bad)
+    except OSError:
+        return ""
+    return f"，原文件改名为 {bad.name}"
+
+
 def save_overrides(path: Path, overrides: dict[str, str]) -> None:
+    """Written whole or not at all (a file beside it, flushed to the disk, put in its place), and the folder's entry
+    flushed too: a crash or a power cut leaves the old file or the new one."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps({"env": overrides}, ensure_ascii=False, indent=1), encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"env": overrides}, ensure_ascii=False, indent=1))
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
+    try:
+        folder = os.open(path.parent, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(folder)
+    except OSError:
+        pass
+    finally:
+        os.close(folder)
 
 
 def effective(env: dict[str, str], overrides: dict[str, str]) -> tuple[Settings, dict[str, str], list[str]]:
     """The settings from the environment and the page's saved values (the page wins): all of them when they hold
-    together; otherwise one by one in the page's order, an override that cannot be used set aside with a note (a
-    saved LIVE=on without a key cannot stop the bot from starting). The environment alone must hold."""
+    together. Otherwise the one value that cannot be used is set aside with a note (a saved LIVE=on without a key
+    cannot stop the bot from starting), the others kept together: the values the refusal names are tried first. Only
+    when no single one is to blame are they taken one by one in the page's order. Audit 12-07: they were always taken
+    one by one, so values that hold only together (撤单 300 秒 with 到期 210 秒 and 新挂截止 360 秒) were each refused
+    alone and dropped for good with the bad one. The environment alone must hold."""
     try:
         return from_env({**env, **overrides}), dict(overrides), []
-    except ConfigError:
-        pass
+    except ConfigError as error:
+        why = str(error)
+    order = [k for k, _, _ in CONTROL_KEYS]
+    ranked = sorted(overrides, key=lambda k: order.index(k) if k in order else len(order))
+    for key in [k for k in ranked if k in why] + [k for k in reversed(ranked) if k not in why]:
+        rest = {k: v for k, v in overrides.items() if k != key}
+        try:
+            settings = from_env({**env, **rest})
+        except ConfigError:
+            continue
+        return settings, rest, [f"网页保存的 {key}={overrides[key]} 现在用不了（{why}），已忽略"]
     kept: dict[str, str] = {}
     notes: list[str] = []
-    order = [k for k, _, _ in CONTROL_KEYS]
-    for key in sorted(overrides, key=lambda k: order.index(k) if k in order else len(order)):
+    for key in ranked:
         trial = {**kept, key: overrides[key]}
         try:
             from_env({**env, **trial})

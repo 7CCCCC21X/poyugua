@@ -75,6 +75,7 @@ WINDOW_CODES = {"post_only_would_cross", "invalid_tick", "invalid_size", "invali
                 "fok_not_filled", "fak_not_filled"}
 
 
+NO_ORDER_WORDS = ("not found", "does not exist", "doesn't exist", "no order", "no such order", "invalid order", "unknown order")
 TRANSIENT_WAIT = {"insert_failed": 5.0}   # the exchange's own hiccup under load: not inserted; sent again after this
 NO_SPLIT = {"auth", "banned", "closed_only"}   # a whole request refused for these: the account's, not one window's
 
@@ -413,6 +414,8 @@ class LiveExchange:
         self._senders: list[asyncio.Task] = []
         self._wake: asyncio.Event | None = None
         self._timeouts = 0              # "order timed out" answers in a row
+        self._epoch = 0                 # one more at each drop_unsent: what was signed or taken by the sender before it
+        self._stopped = False           # is not sent after it (audit 12-07); stop_sending: nothing at all from then on
 
     def _on_rate(self, update: Any) -> None:
         if getattr(update, "tier", None) and str(update.tier) != self.tier:
@@ -557,6 +560,7 @@ class LiveExchange:
         from polymarket import PolymarketError, UserInputError
         out: dict[str, Placed] = {}
         signed: list[tuple[OrderSpec, Any, str]] = []
+        epoch = self._epoch
         for spec in specs:
             try:
                 order = await self.client.create_limit_order(asset_id=spec.asset, price=str(spec.price), size=str(spec.size),
@@ -568,6 +572,10 @@ class LiveExchange:
                 out[spec.ref] = Placed(spec.ref, "not_sent", code="sign_failed", message=str(error) or type(error).__name__)
                 continue
             signed.append((spec, order, order_hash(order, neg_risk=spec.neg_risk)))
+        if signed and (self._stopped or epoch != self._epoch):   # a pause, a stop or a switch while signing: not sent
+            for spec, _, _ in signed:
+                out[spec.ref] = Placed(spec.ref, "not_sent", code="stopped", message="签名时已暂停或停止，没发")
+            return [out[s.ref] for s in specs]
         if signed and on_signed is not None:
             on_signed([(spec.ref, h, int(o.salt)) for spec, o, h in signed])  # durable before the first byte is sent
         if signed:
@@ -592,7 +600,10 @@ class LiveExchange:
     def drop_unsent(self, reason: str) -> int:
         """Orders signed and waiting for the sender (not one byte of them sent): answered not sent at once, so a pause,
         an emergency stop or a switch to paper trading is not followed by new orders reaching the book. Returns how
-        many orders. A request already in flight is left to finish: its answer says what rests."""
+        many orders. A request already in flight is left to finish: its answer says what rests. Orders being signed,
+        and those the sender took and waits to send (the bucket), are not sent either (the epoch; audit 12-07: only the
+        queue was emptied)."""
+        self._epoch += 1
         waiting, self._outbox = self._outbox, []
         n = 0
         for signed, future in waiting:
@@ -602,12 +613,18 @@ class LiveExchange:
                 n += len(signed)
         return n
 
+    def stop_sending(self) -> None:
+        """The exit: nothing more is sent, whatever was signed (a request in flight finishes)."""
+        self._stopped = True
+        self.drop_unsent("程序退出")
+
     async def _sender(self) -> None:
         while True:
             if not self._outbox:
                 self._wake.clear()
                 await self._wake.wait()
                 continue
+            epoch = self._epoch   # a drop_unsent after this: what was taken is not sent
             groups = [self._outbox.pop(0)]
             size = len(groups[0][0])
             while self._outbox and size + len(self._outbox[0][0]) <= BATCH:
@@ -619,12 +636,12 @@ class LiveExchange:
                 continue
             items = [item for signed, _ in groups for item in signed]
             try:
-                results = await self._post(items)
+                results = await self._post(items, epoch)
                 if len(groups) > 1 and any(r.whole and r.status == "rejected" and r.code not in NO_SPLIT for r in results.values()):
                     # the whole request refused, perhaps for one window's order alone (a token the matching engine
                     # does not know yet, one market's balance): each window goes again on its own, so that the others
                     # are not held back by it. A request refused as a whole was not processed: sending again is safe.
-                    results = await self._post_apart([signed for signed, _ in groups])
+                    results = await self._post_apart([signed for signed, _ in groups], epoch)
             except asyncio.CancelledError:
                 for _, future in groups:
                     future.cancel()
@@ -646,7 +663,7 @@ class LiveExchange:
                                                             hash=h, salt=int(o.salt), wait=stopped.wait)
                                            for spec, o, h in signed})
 
-    async def _post_apart(self, groups: list[list[tuple[OrderSpec, Any, str]]]) -> dict[str, Placed]:
+    async def _post_apart(self, groups: list[list[tuple[OrderSpec, Any, str]]], epoch: int | None = None) -> dict[str, Placed]:
         """Each group (a window's orders) in a request of its own; after a refusal before processing (429, a restart)
         the rest is not sent."""
         out: dict[str, Placed] = {}
@@ -656,18 +673,21 @@ class LiveExchange:
                 out.update({spec.ref: Placed(spec.ref, "not_sent", code=stopped.code, message="前一批被拒，没发", hash=h,
                                              salt=int(o.salt), wait=stopped.wait) for spec, o, h in signed})
                 continue
-            got = await self._post(signed)
+            got = await self._post(signed, epoch)
             out.update(got)
             stopped = next((r for r in got.values() if r.status == "not_sent" and r.wait > 0), None)
         return out
 
-    async def _post(self, signed: list[tuple[OrderSpec, Any, str]]) -> dict[str, Placed]:
-        """POST signed orders in batches of 15 and read each answer."""
+    async def _post(self, signed: list[tuple[OrderSpec, Any, str]], epoch: int | None = None) -> dict[str, Placed]:
+        """POST signed orders in batches of 15 and read each answer. More than 15 (one window of 8 levels): 14 to a
+        batch, so that a level's two orders (up, down: placed in pairs) never go in different requests, one sent and
+        one refused (audit 12-07). Nothing is sent after a drop_unsent since `epoch`, nor once sending stopped."""
         from polymarket import PolymarketError, RateLimitError, RequestRejectedError
         out: dict[str, Placed] = {}
         stopped: Placed | None = None
-        for i in range(0, len(signed), BATCH):
-            batch = signed[i:i + BATCH]
+        step = BATCH if len(signed) <= BATCH else BATCH - BATCH % 2
+        for i in range(0, len(signed), step):
+            batch = signed[i:i + step]
             if stopped is not None:  # an earlier batch was refused before processing: the rest is not sent
                 for spec, o, h in batch:
                     out[spec.ref] = Placed(spec.ref, "not_sent", code=stopped.code, message="前一批被拒，没发", hash=h,
@@ -675,6 +695,11 @@ class LiveExchange:
                 continue
             self.recover()
             await self.orders.take(len(batch))
+            if self._stopped or (epoch is not None and epoch != self._epoch):   # paused or stopped while it waited
+                stopped = Placed("", "not_sent", code="stopped", message="等发的时候已暂停或停止，没发")
+                for spec, o, h in batch:
+                    out[spec.ref] = Placed(spec.ref, "not_sent", code="stopped", message=stopped.message, hash=h, salt=int(o.salt))
+                continue
             self.sent.append([time.monotonic(), len(batch), True])
             try:
                 responses = await self.client.post_orders([o for _, o, _ in batch])
@@ -725,7 +750,7 @@ class LiveExchange:
                     out[spec.ref] = Placed(spec.ref, "unknown", code="malformed", message=f"{len(responses)} 个应答对 {len(batch)} 张单",
                                            hash=h, salt=int(o.salt))
                 continue
-            self._timeouts = 0
+            timed_out = []
             for (spec, o, h), r in zip(batch, responses):
                 if getattr(r, "ok", False):
                     # filled at placement (a post-only order is not; said for completeness): what it took, never more than
@@ -738,9 +763,25 @@ class LiveExchange:
                     code = str(getattr(r, "code", "unknown"))
                     if code == "unknown":  # words the SDK does not map: the documented ones are
                         code = refusal_code(message, code)
+                    if code == "timed_out":  # "order timed out" for this order alone: as for the whole request's (a
+                        # 500), off the book, sent again after the backoff (audit 12-07: a refusal sent again at once,
+                        # the backoff reset by the 200 it came in)
+                        out[spec.ref] = Placed(spec.ref, "not_sent", code=code, message=message, hash=h, salt=int(o.salt),
+                                               batch=len(batch))
+                        timed_out.append(out[spec.ref])
+                        continue
                     out[spec.ref] = Placed(spec.ref, "unknown" if code == "duplicated" else "rejected", code=code,
                                            message=message, hash=h, salt=int(o.salt), wait=TRANSIENT_WAIT.get(code, 0.0),
                                            batch=len(batch))
+            if timed_out:
+                self._timeouts += 1
+                wait = min(TIMED_OUT_MAX_S, TIMED_OUT_WAIT_S * 2 ** (self._timeouts - 1))
+                for r in timed_out:
+                    r.wait = wait
+                    r.message = f"下单超时被拒（连续第 {self._timeouts} 次）：{r.message}"
+                stopped = timed_out[0]   # what follows waits the backoff out
+            else:
+                self._timeouts = 0
         return out
 
     async def cancel(self, ids: list[str]) -> Cancelled:
@@ -815,12 +856,14 @@ class LiveExchange:
         return rows
 
     async def order(self, order_id: str) -> Row | None:
-        """One order by id, open or not; None when the CLOB has no order with that id (404, 400, an empty answer)."""
+        """One order by id, open or not; None when the CLOB has no order with that id (a 404, an empty answer, a 400 in
+        words that say so). Any other 400 is no answer and raises (audit 12-07: a 400 for anything at all was read as
+        no such order, and a send judged refused was dropped unconfirmed)."""
         from polymarket import RequestRejectedError, UnexpectedResponseError
         try:
             return _row(await self.client.get_order(order_id=order_id))
         except RequestRejectedError as error:
-            if error.status in (400, 404):
+            if error.status == 404 or (error.status == 400 and any(w in str(error).lower() for w in NO_ORDER_WORDS)):
                 return None
             raise
         except UnexpectedResponseError as error:
@@ -949,10 +992,11 @@ class LiveExchange:
         (the data API's REDEEMABLE positions worth more than nothing; a lost one stays held at nothing for ever and is
         left out by the value floor), condition id -> USDC. Polymarket claims the winnings of most wallets by itself
         about half a minute after a window ends (12-05, public wallets): a win claimed so, or on the website, is no
-        longer here. Read whole, every page, or it raises: a part read is no answer."""
+        longer here. Read whole, every page, or it raises: a part read is no answer. Archived positions too: the data
+        API leaves them out unless asked (include_archived), and a win still unclaimed went missing (audit 12-07)."""
         out: dict[str, D] = {}
         async for page in self.client.list_positions(user=self.wallet, status="REDEEMABLE", filter_type="CASH",
-                                                     filter_amount=CLAIM_FLOOR, page_size=500):
+                                                     filter_amount=CLAIM_FLOOR, include_archived=True, page_size=500):
             for p in page.items:
                 value = D(str(getattr(p, "current_value", None) or 0))
                 cond = str(getattr(p, "condition_id", "") or "").lower()

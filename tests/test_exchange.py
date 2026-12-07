@@ -89,9 +89,13 @@ class LiveExchangeTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_batches_of_fifteen(self):
         x, c = live()
-        c.answers = [[accepted(f"0x{i:064x}") for i in range(15)], [accepted(f"0x{i:064x}") for i in range(15, 20)]]
-        out = await x.place(specs(20))
-        self.assertEqual([len(b) for b in c.posted], [15, 5])
+        c.answers = [[accepted(f"0x{i:064x}") for i in range(15)]]
+        out = await x.place(specs(15))
+        self.assertEqual([len(b) for b in c.posted], [15])
+        x, c = live()   # more than 15: 14 to a batch, a level's two orders (placed in pairs) never apart (audit 12-07)
+        c.answers = [[accepted(f"0x{i:064x}") for i in range(14)], [accepted(f"0x{i:064x}") for i in range(14, 16)]]
+        out = await x.place(specs(16))
+        self.assertEqual([len(b) for b in c.posted], [14, 2])
         self.assertTrue(all(r.status == "open" for r in out))
 
     async def test_rate_limit_marks_not_sent_and_stops_the_rest(self):
@@ -119,8 +123,8 @@ class LiveExchangeTest(unittest.IsolatedAsyncioTestCase):
         x, c = live()
         c.answers = [RequestRejectedError("bad", status=400), RequestRejectedError("oops", status=502)]
         out = await x.place(specs(16))
-        self.assertEqual({r.status for r in out[:15]}, {"rejected"})
-        self.assertEqual(out[15].status, "unknown")
+        self.assertEqual({r.status for r in out[:14]}, {"rejected"})
+        self.assertEqual({r.status for r in out[14:]}, {"unknown"})
 
     async def test_transport_error_is_unknown_unless_never_connected(self):
         x, c = live()
