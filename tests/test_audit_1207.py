@@ -719,7 +719,10 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
 class DeployTest(unittest.TestCase):
     def test_12_railway_waits_out_the_exit(self):
         """The exit: the placements in flight (PLACING_DRAIN_S), then the withdrawal (30 s): Railway's 30 s killed it."""
-        deploy = json.loads((Path(main.__file__).parent / "railway.json").read_text(encoding="utf-8"))["deploy"]
+        path = Path(main.__file__).parent / "railway.json"
+        if not path.is_file():   # the image holds main.py, preopen and tests alone (Dockerfile): the checkout checks it
+            self.skipTest("railway.json is not in the image")   # (12-09: read in the image, it failed the build)
+        deploy = json.loads(path.read_text(encoding="utf-8"))["deploy"]
         self.assertGreaterEqual(float(deploy["drainingSeconds"]), eng.PLACING_DRAIN_S + 30 + 5)
 
 
