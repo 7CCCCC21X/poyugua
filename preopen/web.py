@@ -5,7 +5,8 @@ fills and the problems, and pause / resume.
     GET  /health       "ok", no sign-in
     POST /api/login    {"key": WEB_KEY} -> a session cookie
     GET  /api/status   the engine's report (signed in)
-    POST /api/action   {"action": "pause" | "resume" | "emergency" | "withdraw" | "rebind"} (signed in)
+    POST /api/action   {"action": "pause" | "resume" | "emergency" | "withdraw" | "rebind"} (signed in); a resume names
+                       the pause it lifts: {"action": "resume", "mark": /api/status's pause_mark}
 
 Signing in: inside Telegram the page is a Mini App (the bot's menu button), and the request carries Telegram's signed
 initData, checked with the bot token and the admin's user id: no password. In a browser, WEB_KEY once (a cookie keeps
@@ -16,14 +17,18 @@ it routes to; the server listens there.
 from __future__ import annotations
 
 import asyncio
+import collections
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import time
 import urllib.parse
 from typing import Any, Callable
+
+from .redact import redact
 
 LOG = logging.getLogger(__name__)
 COOKIE = "preopen_session"
@@ -35,13 +40,18 @@ LOGIN_WINDOW_S = 600                # source is refused for a while
 LOGIN_FAILS_ALL = 200               # ...and from all sources together (a guess spread over many addresses): then a source
 LOGIN_FAILS_FRESH = 3               # is refused from its LOGIN_FAILS_FRESH-th wrong key on, one with fewer may still try
                                     # (audit 12-08: everyone was refused, the operator's right key from a new address too)
+LOGIN_FAILS_CAP = 1000              # ...and past this many from all sources every key is refused unlooked at, until
+                                    # the window lets some go: a ceiling on the guesses checked, however many addresses
+                                    # they come from (audit 12-09: none, a fresh address could always try)
+SOURCES_SWEEP_S = 60                # sources whose wrong keys are all older than the window are let go this often (not
+                                    # on every request: audit 12-09, every source walked at each login and Bearer)
 ALERT_EVERY_S = 3600                # wrong keys told to Telegram: the first at once, then at most once in this (in
                                     # LOGIN_WINDOW_S while too many come from everywhere)
 MAX_BODY = 16 * 1024
 HEADERS_MAX = 64                    # a request's header lines, and their bytes (a line longer than that is refused too)
 HEADER_BYTES_MAX = 16 * 1024
 HEAD_READ_S = 5                     # the request line and headers read within this (all of them, not each line)
-LOGIN_READ_S = 5                    # a body not signed in for (the login's key) within this...
+LOGIN_READ_S = 3                    # a body not signed in for (the login's key: one packet) within this...
 REQUEST_READ_S = 15                 # ...a signed-in request's body within this
 CONNECTIONS_MAX = 64                # connections served at once; more are answered 503 at once (the console shares the
                                     # trading process: a flood of slow connections must not tie it up)
@@ -49,8 +59,9 @@ OPEN_MAX = 32                       # ...of them waiting for a body not signed i
                                     # for the signed-in (audit 12-08: 32 bodies that never came, from 4 addresses, shut
                                     # everyone out, the operator's 🛑 too; a request's sign-in is now read off its head,
                                     # before any body is waited for)
-SOURCE_CONNECTIONS_MAX = 8          # ...and from one source (WebServer.source): one address cannot take them all (audit
-                                    # 12-07: 32 slow uploads from one address shut everyone out, the operator's stop too)
+SOURCE_CONNECTIONS_MAX = 2          # ...and from one source (WebServer.source): one address cannot take them all (audit
+                                    # 12-07: 32 slow uploads from one address shut everyone out, the operator's stop too;
+                                    # 12-09: 8 each, 4 addresses took all 32, and a body that never came was no wrong key)
 SHARED_SOURCE = "X-Forwarded-For 多行"   # the source of every request with that header more than once (WebServer.source)
 TRACEBACK_EVERY_S = 60              # a request's unexpected error logged with its traceback at most once in this
 ALERT_SOURCES = 100                 # sources named in the wrong keys' notice (the rest counted)
@@ -123,6 +134,20 @@ def check_init_data(init_data: str, bot_token: str, admins: Any, now: float | No
     return str(user.get("id", "")) in allowed
 
 
+def network_of(address: str) -> str:
+    """The source an address is counted as: an IPv6 address by its /64 (a network hands its machines any address in
+    it: audit 12-09, each one was a source of its own), an IPv4 one (mapped or not) as it is, anything else as given."""
+    try:
+        ip = ipaddress.ip_address(address.strip().strip("[]"))
+    except ValueError:
+        return address
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
 class WebServer:
     """`app` is the console back end (console.Console): report(), settings(), orders(tab, coin, limit), and the
     coroutines review(query), price_detail(query), csv(kind, query), xlsx(query) (query: the review's filter: time,
@@ -136,8 +161,9 @@ class WebServer:
         self.secret = session_secret or os.urandom(32)   # the sessions' signing secret (main keeps one in a file)
         self.alert = alert
         self.server: asyncio.base_events.Server | None = None
-        self.fails: dict[str, list[float]] = {}   # source -> when its keys were wrong (a login, a Bearer header)
-        self.fails_all: list[float] = []
+        self.fails: dict[str, collections.deque[float]] = {}   # source -> when its keys were wrong (a login, a Bearer
+        self.fails_all: collections.deque[float] = collections.deque()   # header), oldest first; all sources' together
+        self.swept_at = float("-inf")               # when sources with only old wrong keys were last let go
         self.unreported: dict[str, int] = {}       # wrong keys not told yet, by source (ALERT_SOURCES of them at most)
         self.unreported_n = 0
         self.alerted_at = float("-inf")
@@ -187,25 +213,31 @@ class WebServer:
         if headers.get("_xff_many"):
             return SHARED_SOURCE
         forwarded = [part.strip() for part in headers.get("x-forwarded-for", "").split(",") if part.strip()]
-        return forwarded[-1] if forwarded else headers.get("_peer", "") or "?"
+        return network_of(forwarded[-1] if forwarded else headers.get("_peer", "") or "?")
 
     def locked(self, source: str, now: float) -> bool:
         """Too many wrong keys lately: from this source (LOGIN_FAILS_MAX), or from all of them (LOGIN_FAILS_ALL) and
-        this source wrong LOGIN_FAILS_FRESH times too: refused without a look at the key. A source with fewer wrong
-        keys may still try while all of them are too many: the operator's right key from a new address is not refused
-        for a guess spread over many others (audit 12-08). Every source's old failures go (audit 12-07)."""
-        self.fails_all = [t for t in self.fails_all if now - t < LOGIN_WINDOW_S]
-        for s in list(self.fails):
-            kept = [t for t in self.fails[s] if now - t < LOGIN_WINDOW_S]
-            if kept:
-                self.fails[s] = kept
-            else:
+        this source wrong LOGIN_FAILS_FRESH times too, or from all of them past LOGIN_FAILS_CAP: refused without a look
+        at the key. A source with fewer wrong keys may still try while all of them are too many (audit 12-08: the
+        operator's right key from a new address was refused for a guess spread over many others), but not past the
+        ceiling (audit 12-09). Constant work for each request: the old failures go from the front, the asking
+        source's at once and the others' once a minute (audit 12-09: every source was walked at each request)."""
+        while self.fails_all and now - self.fails_all[0] >= LOGIN_WINDOW_S:
+            self.fails_all.popleft()
+        if now - self.swept_at >= SOURCES_SWEEP_S:
+            self.swept_at = now
+            for s in [s for s, ts in self.fails.items() if not ts or now - ts[-1] >= LOGIN_WINDOW_S]:
                 del self.fails[s]
-        mine = len(self.fails.get(source, ()))
-        return mine >= LOGIN_FAILS_MAX or (len(self.fails_all) >= LOGIN_FAILS_ALL and mine >= LOGIN_FAILS_FRESH)
+        mine = self.fails.get(source)
+        while mine and now - mine[0] >= LOGIN_WINDOW_S:
+            mine.popleft()
+        if mine is not None and not mine:
+            del self.fails[source]
+        n, total = len(mine or ()), len(self.fails_all)
+        return n >= LOGIN_FAILS_MAX or total >= LOGIN_FAILS_CAP or (total >= LOGIN_FAILS_ALL and n >= LOGIN_FAILS_FRESH)
 
     def failed(self, source: str, now: float) -> None:
-        self.fails.setdefault(source, []).append(now)
+        self.fails.setdefault(source, collections.deque()).append(now)
         self.fails_all.append(now)
         self.unreported_n += 1
         if source in self.unreported or len(self.unreported) < ALERT_SOURCES:
@@ -259,7 +291,8 @@ class WebServer:
 
     @staticmethod
     def _json(status: int, data: Any, extra: list[tuple[str, str]] | None = None) -> tuple[int, str, bytes, list[tuple[str, str]]]:
-        return status, "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False, default=str).encode(), extra or []
+        # every answer the page gets, the secrets' words blotted out (audit 12-09: an action's error, the pause's detail)
+        return status, "application/json; charset=utf-8", redact(json.dumps(data, ensure_ascii=False, default=str)).encode(), extra or []
 
     async def respond(self, method: str, target: str, headers: dict[str, str], body: bytes) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         """One request: gate() on its head, then route() with its body."""
@@ -283,6 +316,13 @@ class WebServer:
         if path == "/api/login":
             if method != "POST":
                 return (405, "text/plain", b"", []), ""
+            # another site's page cannot have its visitors' browsers guess the key (audit 12-09: a "simple" POST, no
+            # preflight, any Content-Type, timed by its answer): another site refused, and JSON only (a cross-site
+            # fetch of JSON needs a preflight, never granted)
+            if why := self.cross_site(headers):
+                return self._json(403, {"error": why}), ""
+            if headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+                return self._json(400, {"error": "json only"}), ""
             if self.locked(source, now):
                 return self._json(429, {"error": "too many attempts"}), ""
             return None, "login"
@@ -460,7 +500,13 @@ class WebServer:
                     source = who
                     self.serving[source] = self.serving.get(source, 0) + 1
                     self.opening += 1
-                    body = await asyncio.wait_for(reader.readexactly(length), LOGIN_READ_S)
+                    try:
+                        body = await asyncio.wait_for(reader.readexactly(length), LOGIN_READ_S)
+                    except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+                        # a key that never came is a wrong one: counted, refused like any (audit 12-09: 4 addresses
+                        # held every login place this way, never counted nor told)
+                        self.failed(source, time.time())
+                        raise
                     status, ctype, payload, extra = await self.route(method, parts, headers, body)
             else:   # signed in (or a login with no body): the body within REQUEST_READ_S
                 body = await asyncio.wait_for(reader.readexactly(length), REQUEST_READ_S) if length else b""
@@ -1623,7 +1669,8 @@ async function act(action, question, extra) {
   finally { busy.delete(key); tick(false); }
 }
 $("pauseBtn").onclick = () => act("pause", "暂停新挂，并撤掉本程序的全部挂单？");
-$("resumeBtn").onclick = () => act("resume", "恢复挂单？");
+// the pause shown when it was clicked: one made while the question was open (a 🛑, the guard's) is not lifted by it
+$("resumeBtn").onclick = () => act("resume", "恢复挂单？", {mark: (state.report && state.report.pause_mark) || ""});
 $("emergencyBtn").onclick = () => act("emergency", "紧急停止：暂停，并马上撤掉本程序的全部挂单（PREOPEN_KEY_EXCLUSIVE=on 时一次撤光这个 API Key 的全部挂单）？");
 $("rebindBtn").onclick = () => act("rebind", "确定把账本改绑到当前账户吗？旧账户的记录不再接管（它们的挂单请先到 Polymarket 撤掉，否则到期才失效），程序会重启。");
 window.addEventListener("hashchange", () => go((location.hash || "").slice(1)));

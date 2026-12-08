@@ -365,7 +365,7 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await s.respond("GET", "/api/status", {**a, "authorization": f"Bearer guess{i}"}, b""))[0], 401)
             right = {**a, "authorization": "Bearer correct-horse-battery"}
             self.assertEqual((await s.respond("GET", "/api/status", right, b""))[0], 429)    # that source: locked
-            self.assertEqual((await s.respond("POST", "/api/login", a, b'{"key": "correct-horse-battery"}'))[0], 429)
+            self.assertEqual((await s.respond("POST", "/api/login", {**a, "content-type": "application/json"}, b'{"key": "correct-horse-battery"}'))[0], 429)
             ok = {**b, "authorization": "Bearer correct-horse-battery"}
             self.assertEqual((await s.respond("GET", "/api/status", ok, b""))[0], 200)       # another one: not
         self.assertEqual(list(s.fails), ["1.1.1.1"])                # the proxy's last word, not the client's

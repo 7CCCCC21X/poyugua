@@ -111,6 +111,31 @@ NEG_RISK_EXCHANGE = "0xe2222d279d744050d28e00520010520000310F59"
 V2_EXCHANGE = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
 
 
+def batches(signed: list[tuple["OrderSpec", Any, str]]) -> list[list[tuple["OrderSpec", Any, str]]]:
+    """Signed orders cut into requests of BATCH at most, a record's orders (a level's up and down, one quote key) never
+    apart. Cut by the record, not by the position (audit 12-09: 14 to a request kept the pairs together only while
+    every side was signed; one side that could not be signed shifted every pair after it across the cut)."""
+    out: list[list[tuple[OrderSpec, Any, str]]] = []
+    units: list[tuple[str, list[tuple[OrderSpec, Any, str]]]] = []
+    for item in signed:
+        key = item[0].ref.rpartition("/")[0] or item[0].ref
+        if units and units[-1][0] == key:
+            units[-1][1].append(item)
+        else:
+            units.append((key, [item]))
+    batch: list[tuple[OrderSpec, Any, str]] = []
+    for _, unit in units:
+        for i in range(0, len(unit), BATCH):   # a record has two orders: more than a request takes is cut all the same
+            part = unit[i:i + BATCH]
+            if batch and len(batch) + len(part) > BATCH:
+                out.append(batch)
+                batch = []
+            batch.extend(part)
+    if batch:
+        out.append(batch)
+    return out
+
+
 @dataclass
 class OrderSpec:
     ref: str            # the caller's handle: <quote key>/<side>
@@ -702,15 +727,13 @@ class LiveExchange:
         return out
 
     async def _post(self, signed: list[tuple[OrderSpec, Any, str]], epoch: int | None = None) -> dict[str, Placed]:
-        """POST signed orders in batches of 15 and read each answer. More than 15 (one window of 8 levels): 14 to a
-        batch, so that a level's two orders (up, down: placed in pairs) never go in different requests, one sent and
-        one refused (audit 12-07). Nothing is sent after a drop_unsent since `epoch`, nor once sending stopped."""
+        """POST signed orders in batches of 15 and read each answer. A level's two orders (up, down: one record) never
+        go in different requests, one sent and one refused (audit 12-07). Nothing is sent after a drop_unsent since
+        `epoch`, nor once sending stopped."""
         from polymarket import PolymarketError, RateLimitError, RequestRejectedError
         out: dict[str, Placed] = {}
         stopped: Placed | None = None
-        step = BATCH if len(signed) <= BATCH else BATCH - BATCH % 2
-        for i in range(0, len(signed), step):
-            batch = signed[i:i + step]
+        for batch in batches(signed):
             if stopped is not None:  # an earlier batch was refused before processing: the rest is not sent
                 for spec, o, h in batch:
                     out[spec.ref] = Placed(spec.ref, "not_sent", code=stopped.code, message="前一批被拒，没发", hash=h,

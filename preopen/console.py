@@ -290,6 +290,11 @@ class Console:
         it, checked and saved together: no new order within 60 s more than it, and the orders' own expiry close behind
         it (as far behind as it is now, 1 to 5 s, where the rules allow), so an order whose cancel fails still dies soon
         after. A changed expiry re-places the resting orders (about a minute)."""
+        if market:   # as written (btc15m, BTC 15分): its key, the times it trades by read under it (audit 12-09: the
+            key = mk.parse_market(market)   # global ones were read for a spelling, and saved over the market's own)
+            if not key:
+                return False, f"没有这个市场：{market}"
+            market = key
         s = self.engine.ms(market) if market else self.engine.s
         entry = max(s.entry_s, seconds + 60)
         gap = min(max(s.cancel_s - s.expiry_s, config.CANCEL_GAP_MIN_S), 5)   # 12-08: a 1 s gap chosen is kept
@@ -311,6 +316,15 @@ class Console:
         return True, f"✅ {whose}已改成开场前 {journal.secs_label(seconds)}撤单" + (f"；{'；'.join(notes)}" if notes else "") + "。立即生效"
 
     # ------------------------------------------------------------------ writes
+    def trial_settings(self, values: dict[str, str], mode_changed: bool = False) -> config.Settings:
+        """The settings a change would give: the environment, the page's values and the change, in the mode this
+        process trades in unless the change is to LIVE itself (or puts every value back). Audit 12-09: a start held
+        live for the live orders a paper setting left had its changes checked in paper mode: a market's price made the
+        live engine "paper" (its orders still real, LIVE=off then a change of nothing), and a risk limit switched it to
+        paper unasked, withdrawing every order and restarting."""
+        pin = {} if mode_changed else {"LIVE": "on" if self.engine.s.live else "off"}
+        return config.from_env({**self.env, **values, **pin})
+
     def notify(self, text: str) -> None:
         LOG.info(text)
         if self.notify_cb:
@@ -355,7 +369,7 @@ class Console:
             what = f"{name}={value or '（空）'}"
             trial[name] = value
         try:
-            new = config.from_env({**self.env, **trial})
+            new = self.trial_settings(trial, bool(body.get("reset_all")) or str(body.get("reset") or body.get("name") or "") == "LIVE")
         except ConfigError as error:
             return False, f"没保存：{error}"
         old = self.engine.s
@@ -430,7 +444,7 @@ class Console:
             return False, "这些设置不能这样改"
         trial = {**self.overrides, **{k: str(v) for k, v in values.items()}}
         try:
-            new = config.from_env({**self.env, **trial})
+            new = self.trial_settings(trial)   # never a mode switch: LIVE is not among the values (audit 12-09)
         except ConfigError as error:
             return False, f"没保存：{error}"
         old = self.engine.s
@@ -515,8 +529,17 @@ class Console:
         if name == "pause":
             return f"已暂停：{e.pause('网页上点了 ⏸ 暂停')} 场在撤单，不再新挂"
         if name == "resume":
+            # the pause the page showed when ▶️ was clicked: one made since (a 🛑 from elsewhere, the guard's pause for
+            # orders cancelled elsewhere) is not lifted by it, as on Telegram (audit 12-09: the page's named none)
+            mark = str(body.get("mark") or "")
             async with e.ops:   # after a 🛑 in progress, never in its middle (audit 12-08)
+                if not e.paused:
+                    return "现在没暂停，不用恢复"
+                if mark != e.pause_mark():
+                    raise ValueError(f"没恢复：点了之后又暂停过（{e.pause_text()}），刷新后再决定" if mark
+                                     else "没恢复：页面是旧的，刷新后再点 ▶️")
                 e.resume()
+            self.notify("▶️ 网页上恢复了挂单")
             return "已恢复挂单"
         if name == "emergency":
             return await e.emergency()

@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from typing import Any, Iterable
 
 from . import markets as mk
+from .redact import clip
 
 # code -> (what it means, why it happens, what the bot does / what to do)
 EXPLAIN: dict[str, tuple[str, str, str]] = {
@@ -183,7 +184,7 @@ def text(log: Iterable[dict], now: float, hours: float = 24, rate: dict | None =
     for i, g in enumerate(groups):
         coins = "、".join(f"{c} {n}" for c, n in g["coins"])
         lines += [f"{NUMBERS[i] if i < len(NUMBERS) else '•'} {g['title']} × {g['count']}（最近 {g['last_text']}；{coins}）",
-                  f"  交易所原话：{g['words'][:160]}"]
+                  f"  交易所原话：{clip(g['words'], 160)}"]
         if g["evidence"]:
             lines.append(f"  证据：{g['evidence']}")
         lines += [f"  为什么：{g['why']}", f"  机器人：{g['action']}"]

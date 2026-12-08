@@ -20,6 +20,7 @@ from decimal import Decimal as D
 from typing import Any, Callable, Iterable, Iterator
 
 from . import markets as mk
+from .redact import redact
 
 PHASES = {"active": "挂着", "closing": "撤单中", "closed": "已撤，待结算", "settled": "已结束"}
 STATES = {"open": "挂着", "placing": "发送中", "unknown": "状态不明", "gone": "已撤/核对中", "final": "已结束", "rejected": "被拒",
@@ -1492,7 +1493,7 @@ def to_csv(rows: list[list[Any]]) -> str:
     w = csv.writer(out)
     for row in rows:
         w.writerow(["" if v is None else int(v) if isinstance(v, float) and v.is_integer() else v for v in row])
-    return "\ufeff" + out.getvalue()
+    return "\ufeff" + redact(out.getvalue())   # the exchange's words in it: no secret quoted (audit 12-09)
 
 
 def newest_first(records: Iterable[dict]) -> Iterator[dict]:

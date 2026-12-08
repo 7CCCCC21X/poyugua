@@ -126,6 +126,7 @@ class Bare503Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(x.book), 2)
         await e.cancel_pass()
         self.assertEqual(x.book, {})           # ...yet nothing it signed is left on the book
+        await e.ghost_reader                   # its read, in a task of its own (12-09: off the cancel loop)
         self.assertTrue(any("其实挂上了" in text for _, text in e.errors))
 
 

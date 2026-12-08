@@ -12,6 +12,8 @@ from decimal import Decimal
 from typing import Any, Sequence
 from xml.sax.saxutils import escape
 
+from .redact import redact
+
 MAX_ROWS = 1_048_576
 MAX_TEXT = 32_767
 ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")   # not allowed in XML 1.0
@@ -62,7 +64,7 @@ def _cell(ref: str, value: Any, style: int) -> str:
         return f'<c r="{ref}"{s}><v>{number}</v></c>'
     if isinstance(value, bool):
         value = "是" if value else "否"
-    text = ILLEGAL.sub("", str(value))[:MAX_TEXT]
+    text = ILLEGAL.sub("", redact(str(value)))[:MAX_TEXT]   # no secret an error quoted (audit 12-09)
     return f'<c r="{ref}"{s} t="inlineStr"><is><t xml:space="preserve">{escape(text)}</t></is></c>'
 
 

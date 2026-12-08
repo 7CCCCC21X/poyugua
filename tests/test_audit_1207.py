@@ -59,7 +59,7 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_1_the_login_cookie_signs_in_and_a_wrong_key_gets_none(self):
         s = web.WebServer(0, App(), web_key="correct-horse-battery", session_secret=b"k" * 32)
-        h = {"x-forwarded-for": "3.3.3.3"}
+        h = {"x-forwarded-for": "3.3.3.3", "content-type": "application/json"}
 
         async def no_wait(_):
             return None
@@ -90,7 +90,7 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
             s.failed(f"10.0.0.{i}", now)
         self.assertEqual(len(s.fails), 50)
         self.assertFalse(s.locked("9.9.9.9", now + web.LOGIN_WINDOW_S + 1))
-        self.assertEqual((s.fails, s.fails_all), ({}, []))   # was: only the asking source's were pruned
+        self.assertEqual((s.fails, list(s.fails_all)), ({}, []))   # was: only the asking source's were pruned
 
     async def test_2_one_source_cannot_take_every_connection(self):
         s = web.WebServer(0, App(), web_key="k" * 20, host="127.0.0.1")
@@ -100,7 +100,7 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
         try:
             for _ in range(web.SOURCE_CONNECTIONS_MAX):   # each sends its head and holds its body back
                 r, w = await asyncio.open_connection("127.0.0.1", port)
-                w.write(b"POST /api/login HTTP/1.1\r\nX-Forwarded-For: 7.7.7.7\r\nContent-Length: 10\r\n\r\n")
+                w.write(b"POST /api/login HTTP/1.1\r\nX-Forwarded-For: 7.7.7.7\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n")
                 await w.drain()
                 held.append((r, w))
             for _ in range(50):
@@ -108,7 +108,7 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
                     break
                 await asyncio.sleep(0.01)
             r, w = await asyncio.open_connection("127.0.0.1", port)
-            w.write(b"POST /api/login HTTP/1.1\r\nX-Forwarded-For: 7.7.7.7\r\nContent-Length: 10\r\n\r\n")
+            w.write(b"POST /api/login HTTP/1.1\r\nX-Forwarded-For: 7.7.7.7\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n")
             await w.drain()
             self.assertEqual((await r.read()).split(b"\r\n", 1)[0], b"HTTP/1.1 429 Too Many Requests")
             w.close()

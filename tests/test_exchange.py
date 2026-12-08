@@ -54,6 +54,12 @@ def specs(n: int) -> list[OrderSpec]:
                       expiration=1794624330) for i in range(n)]
 
 
+def pairs(n: int) -> list[OrderSpec]:
+    """As the engine makes them: a level's up and down, one record (q<level>/up, q<level>/down)."""
+    return [OrderSpec(ref=f"q{i // 2}/{'up' if i % 2 == 0 else 'down'}", asset=str(10**70 + i), price=D("0.49"),
+                      size=D("10"), expiration=1794624330) for i in range(n)]
+
+
 def live() -> tuple[LiveExchange, FakeClient]:
     x = LiveExchange(settings(), order_bucket=Bucket(1000, 1000), cancel_bucket=Bucket(1000, 1000))
     client = FakeClient()
@@ -94,7 +100,7 @@ class LiveExchangeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([len(b) for b in c.posted], [15])
         x, c = live()   # more than 15: 14 to a batch, a level's two orders (placed in pairs) never apart (audit 12-07)
         c.answers = [[accepted(f"0x{i:064x}") for i in range(14)], [accepted(f"0x{i:064x}") for i in range(14, 16)]]
-        out = await x.place(specs(16))
+        out = await x.place(pairs(16))
         self.assertEqual([len(b) for b in c.posted], [14, 2])
         self.assertTrue(all(r.status == "open" for r in out))
 
@@ -122,7 +128,7 @@ class LiveExchangeTest(unittest.IsolatedAsyncioTestCase):
     async def test_bad_request_rejects_and_server_error_is_unknown(self):
         x, c = live()
         c.answers = [RequestRejectedError("bad", status=400), RequestRejectedError("oops", status=502)]
-        out = await x.place(specs(16))
+        out = await x.place(pairs(16))
         self.assertEqual({r.status for r in out[:14]}, {"rejected"})
         self.assertEqual({r.status for r in out[14:]}, {"unknown"})
 

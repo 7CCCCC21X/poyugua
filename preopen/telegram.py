@@ -11,6 +11,7 @@ in TELEGRAM_ADMIN_IDS (by default the private chat's own user): in a group, a me
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import time
 from dataclasses import dataclass, field
@@ -18,7 +19,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from .redact import redact
+from .redact import clip, redact
 
 LOG = logging.getLogger(__name__)
 API = "https://api.telegram.org"
@@ -49,6 +50,7 @@ CONFIRM_TTL_S = 60        # a resume confirmed (tapped, or /resume! typed) later
 REPORT_BUTTONS = ("set_", "chk_", "exp_", "rev_", "day_")   # buttons under a report: the report stays, the answer comes after it
 CANCEL = "cancel"
 UPDATES_AT_ONCE = 4       # commands and taps handled at once: a slow one (an export, a withdrawal) does not hold the others
+UPDATES_WAITING = 50      # ...the others waiting their turn, in order; past that one is answered busy (never waited for)
 PRIORITY = {"/pause", "/resume", "/status", "/preopen", "/" + CONFIRM_PAUSE, "/" + CONFIRM_RESUME}   # ...and these
                           # (and their confirmations, 取消 too) are not held by slow ones at all: they take no turn
                           # (audit 12-08: four slow taps held ⏸ back, and a resume confirmation queued behind them)
@@ -115,7 +117,7 @@ class Telegram:
         try:
             self.outbox.put_nowait((redact(text)[:MAX_LEN], markup, None))   # a secret an error quotes never goes out
         except asyncio.QueueFull:
-            LOG.warning("Telegram 发件队列满，丢弃：%s", text[:80])
+            LOG.warning("Telegram 发件队列满，丢弃：%s", clip(text, 80))
 
     def send_file(self, name: str, data: bytes, caption: str = "") -> None:
         """Queue a file (a document: up to 50 MB through the Bot API), sent in turn after the messages before it."""
@@ -137,6 +139,9 @@ class Telegram:
         return text.replace(self.token, "<TELEGRAM_BOT_TOKEN>") if self.token else text
 
     async def _post(self, method: str, **payload: Any) -> Any:
+        for field in ("text", "caption"):   # whatever is said, a tap's answer too (audit 12-09: only send() blotted out)
+            if isinstance(payload.get(field), str):
+                payload[field] = redact(payload[field])
         r = await self.http.post(f"{API}/bot{self.token}/{method}", json=payload)
         data = r.json()
         if not data.get("ok"):
@@ -189,7 +194,8 @@ class Telegram:
         parts = text.split()
         cmd = parts[0].split("@")[0].lower()
         age = time.time() - float(msg.get("date") or 0)
-        if cmd == "/" + CONFIRM_RESUME and age > CONFIRM_TTL_S:   # typed long ago (the bot was down, a restart): not now
+        if cmd.startswith("/" + CONFIRM_RESUME) and age > CONFIRM_TTL_S:   # typed long ago (the bot was down, a restart):
+            # not now; with a pause's mark typed too (audit 12-09: only the bare /resume! was held to the time)
             self.send(f"没恢复：这条 /{CONFIRM_RESUME} 是 {age / 60:.0f} 分钟前发的，过期了。要恢复请重新发 /resume",
                       markup=self.keyboard())
             return
@@ -268,6 +274,7 @@ class Telegram:
                 except Exception as error:
                     LOG.exception("按钮 %s 出错", data)
                     result = f"操作出错：{error}"
+        result = redact(result)   # before it is cut: a secret cut in two is not blotted out (audit 12-09)
         try:
             if not answered:
                 await self._post("answerCallbackQuery", callback_query_id=cb.get("id"), text=result[:190])
@@ -283,10 +290,26 @@ class Telegram:
             LOG.warning("Telegram 按钮应答失败：%s", self.scrub(error))
 
     async def commands(self, handle: Handler) -> None:
-        """Updates read in order and handled side by side, UPDATES_AT_ONCE at most (audit 12-07: one at a time, a slow
-        export or withdrawal held every command after it back, ⏸ and 🛑 too)."""
-        slots = asyncio.Semaphore(UPDATES_AT_ONCE)
+        """Updates read in order and handled side by side: an urgent one (urgent()) at once, the others UPDATES_AT_ONCE
+        at a time and the rest waiting their turn in order (UPDATES_WAITING; past that, answered busy). The reader
+        never waits for a turn (audit 12-09: it waited for a free place before it read on, so four slow reports and
+        one message more, anyone's, held ⏸ and its confirmation back until a report was done; audit 12-07: one at a
+        time, a slow export held every command after it back)."""
         running: set[asyncio.Task] = set()
+        waiting: collections.deque[dict] = collections.deque()
+        busy = 0
+
+        def start(u: dict, counted: bool) -> None:
+            task = asyncio.create_task(self.on_update(u, handle, done if counted else None))
+            running.add(task)
+            task.add_done_callback(running.discard)
+
+        def done() -> None:   # a turn ended: the next waiting one takes it
+            nonlocal busy
+            if waiting:
+                start(waiting.popleft(), True)
+            else:
+                busy -= 1
         while True:
             try:
                 updates = await self._post("getUpdates", offset=self.offset, timeout=30,
@@ -297,14 +320,33 @@ class Telegram:
                 continue
             for u in updates or []:
                 self.offset = max(self.offset, int(u.get("update_id", 0)) + 1)
-                if not (u.get("callback_query") or u.get("message")):
+                msg = u.get("message")
+                if not (u.get("callback_query") or msg):
                     continue
-                turn = not self.urgent(u)
-                if turn:
-                    await slots.acquire()
-                task = asyncio.create_task(self.on_update(u, handle, slots if turn else None))
-                running.add(task)
-                task.add_done_callback(running.discard)
+                if msg and not self.allowed(msg.get("chat"), msg.get("from")):
+                    continue   # not the admin's: nothing to do, no turn taken
+                if self.urgent(u):
+                    start(u, False)
+                elif busy < UPDATES_AT_ONCE:
+                    busy += 1
+                    start(u, True)
+                elif len(waiting) < UPDATES_WAITING:
+                    waiting.append(u)
+                else:
+                    task = asyncio.create_task(self.too_busy(u))
+                    running.add(task)
+                    task.add_done_callback(running.discard)
+
+    async def too_busy(self, u: dict) -> None:
+        """An update past UPDATES_WAITING: said busy, not handled."""
+        try:
+            cb = u.get("callback_query")
+            if cb:
+                await self._post("answerCallbackQuery", callback_query_id=cb.get("id"), text="前面的请求还在处理，稍后再点")
+            else:
+                self.send("前面的请求还在处理，这条没执行，稍后再发")
+        except Exception as error:
+            LOG.warning("Telegram 应答失败：%s", self.scrub(error))
 
     def urgent(self, u: dict) -> bool:
         """An admin's pause, resume or status, or a confirmation (取消 too): handled at once, never after slow ones."""
@@ -318,9 +360,12 @@ class Telegram:
             return False
         text = str(msg.get("text") or "").strip()
         words = BUTTONS.get(text, text).split()
-        return bool(words) and words[0].split("@")[0].lower() in PRIORITY
+        if not words:
+            return False
+        cmd = words[0].split("@")[0].lower()
+        return cmd in PRIORITY or cmd.startswith("/" + CONFIRM_RESUME)   # with the pause's mark typed too (12-09)
 
-    async def on_update(self, u: dict, handle: Handler, slots: asyncio.Semaphore | None) -> None:
+    async def on_update(self, u: dict, handle: Handler, done: Callable[[], None] | None = None) -> None:
         try:
             if u.get("callback_query"):
                 await self.on_callback(u["callback_query"], handle)
@@ -329,8 +374,8 @@ class Telegram:
         except Exception:
             LOG.exception("Telegram 处理消息出错")
         finally:
-            if slots is not None:
-                slots.release()
+            if done is not None:
+                done()
 
     async def run(self, handle: Handler) -> None:
         await self.setup()

@@ -46,6 +46,10 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
                          "查单一直出错的过了到期按成交记录结束；迟到的单答复里没提到的算处理完、过了到期不再追；一个字节没发出的单不按哈希追撤；"
                          "单张超时只让它那一场等；设置有问题时两个模式都暂停启动，模拟盘启动时实盘账本还有挂单就先按实盘暂停撤掉。"
                          "深档最多再 19 档（可写 48-40x20）；到点撤单先撤第一档，有第一档的单先发；撤单最少比到期早 1 秒"),
+    ("2026-12-09 01:55", "按 12-09 安全复查修复：挂单列表连续两次没有的单才算离开盘口（以前一次就算，到点可能不撤）；"
+                         "判为没发出的单在后台读成交记录，不再拖慢到点撤单；启动时撤单先跑起来，不等第一次读完账户；"
+                         "一场超过 15 张单时按档切批，同一档的涨跌一定在同一个请求里；为撤留下的真实挂单按实盘启动时，"
+                         "网页和 Telegram 上改设置不再把它当成模拟盘或切到模拟盘"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration
@@ -306,6 +310,8 @@ def parse_market_settings(raw: str | None) -> dict[str, dict[str, str]]:
         data = json.loads(raw)
     except ValueError as error:
         raise ConfigError(f"PREOPEN_MARKET_SETTINGS 不是 JSON：{error}") from None
+    except RecursionError:   # nested past the parser's depth: a refusal too, not an exit (audit 12-09)
+        raise ConfigError("PREOPEN_MARKET_SETTINGS 套得太深，不是 {市场: {变量: 值}}") from None
     if not isinstance(data, dict):
         raise ConfigError("PREOPEN_MARKET_SETTINGS 要是 {市场: {变量: 值}}")
     out: dict[str, dict[str, str]] = {}
@@ -362,6 +368,8 @@ def parse_open_delay(raw: str | None) -> float | None:
 
 
 LEVEL_PART = re.compile(r"(\d+(?:\.\d+)?)(?:[-~～](\d+(?:\.\d+)?))?[x×*](\d+(?:\.\d+)?)")
+LEVELS_MAX_CHARS = 1000   # PREOPEN_LEVELS as written: 19 deeper levels take far fewer (audit 12-09: no cap, and a long run of
+                          # spaces took quadratic time at every parse, the trading loop waiting)
 
 
 def level_parts(raw: str | None) -> list[tuple[D, D, str]]:
@@ -369,7 +377,10 @@ def level_parts(raw: str | None) -> list[tuple[D, D, str]]:
     is 价格x份数 (48x20) or a run of levels 1¢ apart, each the same shares (48-40x20: 48¢ down to 40¢, nine levels);
     parts are separated by commas (or ，、; or spaces)."""
     out: list[tuple[D, D, str]] = []
-    text = re.sub(r"\s*([-~～x×*])\s*", r"\1", (raw or "").strip().lower())   # 48 - 40 x 20 as 48-40x20
+    text = (raw or "").strip().lower()
+    if len(text) > LEVELS_MAX_CHARS:
+        raise ConfigError(f"PREOPEN_LEVELS 太长（{len(text)} 个字符，最多 {LEVELS_MAX_CHARS}）")
+    text = re.sub(r" ?([-~～x×*]) ?", r"\1", re.sub(r"\s+", " ", text))   # 48 - 40 x 20 as 48-40x20, in linear time
     for part in re.split(r"[,，、;；\s]+", text):
         if not part:
             continue
@@ -416,9 +427,20 @@ def levels_value(levels: tuple[Level, ...] | list[Level]) -> str:
 
 def same_value(name: str, a: str, b: str) -> bool:
     """Two values of a setting as written, the same setting: PREOPEN_LEVELS the same levels however written (48-46x20,
-    48x20,47x20,46x20), so a change of how it is shown is not taken for a change of the setting."""
+    48x20,47x20,46x20), so a change of how it is shown is not taken for a change of the setting; PREOPEN_MARKET_SETTINGS
+    the same markets with the same values, each compared so (audit 12-09: compared as text, a market's own levels
+    saved as the page shows them were a change, and the review's 上次更新起 began there)."""
     if a == b:
         return True
+    if name == "PREOPEN_MARKET_SETTINGS":
+        try:
+            x, y = json.loads(a or "{}"), json.loads(b or "{}")
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(x, dict) or not isinstance(y, dict) or x.keys() != y.keys():
+            return False
+        return all(isinstance(x[m], dict) and isinstance(y[m], dict) and x[m].keys() == y[m].keys()
+                   and all(same_value(k, str(x[m][k]), str(y[m][k])) for k in x[m]) for m in x)
     if name != "PREOPEN_LEVELS":
         return False
     try:
@@ -780,7 +802,7 @@ def without_market(env: dict[str, str], overrides: dict[str, str], why: str) \
         return None
     try:
         markets = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(markets, dict):
         return None

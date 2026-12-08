@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import json
 import logging
 import os
 import signal
 import socket
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -33,7 +35,7 @@ from preopen.exchange import LiveExchange, PaperExchange
 from preopen.gamma import PublicApi
 from preopen.ledger import MAY_REST, Ledger
 from preopen.probe import probe
-from preopen.redact import redact, register
+from preopen.redact import clip, redact, register
 from preopen.telegram import CONFIRM_PAUSE, CONFIRM_RESUME, CONFIRM_TTL_S, HELP, Reply, Telegram, confirm_markup, web_markup
 from preopen.console import Console
 from preopen.web import WebServer
@@ -75,6 +77,9 @@ def setup_logging(level: str, secrets: list[str] | None = None) -> None:
                                                exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
 
 
+WEB_SECRET_MAX_BYTES = 256   # the sessions' signing secret as kept (64 hex digits): more is not read
+
+
 def web_secret_path(db_path: str) -> Path:
     p = Path(db_path or "data/preopen.sqlite3")
     return p.with_name(p.stem + ".web.key")
@@ -90,8 +95,13 @@ def web_secret(db_path: str, ledger: Ledger | None = None) -> bytes:
     path = web_secret_path(db_path) if db_path != ":memory:" else None
     secret = b""
     if path is not None:
-        try:
-            secret = bytes.fromhex(path.read_text(encoding="ascii").strip())
+        try:   # a regular file's first bytes, never waited on (audit 12-09: a FIFO there held the start, any size was read)
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                raw = os.read(fd, WEB_SECRET_MAX_BYTES) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+            finally:
+                os.close(fd)
+            secret = bytes.fromhex(raw.decode("ascii").strip())
         except (OSError, ValueError):
             secret = b""
     if len(secret) >= 32:
@@ -108,7 +118,9 @@ def web_secret(db_path: str, ledger: Ledger | None = None) -> bytes:
     tmp = path.with_name(path.name + ".tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with contextlib.suppress(FileNotFoundError):   # whatever is in the way (a FIFO would hold the open)
+            tmp.unlink()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "w", encoding="ascii") as f:
             f.write(secret.hex())
             f.flush()
@@ -404,7 +416,7 @@ async def deposits(engine: Engine, args: list[str]) -> Reply:
     try:
         rows = await engine.x.account_transfers(lo if lo != float("-inf") else None, hi if hi != float("inf") else None)
     except Exception as error:
-        return Reply(f"读充值记录失败：{str(error)[:200]}，稍后再试")
+        return Reply(f"读充值记录失败：{clip(error, 200)}，稍后再试")
     label = label or "全部"
     if not rows:
         return Reply(f"💰 {label}没有充值或提现记录。\n{TRANSFERS_NOTE}")
@@ -446,7 +458,7 @@ async def export_trades(engine: Engine, args: list[str]) -> Reply:
     try:
         rows = await engine.x.account_trades(after, before)
     except Exception as error:
-        return Reply(f"读交易所的成交记录失败：{str(error)[:200]}，稍后再试")
+        return Reply(f"读交易所的成交记录失败：{clip(error, 200)}，稍后再试")
     parts, n, cut = xls.jsonl_gz(rows)
     files = xls.named(parts, xls.file_name(label or "全部", now, "交易所成交", "jsonl.gz"))
     statuses = collections.Counter(str(r.get("status") or "?") for r in rows)
@@ -545,15 +557,16 @@ HOLD_WHY = "网页保存的设置文件坏了"
 
 
 def hold_elsewhere(settings: config.Settings, note: dict[str, Any]) -> None:
-    """The start's pause kept in the other mode's ledger too, when it has one: a start in that mode (the page's LIVE
-    restored first, a mode the next deploy brings) starts paused as well (audit 12-08: the hold was in the paper
-    ledger, and the live process the page's LIVE switch restarted traded at once, without the limits not yet set
-    again). A ledger that cannot be written is said and passed over."""
+    """The start's pause kept in the other mode's ledger too, made for it when it has none yet: a start in that mode
+    (the page's LIVE restored first, a mode the next deploy brings) starts paused as well (audit 12-08: the hold was in
+    the paper ledger, and the live process the page's LIVE switch restarted traded at once, without the limits not yet
+    set again; audit 12-09: a live ledger not made yet, a paper bot's first switch to live, was passed over). A ledger
+    that cannot be written is said and passed over."""
     for path in {settings.db_path, replace(settings, live=False).ledger_path}:   # the live mode's, the paper mode's
-        if path == settings.ledger_path or path == ":memory:" or not Path(path).is_file():
+        if path == settings.ledger_path or path == ":memory:":
             continue
         try:
-            other = Ledger(path)
+            other = Ledger(path)   # one not there yet holds the pause alone: bound to an account at its first start
             try:
                 other.put("paused", "1")
                 other.put("pause_note", json.dumps(note, ensure_ascii=False))
@@ -731,7 +744,15 @@ def start(cmd: str, argv: list[str], env: dict[str, str], base: config.Settings)
         saved, unreadable = config.load_overrides(path), ""
     except config.OverridesUnreadable as error:
         saved, unreadable = {}, str(error)
-    settings, kept, dropped = config.effective(env, saved)
+    try:
+        settings, kept, dropped = config.effective(env, saved)
+    except config.ConfigError:
+        raise   # the environment's own values: said as they are
+    except Exception as error:   # saved values that break the reading itself: like a file not read, held and set aside
+        if not saved:            # (audit 12-09: one nested too deep ended every start, the file left as it was)
+            raise
+        saved, unreadable = {}, f"网页保存的设置读不出来（{type(error).__name__}）"
+        settings, kept, dropped = config.effective(env, saved)
     if unreadable:
         LOG.error("%s", unreadable)
     if cmd == "probe":

@@ -95,6 +95,8 @@ class WakeTest(unittest.IsolatedAsyncioTestCase):
         clock.t = start - 60
         await e.cancel_pass()
         self.assertEqual(calls[0], ("cancel", ids))                    # was: after the stray's cancel and the ghost's read
+        self.assertEqual(calls[1:], [("cancel", {"0xstray"})])         # the ghost's read: not in the pass (12-09)...
+        await e.ghost_reader                                           # ...but in a task of its own
         self.assertEqual(calls[1:], [("cancel", {"0xstray"}), ("order", "0xghost")])
 
 

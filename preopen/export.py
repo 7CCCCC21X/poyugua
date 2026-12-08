@@ -12,6 +12,7 @@ from typing import Any
 from . import config, journal, refusals
 from . import markets as mk
 from .ledger import balance_basis, balance_change
+from .redact import redact
 from .xlsx import Sheet, workbook
 
 QUOTES_KEPT = 20_000      # the 全部报价 sheet: the latest this many quotes (all of them: /export csv)
@@ -58,7 +59,7 @@ def jsonl_gz(rows: Any) -> tuple[list[bytes], int, bool]:
     buf = io.BytesIO()
     gz = gzip.GzipFile(fileobj=buf, mode="wb", mtime=0)
     for row in rows:
-        gz.write((json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+        gz.write((redact(json.dumps(row, ensure_ascii=False, separators=(",", ":"))) + "\n").encode("utf-8"))
         n += 1
         if n % RAW_FLUSH_EVERY == 0:  # the compressor keeps its output until it is flushed: the size is known only then
             gz.flush()
@@ -94,7 +95,7 @@ def raw_ledger(read: Any, span: tuple[float, float] | None, label: str, now: flo
     lo, hi = span or (float("-inf"), float("inf"))
     parts, n, cut = jsonl_gz(read(lo, hi))
     files = named(parts, file_name(label, now, "账本原始记录", "jsonl.gz"))
-    files.append((file_name(label, now, "账本附加", "json"), json.dumps(notes, ensure_ascii=False, indent=1).encode("utf-8")))
+    files.append((file_name(label, now, "账本附加", "json"), redact(json.dumps(notes, ensure_ascii=False, indent=1)).encode("utf-8")))
     return files, n, cut
 
 

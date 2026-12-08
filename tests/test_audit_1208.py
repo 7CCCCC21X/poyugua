@@ -681,21 +681,21 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
         """200 wrong keys from 10 addresses, 20 each: c496537 then refused every login and Bearer, the operator's
         right key from a new address too, for 10 minutes and as long as one more came every 3 s."""
         s = web.WebServer(0, WebApp(), web_key=WEB_KEY, session_secret=b"k" * 32)
-        await asyncio.gather(*(s.respond("POST", "/api/login", {"x-forwarded-for": f"203.0.113.{i}"}, b'{"key":"guess"}')
+        await asyncio.gather(*(s.respond("POST", "/api/login", {"x-forwarded-for": f"203.0.113.{i}", "content-type": "application/json"}, b'{"key":"guess"}')
                                for i in range(10) for _ in range(20)))
         self.assertEqual(len(s.fails_all), web.LOGIN_FAILS_ALL)
-        new = {"x-forwarded-for": "192.0.2.55"}
+        new = {"x-forwarded-for": "192.0.2.55", "content-type": "application/json"}
         status, _, _, extra = await s.respond("POST", "/api/login", new, json.dumps({"key": WEB_KEY}).encode())
         self.assertEqual(status, 200)                                     # was 429
         self.assertTrue(dict(extra)["Set-Cookie"].startswith(web.COOKIE + "="))
         status, *_ = await s.respond("POST", "/api/action", {**new, "authorization": "Bearer " + WEB_KEY,
                                                              "content-type": "application/json"}, b'{"action":"pause"}')
         self.assertEqual(status, 200)                                     # was 429
-        status, *_ = await s.respond("POST", "/api/login", {"x-forwarded-for": "203.0.113.1"}, json.dumps({"key": WEB_KEY}).encode())
+        status, *_ = await s.respond("POST", "/api/login", {"x-forwarded-for": "203.0.113.1", "content-type": "application/json"}, json.dumps({"key": WEB_KEY}).encode())
         self.assertEqual(status, 429)                                     # a guessing address stays refused
         for _ in range(web.LOGIN_FAILS_FRESH):                            # ...and a new one after a few wrong keys
-            await s.respond("POST", "/api/login", {"x-forwarded-for": "198.51.100.9"}, b'{"key":"guess"}')
-        status, *_ = await s.respond("POST", "/api/login", {"x-forwarded-for": "198.51.100.9"}, json.dumps({"key": WEB_KEY}).encode())
+            await s.respond("POST", "/api/login", {"x-forwarded-for": "198.51.100.9", "content-type": "application/json"}, b'{"key":"guess"}')
+        status, *_ = await s.respond("POST", "/api/login", {"x-forwarded-for": "198.51.100.9", "content-type": "application/json"}, json.dumps({"key": WEB_KEY}).encode())
         self.assertEqual(status, 429)
 
     async def test_bodies_that_never_come_hold_no_slot_from_the_signed_in(self):
@@ -741,7 +741,7 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
         try:
             with mock.patch.object(web, "LOGIN_READ_S", 0.2):
                 began = time.monotonic()
-                line = await raw(port, b"POST /api/login HTTP/1.1\r\nContent-Length: 50\r\n\r\n")
+                line = await raw(port, b"POST /api/login HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n")
             self.assertEqual(line, b"HTTP/1.1 400 Bad Request")
             self.assertLess(time.monotonic() - began, 2.0)                # was 15 s
         finally:
@@ -752,9 +752,9 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
         parser its depth): a 500 and a traceback each, never counted as a wrong key nor slowed."""
         s = web.WebServer(0, WebApp(), web_key=WEB_KEY, bot_token="1:x", admin_id="5", session_secret=b"k" * 32)
         now = int(time.time())
-        cases = [("POST", "/api/login", {}, '{"key": "été"}'.encode()),
-                 ("POST", "/api/login", {}, b"[" * 15000),
-                 ("POST", "/api/login", {}, b'{"key": "\\ud800"}'),
+        cases = [("POST", "/api/login", {"content-type": "application/json"}, '{"key": "été"}'.encode()),
+                 ("POST", "/api/login", {"content-type": "application/json"}, b"[" * 15000),
+                 ("POST", "/api/login", {"content-type": "application/json"}, b'{"key": "\\ud800"}'),
                  ("GET", "/api/status", {"authorization": "Bearer \xe9\xe9\xe9"}, b""),
                  ("GET", "/api/status", {"cookie": f"{web.COOKIE}={now}.\xe9"}, b""),
                  ("GET", "/api/status", {"x-telegram-init-data": "auth_date=1&hash=%C3%A9"}, b"")]
@@ -801,7 +801,7 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
         another site of the same domain can send "text/plain; x=application/json" without asking first)."""
         app = WebApp()
         s = web.WebServer(0, app, web_key=WEB_KEY, session_secret=b"k" * 32)
-        *_, extra = await s.respond("POST", "/api/login", {}, json.dumps({"key": WEB_KEY}).encode())
+        *_, extra = await s.respond("POST", "/api/login", {"content-type": "application/json"}, json.dumps({"key": WEB_KEY}).encode())
         cookie = {"cookie": dict(extra)["Set-Cookie"].split(";")[0], "host": "console.example"}
         body = b'{"action":"resume"}'
         for headers, status in (({"content-type": "text/plain; x=application/json"}, 400),
@@ -985,7 +985,7 @@ class ConsoleOpsTest(unittest.IsolatedAsyncioTestCase):
         e.cancel_pass = cancel_pass
         stop = asyncio.create_task(c.action({"action": "emergency"}))
         await asyncio.sleep(0.01)
-        resume = asyncio.create_task(c.action({"action": "resume"}))
+        resume = asyncio.create_task(c.action({"action": "resume", "mark": e.pause_mark()}))   # the stop's, as shown
         await asyncio.sleep(0.05)
         self.assertFalse(resume.done())                                   # was: resumed in the middle of the stop
         self.assertTrue(e.paused)

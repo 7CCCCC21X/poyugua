@@ -101,8 +101,8 @@ class WebServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"telegram-web-app.js", body)
         self.assertEqual((await s.respond("GET", "/health", {}, b""))[0], 200)
         self.assertEqual((await s.respond("GET", "/api/status", {}, b""))[0], 401)
-        self.assertEqual((await s.respond("POST", "/api/login", {}, b'{"key": "nope"}'))[0], 401)
-        status, _, _, extra = await s.respond("POST", "/api/login", {}, b'{"key": "correct-horse-battery"}')
+        self.assertEqual((await s.respond("POST", "/api/login", {"content-type": "application/json"}, b'{"key": "nope"}'))[0], 401)
+        status, _, _, extra = await s.respond("POST", "/api/login", {"content-type": "application/json"}, b'{"key": "correct-horse-battery"}')
         self.assertEqual(status, 200)
         cookie = dict(extra)["Set-Cookie"].split(";")[0]
         self.assertIn("HttpOnly", dict(extra)["Set-Cookie"])
@@ -156,7 +156,7 @@ class WebServerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_without_a_key_only_telegram_signs_in(self):
         s = self.server(key="")
-        self.assertEqual((await s.respond("POST", "/api/login", {}, b'{"key": ""}'))[0], 401)
+        self.assertEqual((await s.respond("POST", "/api/login", {"content-type": "application/json"}, b'{"key": ""}'))[0], 401)
         self.assertEqual((await s.respond("GET", "/api/status", {"x-telegram-init-data": init_data()}, b""))[0], 200)
 
     async def test_a_real_socket_round_trip(self):
