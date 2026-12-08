@@ -75,12 +75,13 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await other.respond("GET", "/api/status", {**h, "cookie": value}, b""))[0], 401)
 
     def test_1_the_signing_secret_is_kept_across_a_restart(self):
-        ledger = Ledger(":memory:")
-        first = main.web_secret(ledger)
-        self.assertEqual(len(first), 32)
-        self.assertEqual(main.web_secret(ledger), first)      # a deploy keeps a browser signed in
-        ledger.put("web_session_secret", "zz")                # damaged: a new one
-        self.assertNotEqual(main.web_secret(ledger), first)
+        with tempfile.TemporaryDirectory() as d:
+            db = str(Path(d) / "preopen.sqlite3")
+            first = main.web_secret(db)
+            self.assertEqual(len(first), 32)
+            self.assertEqual(main.web_secret(db), first)      # a deploy keeps a browser signed in
+            main.web_secret_path(db).write_text("zz")         # damaged: a new one
+            self.assertNotEqual(main.web_secret(db), first)
 
     def test_2_old_failures_of_every_source_go(self):
         s = web.WebServer(0, App(), web_key="correct-horse-battery")
@@ -107,9 +108,14 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
                     break
                 await asyncio.sleep(0.01)
             r, w = await asyncio.open_connection("127.0.0.1", port)
-            w.write(b"GET /health HTTP/1.1\r\nX-Forwarded-For: 7.7.7.7\r\n\r\n")
+            w.write(b"POST /api/login HTTP/1.1\r\nX-Forwarded-For: 7.7.7.7\r\nContent-Length: 10\r\n\r\n")
             await w.drain()
             self.assertEqual((await r.read()).split(b"\r\n", 1)[0], b"HTTP/1.1 429 Too Many Requests")
+            w.close()
+            r, w = await asyncio.open_connection("127.0.0.1", port)   # 12-08: what needs no body is answered at once
+            w.write(b"GET /health HTTP/1.1\r\nX-Forwarded-For: 7.7.7.7\r\n\r\n")
+            await w.drain()
+            self.assertEqual((await r.read()).split(b"\r\n", 1)[0], b"HTTP/1.1 200 OK")
             w.close()
             r, w = await asyncio.open_connection("127.0.0.1", port)
             w.write(b"GET /health HTTP/1.1\r\nX-Forwarded-For: 8.8.8.8\r\n\r\n")   # another source: served
@@ -147,8 +153,8 @@ class StartTest(unittest.TestCase):
         write(path)
         seen = {}
 
-        async def fake_run(settings, env, kept, dropped, hold=""):
-            seen.update(settings=settings, kept=kept, dropped=dropped, hold=hold)
+        async def fake_run(settings, env, kept, dropped, hold="", aside=None, why=""):
+            seen.update(settings=settings, kept=kept, dropped=dropped, hold=hold, aside=aside)
             return False
         with mock.patch.object(main, "run", fake_run), mock.patch.object(main, "setup_logging", lambda *a: None), \
                 mock.patch.dict(os.environ, {"PREOPEN_DB": db, "PREOPEN_MARKETS": "btc"}, clear=False), \
@@ -161,9 +167,8 @@ class StartTest(unittest.TestCase):
             code, path, seen = self.run_main(d, [], lambda p: p.write_text('{"env": {"PREOPEN_SHARES": "20"', encoding="utf-8"))
             self.assertEqual(code, 0)
             self.assertIn("设置文件坏了", seen["hold"])                 # run() pauses on it (below)
-            self.assertIn(".bad", seen["hold"])
-            self.assertFalse(path.exists())
-            self.assertTrue(path.with_name(path.name + ".bad").exists())
+            self.assertEqual(seen["aside"], path)                      # ...and sets it aside once paused (12-08)
+            self.assertTrue(path.exists())
         for text in ('["not", "a", "dict"]', '{"env": ["x"]}', '\xff\xfe'):
             with tempfile.TemporaryDirectory() as d:
                 path = Path(d) / "c.json"
@@ -180,9 +185,10 @@ class StartTest(unittest.TestCase):
             code, path, _ = self.run_main(d, ["status"], lambda p: p.write_text(raw, encoding="utf-8"))
             self.assertEqual(code, 0)
             self.assertEqual(path.read_text(encoding="utf-8"), raw)     # was: the 99¢ dropped and the file rewritten
-            code, path, seen = self.run_main(d, [], lambda p: None)     # the running bot, holding the lock: once
-            self.assertEqual(seen["kept"], {"PREOPEN_SHARES": "20"})
-            self.assertEqual(config.load_overrides(path), {"PREOPEN_SHARES": "20"})
+            code, path, seen = self.run_main(d, [], lambda p: None)     # the running bot: started paused on it,
+            self.assertEqual(seen["kept"], {"PREOPEN_SHARES": "20"})   # the file left as it is (12-08)
+            self.assertIn("现在用不了", seen["hold"])
+            self.assertEqual(path.read_text(encoding="utf-8"), raw)
 
     def test_5_values_that_hold_together_stay_together(self):
         """A saved LIVE=on without a key cannot start; the cancel, expiry and cutoff saved with it hold only together:
@@ -229,7 +235,7 @@ class RunHoldTest(unittest.IsolatedAsyncioTestCase):
                     mock.patch.object(main.Engine, "notes", [], create=True):
                 await main.run(s, dict(ENV), {}, [], hold="网页保存的设置文件坏了（读不了）")
             self.assertEqual((seen["paused"], seen["why"]), (True, "网页保存的设置文件坏了"))
-            self.assertTrue(any("已按环境变量启动并暂停新挂" in n for n in seen["notes"]))
+            self.assertTrue(any("已暂停新挂" in n for n in seen["notes"]))
             ledger = Ledger(s.ledger_path)
             self.assertEqual(ledger.get("paused"), "1")          # kept across a restart too
             ledger.close()
@@ -326,6 +332,9 @@ class OrdersTest(unittest.IsolatedAsyncioTestCase):
         self.no_record_of(x, up)
         await tick(e, 6)
         await tick(e, eng.FINAL_DELAY_S + 1)
+        for _ in range(eng.SHORT_READS):                  # the trades read again first: they may be behind (12-08)
+            self.assertEqual(e.ledger.rows[q["key"]]["phase"], "active")
+            await tick(e, eng.SHORT_READ_S)
         q = e.ledger.rows[q["key"]]
         self.assertEqual((q["orders"]["up"]["state"], q["orders"]["up"]["filled"]), ("final", "3"))
         self.assertIn("离开盘口、交易所查不到记录", q["reason"])        # was: left active, the down side alone
@@ -648,6 +657,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
     def tg(self):
         tg = Telegram.__new__(Telegram)
         tg.token, tg.chat_id, tg.admins, tg.offset = "1:x", "5", {"5"}, 0
+        tg.tapping = set()
         tg.posts = []
 
         async def post(method, **kw):

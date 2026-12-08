@@ -11,12 +11,16 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import json
 import logging
 import os
 import signal
 import socket
+import sqlite3
 import sys
+import threading
 import time
+from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
 from typing import Any
@@ -24,12 +28,13 @@ from typing import Any
 
 from preopen import config, export as xls, journal, refusals, region
 from preopen import markets as mk
-from preopen.engine import Engine
+from preopen.engine import EXPIRED_MARGIN_S, Engine
 from preopen.exchange import LiveExchange, PaperExchange
 from preopen.gamma import PublicApi
-from preopen.ledger import Ledger
+from preopen.ledger import MAY_REST, Ledger
 from preopen.probe import probe
-from preopen.telegram import CONFIRM_PAUSE, CONFIRM_RESUME, HELP, Reply, Telegram, confirm_markup, web_markup
+from preopen.redact import redact, register
+from preopen.telegram import CONFIRM_PAUSE, CONFIRM_RESUME, CONFIRM_TTL_S, HELP, Reply, Telegram, confirm_markup, web_markup
 from preopen.console import Console
 from preopen.web import WebServer
 
@@ -39,19 +44,15 @@ LOG = logging.getLogger("preopen")
 class Redacting(logging.Formatter):
     """Every log line with the secrets' own words blotted out, tracebacks too: a library that ever puts a key in an
     error's words (a request's URL, a header) does not write it to the logs (audit 12-07: a net under the fields kept
-    out of repr and the Telegram token scrubbed from its errors)."""
+    out of repr and the Telegram token scrubbed from its errors). The same words leave Telegram blotted out too
+    (preopen.redact), in any letters' case (audit 12-08)."""
 
     def __init__(self, fmt: str, secrets: list[str]):
         super().__init__(fmt)
-        words = {w for s in secrets if s for w in (s, s.removeprefix("0x"))}
-        self.secrets = sorted((w for w in words if len(w) >= 8), key=len, reverse=True)
+        register(*secrets)
 
     def format(self, record: logging.LogRecord) -> str:
-        text = super().format(record)
-        for word in self.secrets:
-            if word in text:
-                text = text.replace(word, "***")
-        return text
+        return redact(super().format(record))
 
 
 def secrets_of(settings: config.Settings) -> list[str]:
@@ -66,18 +67,55 @@ def setup_logging(level: str, secrets: list[str] | None = None) -> None:
         handler.setFormatter(Redacting(fmt, secrets or []))
     for noisy in ("httpx", "httpcore", "hpack", "polymarket"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    # what would reach the console another way goes through the same redacting log lines (audit 12-08: an exception
+    # out of main(), a thread's or a warning were printed by the interpreter, keys and all)
+    logging.captureWarnings(True)
+    sys.excepthook = lambda kind, value, tb: LOG.critical("未处理的异常", exc_info=(kind, value, tb))
+    threading.excepthook = lambda a: LOG.error("线程 %s 出错", getattr(a.thread, "name", "?"),
+                                               exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
 
 
-def web_secret(ledger: Ledger) -> bytes:
-    """The web sessions' signing secret (web.session_token): made once and kept in the ledger, so a restart (every
-    deploy) keeps a browser signed in; never shown or exported. Changing WEB_KEY still ends every session."""
-    try:
-        secret = bytes.fromhex(ledger.get("web_session_secret"))
-    except ValueError:
-        secret = b""
+def web_secret_path(db_path: str) -> Path:
+    p = Path(db_path or "data/preopen.sqlite3")
+    return p.with_name(p.stem + ".web.key")
+
+
+def web_secret(db_path: str, ledger: Ledger | None = None) -> bytes:
+    """The web sessions' signing secret (web.session_token): made once and kept beside the ledger in <PREOPEN_DB
+    stem>.web.key (this user's alone), one for the live and the paper mode, so a restart (every deploy) or a switch
+    keeps a browser signed in; never shown or exported. Changing WEB_KEY still ends every session. One that 12-07 kept
+    in a ledger is taken over. One that cannot be written is used for this run alone, the start going on (audit 12-08:
+    kept in each mode's ledger, a switch signed everyone out; a full disk or a damaged row ended the start before the
+    engine ran)."""
+    path = web_secret_path(db_path) if db_path != ":memory:" else None
+    secret = b""
+    if path is not None:
+        try:
+            secret = bytes.fromhex(path.read_text(encoding="ascii").strip())
+        except (OSError, ValueError):
+            secret = b""
+    if len(secret) >= 32:
+        return secret
+    if ledger is not None:
+        try:
+            secret = bytes.fromhex(str(ledger.get("web_session_secret") or ""))
+        except (ValueError, TypeError, sqlite3.Error):
+            secret = b""
     if len(secret) < 32:
         secret = os.urandom(32)
-        ledger.put("web_session_secret", secret.hex())
+    if path is None:
+        return secret
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(secret.hex())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError as error:
+        LOG.warning("网页登录的签名密钥写不进 %s（%s）：这次先用临时的，重启后要重新登录", path.name, error)
     return secret
 
 
@@ -90,9 +128,11 @@ class InstanceLocked(RuntimeError):
 
 
 def acquire_lock(ledger_path: str):
-    """One process per ledger: a second one (a second replica, a deploy overlapping the old one, a local run on the same
-    file) would quote every window twice. An exclusive lock on <ledger>.lock, held for the life of the process (the OS
-    lets it go when the process ends, however it ends). None where there is nothing to lock."""
+    """One process per PREOPEN_DB: a second one (a second replica, a deploy overlapping the old one, a local run on the
+    same file) would quote every window twice. An exclusive lock on <PREOPEN_DB>.lock, whichever mode either runs in,
+    taken before the saved settings are read (audit 12-08: <ledger>.lock was one per mode, and a paper process beside a
+    live one rewrote their shared settings file), held for the life of the process (the OS lets it go when the
+    process ends, however it ends). None where there is nothing to lock."""
     if ledger_path == ":memory:":
         return None
     try:
@@ -487,19 +527,80 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
         if cmd == "/resume":   # asked first, like the pause: one tap on the keyboard does not start quoting
             c = engine.counts()
             return Reply(f"确定恢复挂单吗？{engine.s.mode()}，{len(engine.s.coins)} 个市场按现在的设置重新开始挂"
-                         + (f"（现在挂着 {c['resting']} 张）" if c["resting"] else "") + "。",
-                         confirm_markup(CONFIRM_RESUME, "确认恢复挂单"))
-        if cmd == "/" + CONFIRM_RESUME:
-            engine.resume()
+                         + (f"（现在挂着 {c['resting']} 张）" if c["resting"] else "") + f"。{CONFIRM_TTL_S} 秒内有效。",
+                         confirm_markup(CONFIRM_RESUME + engine.pause_mark(), "确认恢复挂单"))
+        if cmd.startswith("/" + CONFIRM_RESUME):   # the button names the pause it was offered under; /resume! typed, none
+            mark = cmd[len("/" + CONFIRM_RESUME):]
+            async with engine.ops:   # after a 🛑 in progress, never in its middle
+                if mark and mark != engine.pause_mark():   # paused again since it was offered (audit 12-08)
+                    return (f"没恢复：这个确认之后又暂停过（{engine.pause_text() if engine.paused else '现在没暂停'}）。"
+                            "要恢复请重新发 /resume")
+                engine.resume()
             return "▶️ 已恢复挂单"
         return Reply(HELP)
     return handle
 
 
+HOLD_WHY = "网页保存的设置文件坏了"
+
+
+def hold_elsewhere(settings: config.Settings, note: dict[str, Any]) -> None:
+    """The start's pause kept in the other mode's ledger too, when it has one: a start in that mode (the page's LIVE
+    restored first, a mode the next deploy brings) starts paused as well (audit 12-08: the hold was in the paper
+    ledger, and the live process the page's LIVE switch restarted traded at once, without the limits not yet set
+    again). A ledger that cannot be written is said and passed over."""
+    for path in {settings.db_path, replace(settings, live=False).ledger_path}:   # the live mode's, the paper mode's
+        if path == settings.ledger_path or path == ":memory:" or not Path(path).is_file():
+            continue
+        try:
+            other = Ledger(path)
+            try:
+                other.put("paused", "1")
+                other.put("pause_note", json.dumps(note, ensure_ascii=False))
+            finally:
+                other.close()
+        except (sqlite3.Error, OSError, ValueError) as error:
+            LOG.warning("另一个模式的账本 %s 没能记下暂停：%s", Path(path).name, error)
+
+
+def live_orders_left(db_path: str, now: float) -> tuple[int, str]:
+    """Orders the live ledger says may still rest (before their signed expiry), with the sends judged refused that are
+    cancelled by hash until their window starts: how many, and why it could not be read ("" when it was). Read only;
+    a ledger not there is none."""
+    path = Path(db_path)
+    if db_path == ":memory:" or not path.is_file():
+        return 0, ""
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        conn = None
+    try:
+        if conn is None:
+            conn = sqlite3.connect(str(path))   # it is there: nothing is made by opening it
+        n = 0
+        for (data,) in conn.execute("SELECT data FROM quotes WHERE phase != 'settled'"):
+            q = json.loads(data)
+            if now < float(q.get("expiration") or 0) + EXPIRED_MARGIN_S:
+                n += sum(1 for o in (q.get("orders") or {}).values() if o.get("state") in MAY_REST)
+        row = conn.execute("SELECT v FROM kv WHERE k = 'ghosts'").fetchone()
+        ghosts = json.loads(row[0]) if row and row[0] else {}
+        if isinstance(ghosts, dict):
+            n += sum(1 for g in ghosts.values() if isinstance(g, dict) and not g.get("answered")
+                     and now < float(g.get("start") or 0))
+        return n, ""
+    except (sqlite3.Error, ValueError, TypeError, AttributeError) as error:
+        return 0, str(error) or type(error).__name__
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 async def run(settings: config.Settings, env: dict[str, str] | None = None, overrides: dict[str, str] | None = None,
-              dropped: list[str] | None = None, hold: str = "") -> bool:
+              dropped: list[str] | None = None, hold: str = "", aside: Path | None = None, why: str = HOLD_WHY) -> bool:
     """Run until stopped. True when the console asked for a restart (a LIVE switch). `hold`: why the bot starts paused
-    (the page's saved settings could not be read)."""
+    (the page's saved settings could not be read or used, the live ledger's orders when the start is not live), kept
+    in both modes' ledgers; `aside`: the unreadable settings file, set aside once the pause is on record (audit 12-08:
+    set aside first, a start that ended before the pause lost it, and the next one traded on the environment's values)."""
     env = dict(os.environ) if env is None else env
     ledger = Ledger(settings.ledger_path)
     pub = PublicApi()
@@ -508,14 +609,16 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
                    admins=settings.telegram_admins)
           if settings.telegram_token and settings.telegram_chat else None)
     engine = Engine(settings, exchange, pub, ledger, notify=tg.send if tg else None)
-    for note in [*settings.notes, *(dropped or [])]:
+    for note in settings.notes:
         LOG.warning(note)
-    for note in dropped or []:
-        engine.notify(f"⚠️ {note}")
+    for note in dropped or []:   # on the page's 最近的问题 too; the hold below says them
+        engine.problem(note)
     if hold:
-        engine.pause("网页保存的设置文件坏了", hold)
-        engine.notify(f"⚠️ {hold}：已按环境变量启动并暂停新挂（不按不确定的设置下单）。到网页上把市场、价格、风控重新设好，"
-                      "再点「恢复挂单」或发 /resume")
+        engine.pause(why, hold)
+        hold_elsewhere(settings, engine.pause_note)
+        if aside is not None and "paused" not in engine.unsaved_kv:   # the pause written: the file may go
+            hold += config.set_aside(aside)
+        engine.notify(f"⚠️ {hold}。已暂停新挂（不按不确定的设置下单）：到网页上核对市场、价格、风控，再点「恢复挂单」或发 /resume")
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -527,7 +630,8 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
     web = None
     if settings.web_port:
         web = WebServer(settings.web_port, console, web_key=settings.web_key, bot_token=settings.telegram_token,
-                        admin_id=settings.telegram_admins, session_secret=web_secret(ledger))
+                        admin_id=settings.telegram_admins, session_secret=web_secret(settings.db_path, ledger),
+                        alert=(lambda text: tg.send(text)) if tg else None)   # wrong keys told (audit 12-08)
         try:
             await web.start()
         except OSError as error:
@@ -545,8 +649,7 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
             tg.send(line)
     try:
         await engine.run()
-    except Exception as error:
-        LOG.exception("机器人异常退出")
+    except Exception as error:   # logged once, by main(); the notice's words blotted out like every message's
         if tg:
             tg.send(f"❌ 预挂机器人异常退出：{error}")
         raise
@@ -567,6 +670,8 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
 
 
 def offline_status(settings: config.Settings) -> str:
+    if settings.ledger_path != ":memory:" and not Path(settings.ledger_path).is_file():   # not made by looking
+        return f"数据库 {settings.ledger_path} 还没有（这个模式还没运行过）"
     ledger = Ledger(settings.ledger_path)
     try:
         phases: dict[str, int] = {}
@@ -583,23 +688,52 @@ def offline_status(settings: config.Settings) -> str:
 
 
 def main(argv: list[str]) -> int:
-    config.load_dotenv()
+    os.umask(0o077)   # the ledgers, their journals, the saved settings and the web secret: this user's alone (audit
+    config.load_dotenv()   # 12-08: `status` made a ledger under the shell's umask, readable by all, kept so after)
     env = dict(os.environ)
+    cmd = argv[0] if argv else "run"
     try:
-        config.from_env(env)  # the environment alone must hold
-        path = config.control_path((env.get("PREOPEN_DB") or "data/preopen.sqlite3").strip())
-        try:
-            saved, unreadable = config.load_overrides(path), ""
-        except config.OverridesUnreadable as error:
-            saved, unreadable = {}, str(error)
-        settings, kept, dropped = config.effective(env, saved)
+        base = config.from_env(env)  # the environment alone must hold
     except config.ConfigError as error:
         print(f"设置有误：{error}", file=sys.stderr)
         return 2
-    setup_logging(settings.log_level, secrets_of(settings))
+    setup_logging(base.log_level, secrets_of(base))   # keys are the environment's alone: the page sets none
+    lock = None
+    if cmd == "run":
+        try:
+            lock = acquire_lock(base.db_path)   # before the saved settings are read: one process reads and keeps them
+        except InstanceLocked as error:
+            LOG.error("%s", error)
+            time.sleep(30)  # the platform starts it again: not in a tight loop
+            return 3
+    try:
+        code = start(cmd, argv, env, base)
+    except Exception:   # logged once, its words blotted out (the interpreter's own print would not blot them)
+        LOG.exception("预挂机器人异常退出")
+        return 1
+    finally:
+        if lock is not None:
+            lock.close()
+    if code == RESTART:
+        LOG.info("按网页的设置重启")
+        sys.stdout.flush()
+        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+        return 0   # not reached: the process is replaced
+    return code
+
+
+RESTART = -1   # start(): the console asked for a restart (a LIVE switch)
+
+
+def start(cmd: str, argv: list[str], env: dict[str, str], base: config.Settings) -> int:
+    path = config.control_path(base.db_path)
+    try:
+        saved, unreadable = config.load_overrides(path), ""
+    except config.OverridesUnreadable as error:
+        saved, unreadable = {}, str(error)
+    settings, kept, dropped = config.effective(env, saved)
     if unreadable:
         LOG.error("%s", unreadable)
-    cmd = argv[0] if argv else "run"
     if cmd == "probe":
         try:
             hours = float(argv[1]) if len(argv) > 1 else 1.0
@@ -623,28 +757,33 @@ def main(argv: list[str]) -> int:
     if cmd != "run":
         print(__doc__)
         return 2
-    os.umask(0o077)   # the ledger, its journal and the saved settings readable by this user alone
-    try:
-        lock = acquire_lock(settings.ledger_path)
-    except InstanceLocked as error:
-        LOG.error("%s", error)
-        time.sleep(30)  # the platform starts it again: not in a tight loop
-        return 3
-    hold = ""
+    holds, why = [], HOLD_WHY
     if unreadable:  # started on the environment's values, paused: the page's markets, prices and limits are not known
-        hold = unreadable + config.set_aside(path)
-    elif kept != saved:  # a saved value that no longer holds is dropped, once: by the running bot alone, holding the
-        config.save_overrides(path, kept)   # lock (audit 12-07: `status` and `probe` rewrote it, lock or not)
-    try:
-        restart = asyncio.run(run(settings, env, kept, dropped, hold=hold))
-    finally:
-        if lock is not None:
-            lock.close()
-    if restart:
-        LOG.info("按网页的设置重启")
-        sys.stdout.flush()
-        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
-    return 0
+        holds.append(unreadable + "，已按环境变量启动")
+    if dropped:     # a saved value that cannot be used now: started paused, the file left as it is (the page's next
+        # save writes it). Audit 12-08: dropped and the file rewritten at once, trading on without it (a limit, LIVE)
+        why = why if unreadable else "网页保存的设置有用不了的"
+        holds.append(f"网页保存的设置有 {len(dropped)} 项现在用不了：" + "；".join(dropped))
+    if not settings.live:   # the live ledger's orders are not left unwatched by a start in paper mode (audit 12-08: a
+        left, error = live_orders_left(settings.db_path, time.time())   # damaged file brought a live bot back as paper)
+        if left:
+            try:
+                live = config.from_env({**env, **kept, "LIVE": "on"})
+            except config.ConfigError:
+                live = None
+            why = "实盘账本里还有挂单"
+            if live is not None:   # this start live, paused: they are cancelled. The mode saved is not changed
+                settings = live
+                holds.append(f"这次启动的设置是模拟盘，但实盘账本里还有 {left} 张真实挂单可能挂着：先按实盘启动并暂停，把它们撤掉。"
+                             "要继续实盘：核对设置后恢复挂单；要模拟盘：撤完后在网页上把 LIVE 改成 off")
+            else:
+                holds.append(f"⛔ 实盘账本里还有 {left} 张真实挂单可能挂着，但没有私钥撤不了（这次按模拟盘启动）：请马上到 Polymarket "
+                             "网页上撤掉，或者把 POLY_PRIVATE_KEY 填回 Railway Variables 重新部署")
+        elif error:
+            holds.append(f"实盘账本读不了（{error}）：真实挂单的情况不明，请到 Polymarket 核对")
+    restart = asyncio.run(run(settings, env, kept, dropped, hold="；".join(holds), aside=path if unreadable else None,
+                              why=why))
+    return RESTART if restart else 0
 
 
 if __name__ == "__main__":

@@ -89,7 +89,8 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
         await tg.on_callback({"id": "c1", "data": "set_cancel_120", "from": {"id": 7},
                               "message": {"chat": {"id": 7}, "message_id": 5}}, handle)
         self.assertEqual((self.e.s.cancel_s, self.e.s.entry_s, self.e.s.expiry_s), (120, 360, 115))
-        self.assertEqual([m for m, _ in tg.posts], ["answerCallbackQuery", "editMessageReplyMarkup"])  # the review stays
+        self.assertEqual([m for m, _ in tg.posts], ["editMessageReplyMarkup", "answerCallbackQuery"])  # the review stays,
+                                                                                    # its buttons gone first (12-08)
         self.assertIn("已改成开场前 2 分撤单", tg.outbox.get_nowait()[0])
 
     async def test_a_saved_setting_applies_at_once_and_is_kept(self):
@@ -484,15 +485,17 @@ class MainTest(unittest.TestCase):
             config.save_overrides(config.control_path(db), {"PREOPEN_SHARES": "20", "PREOPEN_PRICE_CENTS": "99"})
             seen, execs = {}, []
 
-            async def fake_run(settings, env, kept, dropped, hold=""):
-                seen.update(settings=settings, kept=kept, dropped=dropped)
+            async def fake_run(settings, env, kept, dropped, hold="", **kw):
+                seen.update(settings=settings, kept=kept, dropped=dropped, hold=hold)
                 return True  # the console asked for a restart
 
             with mock.patch.object(main, "run", fake_run), mock.patch.object(main.os, "execv", lambda *a: execs.append(a)), \
                     mock.patch.dict(os.environ, {"PREOPEN_DB": db, "PREOPEN_MARKETS": "btc"}, clear=False):
                 self.assertEqual(main.main([]), 0)
             self.assertEqual(seen["settings"].first.shares, D("20"))
-            self.assertEqual(seen["kept"], {"PREOPEN_SHARES": "20"})   # the 99¢ is dropped, and noted
+            self.assertEqual(seen["kept"], {"PREOPEN_SHARES": "20"})   # the 99¢ is set aside, and noted
             self.assertEqual(len(seen["dropped"]), 1)
-            self.assertEqual(config.load_overrides(config.control_path(db)), {"PREOPEN_SHARES": "20"})
+            self.assertIn("现在用不了", seen["hold"])                   # started paused on it (12-08)
+            self.assertEqual(config.load_overrides(config.control_path(db)),   # the file as it was: the page's next
+                             {"PREOPEN_SHARES": "20", "PREOPEN_PRICE_CENTS": "99"})   # save writes it (12-08)
             self.assertEqual(execs[0][0], sys.executable)

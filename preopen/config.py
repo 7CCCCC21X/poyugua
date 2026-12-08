@@ -8,13 +8,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass, field, replace
 from decimal import Decimal as D, InvalidOperation
 from pathlib import Path
 
 # The 5-minute up/down series quoted by default: the markets btc/eth/sol/xrp/doge/hype/bnb-updown-5m-<start>.
 COINS = ("btc", "eth", "sol", "xrp", "doge", "hype", "bnb")
-MAX_LEVELS = 8           # the first level and at most seven deeper ones (a window's batch stays within two POST /orders of 15)
+MAX_LEVELS = 20          # the first level and at most 19 deeper ones: a window's 40 orders fit the default order burst
+                         # (50) and go in three POST /orders of 14 (the first level alone at a market's opening)
+CANCEL_GAP_MIN_S = 1     # the cancel at least this long before the orders' own expiry (the expiry: the backstop)
 MIN_SHARES = D("5")      # Polymarket's orderMinSize on these markets; a market asking more is checked again when placing
 # The versions of what the bot does with orders (not of how it shows or exports things), the latest last: when each
 # went out (Beijing time) and what changed. The review's 上次更新起 starts at the latest one or at the latest settings
@@ -39,6 +42,10 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
     ("2026-12-07 14:20", "按 12-07 安全审查修复：切模拟盘等真实挂单撤完才保存；单子离开盘口又查不到记录、没吃满的，整场撤掉；"
                          "迟到的单和判为没发出的单撤到交易所明确答复为止，退出和切换会等它们；一边挂上、另一边不认代币时直接慢重试并盯盘口；"
                          "暂停后已取出待发的单不再发出；单张超时按退避；超过 15 张时 14 张一批；设置文件坏了时暂停启动"),
+    ("2026-12-09 00:28", "按 12-08 安全复查修复：单子离开盘口、成交记录没吃满的先隔 20 秒重读成交记录（最多 3 次）再撤这一场；"
+                         "查单一直出错的过了到期按成交记录结束；迟到的单答复里没提到的算处理完、过了到期不再追；一个字节没发出的单不按哈希追撤；"
+                         "单张超时只让它那一场等；设置有问题时两个模式都暂停启动，模拟盘启动时实盘账本还有挂单就先按实盘暂停撤掉。"
+                         "深档最多再 19 档（可写 48-40x20）；到点撤单先撤第一档，有第一档的单先发；撤单最少比到期早 1 秒"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration
@@ -173,7 +180,14 @@ class Settings:
         return str(p.with_name(p.stem + ".paper" + (p.suffix or ".sqlite3")))
 
     def levels_text(self) -> str:
-        return "、".join(lv.label() for lv in self.levels)
+        """49¢×10、48～40¢×20（9 档）: a run of three or more levels 1¢ apart with the same shares said once."""
+        out = []
+        for run in level_runs(self.levels):
+            if len(run) >= 3:
+                out.append(f"{cents(run[0].price)}～{cents(run[-1].price)}¢×{fmt_num(run[0].shares)}（{len(run)} 档）")
+            else:
+                out += [lv.label() for lv in run]
+        return "、".join(out)
 
 
 def cents(price: D) -> str:
@@ -220,8 +234,10 @@ def parse_decimal(name: str, raw: str | None, default: D, lo: D | None = None, h
         value = D(raw.strip())
     except InvalidOperation as error:
         raise ConfigError(f"{name}={raw!r}：不是数字") from error
-    if not value.is_finite() or (lo is not None and value < lo) or (hi is not None and value > hi):
-        raise ConfigError(f"{name}={raw!r}：范围 {lo}～{hi}")
+    # a number of any size refused before it is compared or rounded (audit 12-08: 1e999999 held the page up)
+    if not value.is_finite() or not -40 <= value.adjusted() <= 40 \
+            or (lo is not None and value < lo) or (hi is not None and value > hi):
+        raise ConfigError(f"{name}={raw[:40]!r}：范围 {lo}～{hi}")
     return value
 
 
@@ -300,8 +316,12 @@ def parse_market_settings(raw: str | None) -> dict[str, dict[str, str]]:
         bad = [k for k in values if k not in MARKET_KEYS]
         if bad:
             raise ConfigError(f"{market_label(key)} 不能单独设置 {','.join(bad)}（能单独设置的：价格、份数、深档、提前多久挂、撤单/到期/新挂截止、周末、开放后几秒发第一张单）")
-        if values:
-            out[key] = {k: str(v).strip() for k, v in values.items()}
+        # empty is "follow the global one" (but where empty is a value of its own), wherever it was written so: the
+        # page of 12-07 drops it, an older page, the variable or the generic setter kept it (audit 12-08: the market
+        # then took the built-in default, not the global one)
+        own = {k: str(v).strip() for k, v in values.items() if str(v).strip() or k in MARKET_EMPTY_OWN}
+        if own:
+            out[key] = own
     return out
 
 
@@ -314,8 +334,9 @@ def parse_strategy(g: Any) -> dict[str, Any]:
     expiry_s = parse_int("PREOPEN_EXPIRY_SECONDS", g("PREOPEN_EXPIRY_SECONDS"), 30, 0, 3600)
     cancel_s = parse_int("PREOPEN_CANCEL_SECONDS", g("PREOPEN_CANCEL_SECONDS"), 60, 1, 3600)
     entry_s = parse_int("PREOPEN_ENTRY_SECONDS", g("PREOPEN_ENTRY_SECONDS"), 300, 60, 6 * 3600)
-    if cancel_s < expiry_s + 5:
-        raise ConfigError(f"PREOPEN_CANCEL_SECONDS={cancel_s} 要比 PREOPEN_EXPIRY_SECONDS={expiry_s} 至少多 5 秒（先撤单，到期兜底）")
+    if cancel_s < expiry_s + CANCEL_GAP_MIN_S:
+        raise ConfigError(f"PREOPEN_CANCEL_SECONDS={cancel_s} 要比 PREOPEN_EXPIRY_SECONDS={expiry_s} 至少多 {CANCEL_GAP_MIN_S} 秒"
+                          "（先撤单，到期兜底）")
     need = expiry_s + GTD_MIN_AHEAD_S - GTD_THRESHOLD_S + ENTRY_MARGIN_S
     if entry_s < need:
         raise ConfigError(f"PREOPEN_ENTRY_SECONDS={entry_s} 至少要 {need}：GTD 到期时间必须在下单 3 分钟以后（到期 {expiry_s} 秒 + 120 + 余量 30）")
@@ -340,26 +361,84 @@ def parse_open_delay(raw: str | None) -> float | None:
     return float(value)
 
 
+LEVEL_PART = re.compile(r"(\d+(?:\.\d+)?)(?:[-~～](\d+(?:\.\d+)?))?[x×*](\d+(?:\.\d+)?)")
+
+
+def level_parts(raw: str | None) -> list[tuple[D, D, str]]:
+    """PREOPEN_LEVELS as written: each deeper level's (price in cents, shares, the part it came from), in order. A part
+    is 价格x份数 (48x20) or a run of levels 1¢ apart, each the same shares (48-40x20: 48¢ down to 40¢, nine levels);
+    parts are separated by commas (or ，、; or spaces)."""
+    out: list[tuple[D, D, str]] = []
+    text = re.sub(r"\s*([-~～x×*])\s*", r"\1", (raw or "").strip().lower())   # 48 - 40 x 20 as 48-40x20
+    for part in re.split(r"[,，、;；\s]+", text):
+        if not part:
+            continue
+        m = LEVEL_PART.fullmatch(part)
+        if not m:
+            raise ConfigError(f"PREOPEN_LEVELS 里的 {part[:40]!r}：格式是 价格x份数，如 48x20；连续每 1¢ 一档可以写成 48-40x20")
+        top = parse_decimal("PREOPEN_LEVELS", m.group(1), D(0), D("0.1"), D("50"))
+        shares = parse_decimal("PREOPEN_LEVELS", m.group(3), D(0), MIN_SHARES, D("100000"))
+        if m.group(2) is None:
+            run = [top]
+        else:
+            low = parse_decimal("PREOPEN_LEVELS", m.group(2), D(0), D("0.1"), D("50"))
+            top, low = max(top, low), min(top, low)
+            if (top - low) != (top - low).to_integral_value():
+                raise ConfigError(f"PREOPEN_LEVELS 里的 {part}：每 1¢ 一档，两头要差整数个 1¢（如 48-40、48.5-45.5）")
+            run = [top - k for k in range(int(top - low) + 1)]
+        if len(out) + len(run) > MAX_LEVELS - 1:
+            raise ConfigError(f"PREOPEN_LEVELS：第一档外最多再 {MAX_LEVELS - 1} 档（写了 {len(out) + len(run)} 档以上）")
+        out += [(price, shares, part) for price in run]
+    return out
+
+
+def level_runs(levels: tuple[Level, ...] | list[Level]) -> list[list[Level]]:
+    """Levels in runs: consecutive ones 1¢ apart with the same shares together (how 48-40x20 was written)."""
+    runs: list[list[Level]] = []
+    for lv in levels:
+        if runs and lv.shares == runs[-1][-1].shares and runs[-1][-1].price - lv.price == D("0.01"):
+            runs[-1].append(lv)
+        else:
+            runs.append([lv])
+    return runs
+
+
+def levels_value(levels: tuple[Level, ...] | list[Level]) -> str:
+    """Deeper levels as PREOPEN_LEVELS is written: three or more 1¢ apart with the same shares as one run (48-40x20)."""
+    parts = []
+    for run in level_runs(levels):
+        if len(run) >= 3:
+            parts.append(f"{fmt_num(run[0].price * 100)}-{fmt_num(run[-1].price * 100)}x{fmt_num(run[0].shares)}")
+        else:
+            parts += [f"{fmt_num(x.price * 100)}x{fmt_num(x.shares)}" for x in run]
+    return ",".join(parts)
+
+
+def same_value(name: str, a: str, b: str) -> bool:
+    """Two values of a setting as written, the same setting: PREOPEN_LEVELS the same levels however written (48-46x20,
+    48x20,47x20,46x20), so a change of how it is shown is not taken for a change of the setting."""
+    if a == b:
+        return True
+    if name != "PREOPEN_LEVELS":
+        return False
+    try:
+        return [(p, n) for p, n, _ in level_parts(a)] == [(p, n) for p, n, _ in level_parts(b)]
+    except ConfigError:
+        return False
+
+
 def parse_levels(price_raw: str | None, shares_raw: str | None, levels_raw: str | None) -> tuple[Level, ...]:
-    """The first level (PREOPEN_PRICE_CENTS × PREOPEN_SHARES) and the deeper ones (PREOPEN_LEVELS=48x20,47x40), the
-    prices strictly falling. A price above 50¢ is refused: both sides filled would cost more than the $1 they pay."""
+    """The first level (PREOPEN_PRICE_CENTS × PREOPEN_SHARES) and the deeper ones (PREOPEN_LEVELS=48x20,47x40, or a run
+    48-40x20), the prices strictly falling, at most MAX_LEVELS in all. A price above 50¢ is refused: both sides filled
+    would cost more than the $1 they pay."""
     price = parse_decimal("PREOPEN_PRICE_CENTS", price_raw, D("49"), D("0.1"), D("50")) / 100
     shares = parse_decimal("PREOPEN_SHARES", shares_raw, D("10"), MIN_SHARES, D("100000"))
     levels = [Level(price, shares)]
-    if levels_raw and levels_raw.strip():
-        for part in re.split(r"[,\s]+", levels_raw.strip()):
-            if not part:
-                continue
-            m = re.fullmatch(r"(\d+(?:\.\d+)?)[x×*](\d+(?:\.\d+)?)", part.lower())
-            if not m:
-                raise ConfigError(f"PREOPEN_LEVELS 里的 {part!r}：格式是 价格x份数，如 48x20")
-            lv = Level(parse_decimal("PREOPEN_LEVELS", m.group(1), D(0), D("0.1"), D("50")) / 100,
-                       parse_decimal("PREOPEN_LEVELS", m.group(2), D(0), MIN_SHARES, D("100000")))
-            if lv.price >= levels[-1].price:
-                raise ConfigError(f"PREOPEN_LEVELS：{part} 的价格要低于上一档（{cents(levels[-1].price)}¢）")
-            levels.append(lv)
-    if len(levels) > MAX_LEVELS:
-        raise ConfigError(f"PREOPEN_LEVELS：最多再 {MAX_LEVELS - 1} 档")
+    for at, size, part in level_parts(levels_raw):
+        lv = Level(at / 100, size)
+        if lv.price >= levels[-1].price:
+            raise ConfigError(f"PREOPEN_LEVELS：{part} 的价格要低于上一档（{cents(levels[-1].price)}¢）")
+        levels.append(lv)
     for lv in levels:
         if lv.shares != lv.shares.quantize(D("0.01")):
             raise ConfigError(f"份数 {lv.shares} 最多两位小数")
@@ -490,8 +569,10 @@ def from_env(env: dict[str, str] | None = None) -> Settings:
             raise ConfigError(f"{market_label(key)} 的单独设置：{error}") from None
         per_market[key] = replace(settings, **own)
     settings = replace(settings, market_settings=market_settings, per_market=per_market)
-    if settings.order_burst < 2 * max(len(m.levels) for m in [settings, *per_market.values()]):
-        raise ConfigError("PREOPEN_ORDER_BURST 要至少能装下一场的全部挂单")
+    most = max(len(m.levels) for m in [settings, *per_market.values()])
+    if settings.order_burst < 2 * most:
+        raise ConfigError(f"PREOPEN_ORDER_BURST={settings.order_burst} 装不下一场的全部挂单（{most} 档 × 两边 = {2 * most} 张）："
+                          f"调大 PREOPEN_ORDER_BURST，或少挂几档（现在最多 {settings.order_burst // 2} 档）")
     return settings
 
 
@@ -509,11 +590,14 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
                                 "开放后几秒发第一张单也能单独设：先在一个市场上试"),
     ("PREOPEN_PRICE_CENTS", "每边价格（¢）", "0.1～50：涨跌两边都按这个价挂买单（默认 49）。超过 50 两边都成交就亏"),
     ("PREOPEN_SHARES", "每边份数", "5～100000：每场每边挂这么多份（Polymarket 最少 5 份；≥50 份才可能拿流动性奖励）"),
-    ("PREOPEN_LEVELS", "更深的价格档位", "第 2 档起，价格x份数、逗号分隔、价格逐档递减、最多再 7 档，如 48x20,47x40；空 = 只挂第一档"),
+    ("PREOPEN_LEVELS", "更深的价格档位", "第 2 档起，价格x份数、逗号分隔、价格逐档递减、最多再 19 档，如 48x20,47x40；"
+                       "每 1¢ 一档、份数一样的可以连着写：48-40x20 = 48¢ 到 40¢ 共 9 档、每档 20 份；空 = 只挂第一档。"
+                       "档位越多占用资金越多（每场每档两边都挂）；到撤单时间先撤第一档，同一时刻要撤的单很多时深档的撤单会晚几秒，"
+                       "到期时间兜底"),
     ("PREOPEN_DEEP_AHEAD_MINUTES", "第 2 档起只挂几分钟内开始的场次", "0 = 和第一档一样；更深的档位离开场这么近才挂，少占资金"),
     ("PREOPEN_AHEAD_MINUTES", "只挂几分钟内开始的场次", "10～1500：1440 = 发布即挂（约开场前 24 小时）；资金不够就调小，但那样就不是发布那一刻挂上的"),
-    ("PREOPEN_CANCEL_SECONDS", "开场前几秒撤单", "至少比到期多 5 秒；撤单发出后到开场每 2 秒催一次（默认 60）"),
-    ("PREOPEN_EXPIRY_SECONDS", "开场前几秒订单自动失效", "0～3600：撤单发不出去时的兜底（默认 30）"),
+    ("PREOPEN_CANCEL_SECONDS", "开场前几秒撤单", "至少比到期多 1 秒；撤单发出后到开场每 2 秒催一次（默认 60）"),
+    ("PREOPEN_EXPIRY_SECONDS", "开场前几秒订单自动失效", "0～3600，至少比撤单少 1 秒：撤单发不出去时的兜底（默认 30）"),
     ("PREOPEN_ENTRY_SECONDS", "距开场不足几秒不再新挂", "至少比撤单多 60 秒、比到期多 150 秒（GTD 订单要求到期在 3 分钟后；默认 300）"),
     ("PREOPEN_WEEKEND", "周末也挂", "off = 北京时间周六 00:00 到周一 08:00 开始的场次不挂；btc = 周末只挂 BTC（5 分钟、15 分钟、1 小时都算），别的币周末不挂"),
     ("PREOPEN_OPEN_DELAY_SECONDS", "开放后等几秒发第一张单",
@@ -546,7 +630,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_MARKET_SETTINGS": {"kind": "markets", "group": "预挂", "keys": list(MARKET_KEYS)},
     "PREOPEN_PRICE_CENTS": {"kind": "number", "group": "预挂", "presets": ["45", "47", "48", "49", "50"], "unit": "¢"},
     "PREOPEN_SHARES": {"kind": "number", "group": "预挂", "presets": ["5", "10", "20", "50", "100"], "unit": "份"},
-    "PREOPEN_LEVELS": {"kind": "text", "group": "预挂", "presets": ["", "48x20", "48x20,47x40", "48x10,47x20,46x40"], "empty": "只挂第一档"},
+    "PREOPEN_LEVELS": {"kind": "text", "group": "预挂", "presets": ["", "48x20", "48x20,47x40", "48x10,47x20,46x40", "48-44x20"], "empty": "只挂第一档"},
     "PREOPEN_DEEP_AHEAD_MINUTES": {"kind": "number", "group": "预挂", "presets": ["0", "60", "120", "240", "720"], "unit": "分钟", "zero": "和第一档一样"},
     "PREOPEN_AHEAD_MINUTES": {"kind": "number", "group": "预挂", "presets": ["60", "120", "240", "720", "1440"], "unit": "分钟"},
     "PREOPEN_CANCEL_SECONDS": {"kind": "number", "group": "预挂", "presets": ["45", "60", "90", "120", "240"], "unit": "秒"},
@@ -576,22 +660,45 @@ def control_path(db_path: str) -> Path:
     return p.with_name(p.stem + ".control.json")
 
 
+CONTROL_MAX_BYTES = 1 << 20   # the page's saved settings are a few kB: a file larger is not read
+
+
 def load_overrides(path: Path) -> dict[str, str]:
-    """The page's saved settings; none when there is no file. One that cannot be read as {"env": {...}} raises
-    OverridesUnreadable (the running bot sets it aside: set_aside)."""
+    """The page's saved settings; none when there is no file. Anything but a regular file of the shape save_overrides
+    writes ({"env": {name: "text"}}) raises OverridesUnreadable: the running bot starts paused and sets it aside
+    (set_aside). Audit 12-08: {"env": null}, values that were not text (true, null, NaN) and a file nested deep enough
+    to stop the parser went through, or ended the start before the pause; a FIFO in its place blocked the start."""
     try:
-        raw = path.read_bytes()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return {}
     except OSError as error:
         raise OverridesUnreadable(f"网页保存的设置读不出来（{error}）") from None
     try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OverridesUnreadable("网页保存的设置文件不是普通文件")
+        if info.st_size > CONTROL_MAX_BYTES:
+            raise OverridesUnreadable(f"网页保存的设置文件太大（{info.st_size} 字节）")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw = f.read(CONTROL_MAX_BYTES + 1)
+    except OSError as error:
+        raise OverridesUnreadable(f"网页保存的设置读不出来（{error}）") from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
         data = json.loads(raw.decode("utf-8"))
-        if not isinstance(data, dict) or not isinstance(data.get("env") or {}, dict):
+        env = data.get("env") if isinstance(data, dict) else None
+        if not isinstance(env, dict):
             raise ValueError('不是 {"env": {...}}')
-    except ValueError as error:
-        raise OverridesUnreadable(f"网页保存的设置文件坏了（{str(error)[:80]}）") from None
-    return {str(k): str(v) for k, v in (data.get("env") or {}).items() if str(k) in CONTROL_KEY_SET}
+        bad = [str(k) for k, v in env.items() if not isinstance(v, str)]
+        if bad:
+            raise ValueError(f"{', '.join(bad[:3])} 的值不是文字")
+    except (ValueError, RecursionError, MemoryError) as error:
+        raise OverridesUnreadable(f"网页保存的设置文件坏了（{str(error)[:80] or type(error).__name__}）") from None
+    return {k: v for k, v in env.items() if k in CONTROL_KEY_SET}
 
 
 def set_aside(path: Path) -> str:
@@ -638,6 +745,9 @@ def effective(env: dict[str, str], overrides: dict[str, str]) -> tuple[Settings,
         return from_env({**env, **overrides}), dict(overrides), []
     except ConfigError as error:
         why = str(error)
+    own = without_market(env, overrides, why)
+    if own is not None:
+        return own
     order = [k for k, _, _ in CONTROL_KEYS]
     ranked = sorted(overrides, key=lambda k: order.index(k) if k in order else len(order))
     for key in [k for k in ranked if k in why] + [k for k in reversed(ranked) if k not in why]:
@@ -660,6 +770,51 @@ def effective(env: dict[str, str], overrides: dict[str, str]) -> tuple[Settings,
     return from_env({**env, **kept}), kept, notes
 
 
+def without_market(env: dict[str, str], overrides: dict[str, str], why: str) \
+        -> tuple[Settings, dict[str, str], list[str]] | None:
+    """A refusal of one market's own values (from_env: "BTC 的单独设置：…"): that market's own entry set aside, every
+    other value kept (audit 12-08: the global cancel time named in the refusal went, for every market). None when the
+    refusal is not one market's, or that is not enough."""
+    raw = overrides.get("PREOPEN_MARKET_SETTINGS") or ""
+    if "的单独设置：" not in why or not raw:
+        return None
+    try:
+        markets = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(markets, dict):
+        return None
+    for market, values in markets.items():
+        try:
+            label = market_label(market_key(str(market)))
+        except ConfigError:
+            continue
+        if not why.startswith(label + " 的单独设置："):
+            continue
+        others = {k: v for k, v in markets.items() if k != market}
+        rest = {k: v for k, v in overrides.items() if k != "PREOPEN_MARKET_SETTINGS"}
+        if others:
+            rest["PREOPEN_MARKET_SETTINGS"] = json.dumps(others, ensure_ascii=False, sort_keys=True)
+        try:
+            settings = from_env({**env, **rest})
+        except ConfigError:
+            return None
+        return settings, rest, [f"网页保存的 {label} 单独设置 {json.dumps(values, ensure_ascii=False)} 现在用不了（{why}），已忽略"]
+    return None
+
+
+def cancel_crowd(s: Settings) -> tuple[int, float]:
+    """The most orders due to be cancelled at one instant (every market quoted starting together, as at the top of an
+    hour, those with the same cancel time), and about how long after it the last of them leaves the local cancel bucket
+    (the first levels leave first; with many deeper levels the deepest go seconds late, the expiry behind them)."""
+    by_time: dict[int, int] = {}
+    for key in s.coins:
+        m = s.for_market(key)
+        by_time[m.cancel_s] = by_time.get(m.cancel_s, 0) + 2 * len(m.levels)
+    crowd = max(by_time.values(), default=0)
+    return crowd, max(0.0, (crowd - s.cancel_burst) / s.cancel_rate)
+
+
 def current_values(s: Settings) -> dict[str, str]:
     """The settings as the variables would be written (what the page shows as the value in force)."""
     lv = s.levels
@@ -669,7 +824,7 @@ def current_values(s: Settings) -> dict[str, str]:
         "PREOPEN_MARKET_SETTINGS": json.dumps(s.market_settings, ensure_ascii=False, sort_keys=True) if s.market_settings else "",
         "PREOPEN_PRICE_CENTS": fmt_num(lv[0].price * 100),
         "PREOPEN_SHARES": fmt_num(lv[0].shares),
-        "PREOPEN_LEVELS": ",".join(f"{fmt_num(x.price * 100)}x{fmt_num(x.shares)}" for x in lv[1:]),
+        "PREOPEN_LEVELS": levels_value(lv[1:]),
         "PREOPEN_DEEP_AHEAD_MINUTES": str(s.deep_ahead_s // 60),
         "PREOPEN_AHEAD_MINUTES": str(s.ahead_s // 60),
         "PREOPEN_CANCEL_SECONDS": str(s.cancel_s),

@@ -322,7 +322,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(asked[1]["inline_keyboard"][0][0]["callback_data"], "exp_today")
         await tg.on_callback({"id": "c", "data": "exp_7", "from": {"id": int(ADMIN)},
                               "message": {"chat": {"id": int(ADMIN)}, "message_id": 5}}, handle)
-        self.assertEqual([m_ for m_, _ in tg.posts], ["answerCallbackQuery", "editMessageReplyMarkup"])
+        self.assertEqual([m_ for m_, _ in tg.posts], ["editMessageReplyMarkup", "answerCallbackQuery"])   # buttons first
         task = asyncio.create_task(tg.sender())
         for _ in range(100):
             await asyncio.sleep(0.05)
@@ -353,7 +353,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         tg = FakeTelegram()
         await tg.on_callback({"id": "c", "data": "chk_rejects", "from": {"id": int(ADMIN)},
                               "message": {"chat": {"id": int(ADMIN)}, "message_id": 3}}, handle)
-        self.assertEqual([m_ for m_, _ in tg.posts], ["answerCallbackQuery", "editMessageReplyMarkup"])  # the report stays
+        self.assertEqual([m_ for m_, _ in tg.posts], ["editMessageReplyMarkup", "answerCallbackQuery"])  # the report stays
         check = tg.outbox.get_nowait()[0]
         self.assertIn("🔬 现场检测", check)
         self.assertIn("交易所接受下单 ✅", check)

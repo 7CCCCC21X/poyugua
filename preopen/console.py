@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import time
+from decimal import Decimal as D
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,6 +25,7 @@ LOG = logging.getLogger(__name__)
 REVIEW_CACHE_S = 60       # one review (one filter) is worked out at most this often: the page refreshes it every minute
 CARDS_CACHE_S = 600       # the cards' days before today: worked out again after this, a new day or a grown archive
 MARKETS_CACHE_S = 600     # the markets with records (for the filters): asked of the ledger this often
+SWITCH_WHY = "切换到模拟盘中"   # the pause a switch to paper trading puts on record while it withdraws
 
 
 
@@ -39,6 +41,17 @@ def settings_diff(old: config.Settings, new: config.Settings) -> list[str]:
         diff += [f"{mk.name_of(key)} {k} {b[k] or '（空）'} → {a[k] or '（空）'}" for k in config.MARKET_KEYS
                  if k in mine and b[k] != a[k]]
     return diff
+
+def crowd_text(old: config.Settings, new: config.Settings) -> str:
+    """Said with a change that leaves the deepest levels' cancels a second or more behind the cancel time (many
+    levels in many markets due at one instant; config.cancel_crowd), and later than before it (12-08)."""
+    crowd, late = config.cancel_crowd(new)
+    if late < 1 or late <= config.cancel_crowd(old)[1]:
+        return ""
+    return (f"；注意：整点各市场同时开场时同一时刻要撤 {crowd} 张单，本地撤单限速每秒 {config.fmt_num(D(str(new.cancel_rate)))} 张、"
+            f"一次最多 {new.cancel_burst} 张：第一档先撤，最深的档约晚 {late:.0f} 秒撤（订单自己的到期时间兜底）。"
+            "想撤得更齐：少挂几档，或者调高「本地撤单限速」（Standard 档位每秒 80 张）")
+
 
 class Console:
     def __init__(self, engine: Any, env: dict[str, str], path: Path, overrides: dict[str, str],
@@ -275,11 +288,12 @@ class Console:
     async def _set_cancel(self, seconds: int, via: str = "网页", market: str = "") -> tuple[bool, str]:
         """The review's recommendation applied (the page's button, Telegram's): the cancel time with the times tied to
         it, checked and saved together: no new order within 60 s more than it, and the orders' own expiry close behind
-        it (5 s after it where the rules allow), so an order whose cancel fails still dies soon after. A changed expiry
-        re-places the resting orders (about a minute)."""
+        it (as far behind as it is now, 1 to 5 s, where the rules allow), so an order whose cancel fails still dies soon
+        after. A changed expiry re-places the resting orders (about a minute)."""
         s = self.engine.ms(market) if market else self.engine.s
         entry = max(s.entry_s, seconds + 60)
-        expiry = max(0, min(seconds - 5, entry - 150))
+        gap = min(max(s.cancel_s - s.expiry_s, config.CANCEL_GAP_MIN_S), 5)   # 12-08: a 1 s gap chosen is kept
+        expiry = max(0, min(seconds - gap, entry - 150))
         whose = f"{mk.name_of(market)} " if market else ""
         if (s.cancel_s, s.entry_s, s.expiry_s) == (seconds, entry, expiry):
             return True, f"{whose}已经是开场前 {journal.secs_label(seconds)}撤单了"
@@ -369,6 +383,7 @@ class Console:
         text = f"已保存：{what}" + (f"（{'；'.join(diff)}）" if diff else "（数值没变）") + self.withdrawn_text()
         if self.engine.hedges_kept:
             text += f"；{self.engine.hedges_kept} 场有成交，另一边留着配对（不按新设置重挂，到撤单时间照常撤）"
+        text += crowd_text(old, new)
         self.notify("🛠 网页改了设置：" + text)
         return True, text
 
@@ -418,13 +433,15 @@ class Console:
             new = config.from_env({**self.env, **trial})
         except ConfigError as error:
             return False, f"没保存：{error}"
-        diff = settings_diff(self.engine.s, new)
+        old = self.engine.s
+        diff = settings_diff(old, new)
         config.save_overrides(self.path, trial)
         self.overrides = trial
         self.engine.apply_settings(new, via=f"{via}：{what}")
         text = f"已保存：{what}" + (f"（{'；'.join(diff)}）" if diff else "（数值没变）") + self.withdrawn_text()
         if self.engine.hedges_kept:
             text += f"；{self.engine.hedges_kept} 场有成交，另一边留着配对（到撤单时间照常撤）"
+        text += crowd_text(old, new)
         self.notify("🛠 改了设置：" + text)
         return True, text
 
@@ -442,15 +459,16 @@ class Console:
             was = (e.paused, dict(e.pause_note))
             e.stopping = "切换到模拟盘"
             e.drop_unsent("切换到模拟盘")
-            e.pause("切换到模拟盘中", "撤完真实挂单才切；中途重启会以实盘、暂停的状态回来，挂单照常盯着", close=False)
-            await e.let_placements_finish(15)
-            if e.s.key_exclusive:
-                try:
-                    r = await e.x.cancel_all()
-                    e.mark_cancelled(r)
-                except Exception as error:
-                    LOG.warning("切换到模拟盘：一次撤光失败：%s", error)
-            left = await e.withdraw_all("切换到模拟盘", deadline_s=30)
+            e.pause(SWITCH_WHY, "撤完真实挂单才切；中途重启会以实盘、暂停的状态回来，挂单照常盯着", close=False)
+            try:
+                left = await self._withdraw_for_switch()
+            except Exception as error:   # whatever it was: not switched, paused, the stop lifted (audit 12-08: it
+                LOG.exception("切换到模拟盘出错")   # stayed set, and nothing was placed again till a restart)
+                e.stopping = ""
+                e.pause("切换到模拟盘没完成", f"撤单时出错（{error}）")
+                text = f"没切换：撤单时出错（{error}）。已暂停新挂，撤单继续；过一两分钟在 🩺 体检里看挂单清零了再切"
+                self.notify("⚠️ " + text)
+                return False, text
             if left:
                 e.stopping = ""
                 e.pause("切换到模拟盘没完成", f"还有 {left} 张真实挂单没确认撤掉")
@@ -467,7 +485,9 @@ class Console:
                     self.notify("⚠️ " + text)
                     return False, text
                 self.overrides = trial
-            e.restore_pause(*was)   # the live ledger as it was: a later switch back is not found paused by this one
+            if e.paused and e.pause_note.get("why") == SWITCH_WHY:   # the live ledger as it was: a later switch back is
+                e.restore_pause(*was)   # not found paused by this one. A pause (or resume) made meanwhile stays
+                                        # (audit 12-08: the switch put the pause before it back over the operator's)
             text = "已切到模拟盘：真实挂单都已撤掉，程序正在重启"
         else:
             text = "已切到真实交易，程序正在重启（约半分钟后开始挂单）"
@@ -476,13 +496,27 @@ class Console:
         e.stop.set()
         return True, text
 
+    async def _withdraw_for_switch(self) -> int:
+        """Leaving live trading: the requests in flight waited for, the API key's orders cancelled at once where the
+        key is the bot's own, then every order withdrawn; how many may still rest."""
+        e = self.engine
+        await e.let_placements_finish(15)
+        if e.s.key_exclusive:
+            try:
+                r = await e.x.cancel_all()
+                e.mark_cancelled(r)
+            except Exception as error:
+                LOG.warning("切换到模拟盘：一次撤光失败：%s", error)
+        return await e.withdraw_all("切换到模拟盘", deadline_s=30)
+
     async def action(self, body: dict[str, Any]) -> str:
         e = self.engine
         name = str(body.get("action") or "")
         if name == "pause":
             return f"已暂停：{e.pause('网页上点了 ⏸ 暂停')} 场在撤单，不再新挂"
         if name == "resume":
-            e.resume()
+            async with e.ops:   # after a 🛑 in progress, never in its middle (audit 12-08)
+                e.resume()
             return "已恢复挂单"
         if name == "emergency":
             return await e.emergency()
@@ -493,7 +527,7 @@ class Console:
         if name == "set_cancel":  # the review's recommendation, applied from the page
             try:
                 seconds = int(body.get("seconds"))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):   # Infinity (JSON allows it) too (audit 12-08: a 500)
                 raise ValueError("撤单秒数不对") from None
             ok, text = await self.set_cancel(seconds, "网页复盘", str(body.get("market") or ""))
             if not ok:

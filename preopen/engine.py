@@ -44,6 +44,7 @@ from .config import GTD_THRESHOLD_S, Settings
 from .exchange import (MATCHED_STATES, WINDOW_CODES, Cancelled, Exchange, OrderSpec, Placed, Row, Throttled, refusal_code,
                        retryable, unrecognised)
 from .gamma import PublicThrottled, depth_at
+from .redact import redact
 from .ledger import (ENDED, MAY_REST, NEVER_PLACED, Ledger, balance_basis_note, balance_change, quote_key,
                      unclaimed)
 
@@ -201,6 +202,11 @@ EXTERNAL_WHY = "本程序的挂单在别处被成批撤掉"   # the guard's paus
 PAIR_DUST = D("0.01")     # of an order's shares: what an order eaten whole may end short of its size (the CLOB takes each
                           # fill off it rounded up to 0.01 share: 30 shares in seven fills ended at 29.98). The other
                           # side's whole order still pairs it.
+SHORT_DUST = D("0.1")     # ...and at least this many shares (a small order in many fills)
+FINAL_TRIES = 6           # an order off the book whose final record cannot be read this many times, past its expiry:
+                          # its fills are read from the trades
+SHORT_READS, SHORT_READ_S = 3, 20   # an order off the book with no record, short of its size by the trades: they are
+                                    # read again this often, this far apart, before its window is withdrawn for it
 
 
 def dnum(value: Any) -> D:
@@ -298,6 +304,7 @@ class Engine:
         self.attempted: dict[str, tuple[str, int]] = {}  # condition id -> (slug, start) of every market an order was sent to
         self.strays: set[str] = set()         # order ids that came back after their record was judged: cancelled
         self.stray_at = 0.0                   # until the CLOB says cancelled or off the book (asked again this often)
+        self.stray_until: dict[str, float] = {}   # ...or its signed expiry (with the margin) passes: it rests nowhere
         self.canceling: set[str] = set()      # ids and hashes whose cancel is in flight: not sent again meanwhile (the
                                               # cancel loop and a withdrawal run passes of their own; audit 12-07)
         self.by_hash: dict[str, tuple[str, str]] = {}    # order hash -> (record key, side)
@@ -317,6 +324,8 @@ class Engine:
         self.trades: dict[str, tuple[float, dict[str, D]]] = {}   # condition id -> (read at, order id -> shares bought)
         self.blocked = ""                     # the ledger belongs to another account: nothing is taken over or placed
         self.stopping = ""                    # a withdrawal began (the exit, a switch to paper): nothing new is placed
+        self.ops = asyncio.Lock()             # the operator's 🛑 and resumes one at a time: a resume never lands in the
+                                              # middle of an emergency stop (audit 12-08)
         self.v2_hold_until = 0.0              # V2 markets wait (their approval seems missing) until then
         self.idle_ask_at = 0.0                # the next CLOB "accepting?" read of a long-idle listing not before then
         self.openings: dict[str, dict] = {}   # slug -> a fresh window's opening: its order requests and their answers
@@ -360,7 +369,9 @@ class Engine:
         return True
 
     def problem(self, text: str, key: str = "") -> bool:
-        """Logged and kept for /check's 最近的问题; with a key also sent (notify). Returns whether it was sent."""
+        """Logged and kept for /check's 最近的问题; with a key also sent (notify). Returns whether it was sent. A secret
+        an error quotes is blotted out first: the page and /check show these (audit 12-08)."""
+        text = redact(text)
         LOG.warning(text)
         self.errors.append((self.now(), text))
         return self.notify(f"⚠️ {text}", key) if key else False
@@ -1383,7 +1394,8 @@ class Engine:
             quotes.append(q)
             for side in mk.SIDES:
                 specs.append(OrderSpec(ref=f"{q['key']}/{side}", asset=listing.asset(side), price=lv.price, size=lv.shares,
-                                       expiration=q["expiration"], neg_risk=listing.neg_risk, market=listing.condition_id))
+                                       expiration=q["expiration"], neg_risk=listing.neg_risk, market=listing.condition_id,
+                                       level=i))
         try:
             self.save(*quotes, strict=True)  # durable before anything is signed: not written, nothing is sent
         except (sqlite3.Error, OSError):
@@ -1446,7 +1458,7 @@ class Engine:
                     self.accepted_at, self.refused_streak = done, 0
                 elif r.status in ("rejected", "not_sent") and r.code:
                     self.last_refusal = (done, r.code, r.message)
-                if r.wait > 0:
+                if r.wait > 0 and not r.alone:   # one order's own "timed out" holds its window alone (below)
                     said = not (rush and r.code == "rate_limited")
                     self.set_cooldown(f"{r.code}：{r.message[:120]}" + (self.limited_why() if said and r.code == "rate_limited" else ""),
                                       r.wait, say=said)
@@ -1494,13 +1506,16 @@ class Engine:
             if refused is not None:
                 self.log_refusal(listing, q, refused, done, rush=rush and refused.code == "rate_limited")
             if states <= {"not_sent", "rejected"} and all(retryable(c) for c in codes):
-                ghosted = False
                 prev = self.refused_at.get(slug)
                 words = next((c for c in codes if unrecognised(c)), "")
                 if words and prev is not None and self.accepted_at > prev and not any(
                         when > prev and other != slug and code == words for when, other, code in self.recent_refusals):
                     # refused again in words not recognised, while other windows' orders were accepted since its last
-                    # refusal and none of them was refused so: the window's own (counted, as a refusal about its order)
+                    # refusal and none of them was refused so: the window's own (counted, as a refusal about its order).
+                    # A side judged refused before processing is cancelled by its hash as below (audit 12-08: closed
+                    # first, it was not)
+                    if self.ghost_sent(q):
+                        self.keep_ghosts()
                     self.refused_at.pop(slug, None)
                     self.close(q, "交易所只拒这一场：" + "；".join(f"{mk.SIDES_CN[s]} {o.get('code', '')} {o['error'][:80]}".strip()
                                                          for s, o in q["orders"].items()), free=False, save=False)
@@ -1513,11 +1528,7 @@ class Engine:
                 # (re-armed at once when the market was not ready). A send judged refused before processing is
                 # cancelled by its hash all the same, should the refusal have been misread: nothing the bot signed is
                 # ever left on the book unmanaged.
-                for gside, o in q["orders"].items():
-                    if o["state"] == "not_sent" and o.get("hash"):
-                        self.ghost(q, gside)
-                        ghosted = True
-                if ghosted:
+                if self.ghost_sent(q):
                     self.keep_ghosts()
                 self.forget(q)
                 if account:  # the account's refusal: everything waits (escalating), nothing is struck off
@@ -1535,13 +1546,13 @@ class Engine:
             elif states <= {"open", "unknown"}:
                 pass  # the lost answers are looked for by their hashes; withdrawn if not found within UNKNOWN_GRACE_S
             else:
-                if any(o["state"] == "not_sent" and o.get("hash") for o in q["orders"].values()):
-                    # a side judged refused before processing, the other resting: cancelled by its hash all the same,
-                    # as when both are (it was left alone: a misread refusal's order rested unwatched; audit 12-07)
-                    for gside, o in q["orders"].items():
-                        if o["state"] == "not_sent" and o.get("hash"):
-                            self.ghost(q, gside)
+                # a side judged refused before processing, the other resting: cancelled by its hash all the same, as
+                # when both are (it was left alone: a misread refusal's order rested unwatched; audit 12-07)
+                if self.ghost_sent(q):
                     self.keep_ghosts()
+                alone = [a for a in answers.values() if a is not None and a.alone and a.wait > 0]
+                if alone:   # its order "timed out" alone: the window (not the account) waits the backoff out
+                    hold = hold or Hold(alone[0].message, max(a.wait for a in alone) + WAIT_MARGIN_S)
                 codes = [o.get("code", "") for o in q["orders"].values() if o["state"] != "open"]
                 self.close(q, "单边没挂上：" + "；".join(f"{mk.SIDES_CN[s]} {o['state']} {o.get('code', '')} {o['error'][:80]}".strip()
                                                     for s, o in q["orders"].items() if o["state"] != "open"),
@@ -1556,6 +1567,14 @@ class Engine:
                     self.problem(f"{mk.window_name(q['coin'], q['start'])} {mk.SIDES_CN[side]} {o['state']}：{o.get('code')} {o['error'][:120]}",
                                  key=f"reject-{o.get('code')}")
         return hold
+
+    def ghost_sent(self, q: dict) -> bool:
+        """Every side of a record judged refused before processing and sent (not a byte of an order a stop or an earlier
+        batch's refusal kept back went out: nothing of it can rest; audit 12-08) is ghosted. True if any was."""
+        sides = [side for side, o in q["orders"].items() if o["state"] == "not_sent" and o.get("hash") and not o.get("unsent")]
+        for side in sides:
+            self.ghost(q, side)
+        return bool(sides)
 
     def ghost(self, q: dict, side: str) -> None:
         """A send judged refused before processing: its hash cancelled all the same until answered (ghost_pass), the
@@ -1585,9 +1604,14 @@ class Engine:
         if o["state"] != "placing":  # judged meanwhile (cannot happen while its window is in `placing`): never revived
             if r.status == "open" and r.order_id:
                 self.strays.add(r.order_id)
+                self.stray_until[r.order_id] = float(q["expiration"]) + EXPIRED_MARGIN_S
                 self.problem(f"{q['key']} {side} 的应答来得太晚，已撤掉它挂上的单 {r.order_id}", key="stray")
             return
         o.update(hash=r.hash or o.get("hash") or "", salt=r.salt or o.get("salt") or 0, code=r.code, error=r.message[:300], sent=at)
+        if r.sent:
+            o.pop("unsent", None)
+        else:
+            o["unsent"] = True
         if o["hash"]:
             self.by_hash[o["hash"]] = (q["key"], side)
         if r.status == "open":
@@ -1684,28 +1708,36 @@ class Engine:
         if closed:   # one write for the records closed now (one each held the due cancels back; audit 12-07)
             self.save(*closed)
         if due:
-            due.sort(key=lambda d: d[0]["start"])
+            # the soonest windows first, and in a window the first level first: many levels due at one instant leave
+            # the cancel bucket in several chunks a second or more apart, the nearest price (the likeliest to be taken)
+            # in the first (12-08: up to 19 deeper levels)
+            due.sort(key=lambda d: (d[0]["start"], int(d[0]["level"])))
             await self.cancel_orders(due)
             for q, side in due:   # a cancel that failed is asked again at its retry: the loop wakes for it
                 o = q["orders"][side]
                 if o["state"] in ("open", *UNSURE) and float(o.get("retry") or 0) > now:
                     nxt = min(nxt, float(o["retry"]))
         self.next_cancel_at = nxt
+        for i in [i for i in self.strays if now >= self.stray_until.get(i, float("inf"))]:
+            self.stray_done(i)   # past its signed expiry: it rests nowhere
         if self.strays and now >= self.stray_at:
-            ids, self.strays = list(self.strays), set()
+            # kept in the set while asked: a withdrawal or the exit meanwhile still counts them (audit 12-08: taken out
+            # for the request, an exit that stopped this pass dropped them, and a switch to paper saw none)
+            ids = list(self.strays)
             try:
                 r = await self.x.cancel(ids)
-                # done when cancelled, or refused as off the book (filled, cancelled, gone); refused in other words it
-                # may rest, and is asked again (audit 12-07: any refusal dropped it, the order left resting unwatched)
-                self.strays |= {i for i in ids if i not in r.canceled
-                                and (i not in r.not_canceled or not off_book(r.not_canceled[i]))}
+                # done when cancelled, refused as off the book (filled, cancelled, gone) or left out of an answered
+                # chunk (no such order, as for the ghosts); refused in other words it may rest, and is asked again
+                # (audit 12-07: any refusal dropped it, the order left resting unwatched)
+                for i in ids:
+                    said = r.not_canceled.get(i)
+                    if i not in r.unanswered and (i in r.canceled or said is None or off_book(said)):
+                        self.stray_done(i)
                 if r.throttle:
                     self.cancel_throttled(*r.throttle)
             except Throttled as t:
-                self.strays |= set(ids)
                 self.cancel_throttled(t.reason, t.seconds)
             except Exception as error:
-                self.strays |= set(ids)
                 LOG.warning("撤迟到的单失败：%s", error)
             if self.strays:
                 self.stray_at = now + SWEEP_EVERY_S
@@ -1781,7 +1813,8 @@ class Engine:
             if row is not None and row.resting:   # on the book all the same: cancelled again, read again after
                 g.pop("answered", None)            # (audit 12-07: dropped once read, it rested unwatched)
                 continue
-            del self.ghosts[h]
+            if self.ghosts.pop(h, None) is None:   # another pass took it while this read (audit 12-08: a KeyError
+                continue                           # out of the cancel pass)
             if row is None:
                 continue
             coin, start = mk.parse_slug(str(g.get("slug") or "")) or ("", 0)
@@ -2012,19 +2045,20 @@ class Engine:
         if h and self.id_is_hash is not False:
             try:
                 row = await self.x.order(h)
-            except Exception as error:  # no answer is no evidence: nothing concluded, asked again
-                LOG.debug("按哈希查单失败 %s：%s", h, error)
-                self.save(q)
-                return
-            if o["state"] not in UNSURE:  # moved on while the answer came (cancelled by its hash meanwhile): what was
-                return                    # asked is answered by that; a stale "no such order" or LIVE row must not undo it
-            if row is not None:
-                self.adopt(q, side, row, "按订单哈希找到")
-                return
-            o["absent"] = int(o.get("absent") or 0) + 1
-            if self.id_is_hash and o["absent"] >= 2 and now >= float(o.get("sent") or 0) + GIVE_UP_S:
-                self.never_placed(q, side, "交易所查无此订单哈希（订单号就是哈希），确认没挂上")
-                return
+            except Exception as error:  # no answer is no evidence: nothing concluded, asked again. Past its signed
+                LOG.debug("按哈希查单失败 %s：%s", h, error)   # expiry it rests nowhere all the same (below; audit 12-08:
+            else:                                            # a GET that kept failing kept it unknown for ever)
+                if o["state"] not in UNSURE:  # moved on while the answer came (cancelled by its hash meanwhile): what
+                    return                    # was asked is answered by that; a stale "no such order" or LIVE row must not undo it
+                if row is not None:
+                    self.adopt(q, side, row, "按订单哈希找到")
+                    return
+                o["absent"] = int(o.get("absent") or 0) + 1
+                if self.id_is_hash and o["absent"] >= 2 and now >= float(o.get("sent") or 0) + GIVE_UP_S:
+                    self.never_placed(q, side, "交易所查无此订单哈希（订单号就是哈希），确认没挂上")
+                    return
+        if o["state"] not in UNSURE:
+            return
         if now < float(q["expiration"]) + EXPIRED_MARGIN_S:
             self.save(q)
             return
@@ -2093,22 +2127,29 @@ class Engine:
 
     async def read_final(self, q: dict, side: str) -> None:
         o = q["orders"][side]
+        unread = ""
         try:
             row = await self.x.order(o["id"])
         except Exception as error:  # a count of its own: a cancel's failures before it (tries) do not lengthen this wait
             o["read_tries"] = int(o.get("read_tries") or 0) + 1
-            o["retry"] = self.now() + min(RETRY_MAX_S, RETRY_S * 2 ** (o["read_tries"] - 1))
-            self.save(q)
             LOG.debug("读单失败 %s：%s", o["id"], error)
-            return
+            if o["read_tries"] < FINAL_TRIES or self.now() < float(q["expiration"]) + EXPIRED_MARGIN_S:
+                o["retry"] = self.now() + min(RETRY_MAX_S, RETRY_S * 2 ** (o["read_tries"] - 1))
+                self.save(q)
+                return
+            # its record unreadable this long and past its signed expiry, where it rests nowhere: what it bought is
+            # read from the trades (audit 12-08: a GET refused in words of its own was asked for ever, the record
+            # never closed nor settled, its cost held in the exposure for good)
+            row, unread = None, str(error) or type(error).__name__
         if o["state"] != "gone":  # moved on while the answer came
             return
         if row is None:  # the CLOB has no record of it now: what it bought is in the trades
             try:
-                fills = await self.trades_of(q["condition_id"], since=float(o.get("gone") or 0))
+                fills = await self.trades_of(q["condition_id"], since=max(float(o.get("gone") or 0),
+                                                                         float(o.get("short_at") or 0)))
             except Exception as error:
                 o["read_tries"] = int(o.get("read_tries") or 0) + 1
-                if o["read_tries"] < 6:
+                if o["read_tries"] < FINAL_TRIES:
                     o["retry"] = self.now() + min(RETRY_MAX_S, RETRY_S * 2 ** (o["read_tries"] - 1))
                     self.save(q)
                     return
@@ -2117,11 +2158,25 @@ class Engine:
                 self.problem(f"{mk.window_name(q['coin'], q['start'])} {mk.SIDES_CN[side]}方的最终成交读不到，按已知的记，请核对", key="unverified")
                 self.save(q)
                 return
-            got = fills.get(o["id"], D(0))
-            self.note_fill(q, side, got, at=float(o.get("gone") or self.now()))
-            o.update(state="final", final_at=self.now(), by_trades=True, note=(o.get("note") or "") + "；最终记录读不到，按成交记录")
-            if q["phase"] == "active" and got < dnum(q["shares"]) * (1 - PAIR_DUST) \
-                    and self.now() < q["start"] - self.ms(q["coin"]).cancel_s:
+            if o["state"] != "gone":  # moved on while the trades were read
+                return
+            self.note_fill(q, side, fills.get(o["id"], D(0)), at=float(o.get("gone") or self.now()))
+            got = dnum(o.get("filled"))   # the trades or a snapshot before, whichever saw more
+            size = dnum(q["shares"])
+            withdraw = q["phase"] == "active" and got < size - max(size * PAIR_DUST, SHORT_DUST) \
+                and self.now() < q["start"] - self.ms(q["coin"]).cancel_s
+            if withdraw and int(o.get("short_reads") or 0) < SHORT_READS:
+                # Short of its size by the trades: they may not list its last fills yet (they come late at times). Read
+                # again before the pair is broken (audit 12-08: an order eaten whole, no record of it and the trades
+                # behind, closed the window and left what it bought unpaired)
+                o["short_reads"] = int(o.get("short_reads") or 0) + 1
+                o["short_at"] = self.now()
+                o["retry"] = self.now() + SHORT_READ_S
+                self.save(q)
+                return
+            o.update(state="final", final_at=self.now(), by_trades=True, note=(o.get("note") or "") + (
+                f"；最终记录一直读不到（{unread}），到期后按成交记录" if unread else "；最终记录读不到，按成交记录"))
+            if withdraw:
                 # off the book short of its size and no record to say why (cancelled, expired, gone with the market):
                 # the window is withdrawn as for a cancel the record shows. It stayed open, the other side resting on
                 # its own with nothing to pair what it bought (audit 12-07)
@@ -2670,7 +2725,8 @@ class Engine:
         except ValueError:
             before = None
         if isinstance(before, dict):
-            changes = [[k, str(before.get(k, "")), v] for k, v in values.items() if str(before.get(k, "")) != v]
+            # the same setting however written (12-08: the levels read back as 48-40x20 where they were listed one by one)
+            changes = [[k, str(before.get(k, "")), v] for k, v in values.items() if not config.same_value(k, str(before.get(k, "")), v)]
             if changes:
                 self.settings_log.append({"at": round(self.now(), 1), "via": via, "changes": changes})
                 self.put("settings_log", json.dumps(list(self.settings_log), ensure_ascii=False))
@@ -2758,7 +2814,12 @@ class Engine:
 
     async def emergency(self) -> str:
         """Pause, and cancel at once every order the bot signed (by id, an unknown one by its hash); with
-        PREOPEN_KEY_EXCLUSIVE=on also every open order of the API key. The cancel loop keeps at whatever is left."""
+        PREOPEN_KEY_EXCLUSIVE=on also every open order of the API key. The cancel loop keeps at whatever is left. A
+        resume asked meanwhile waits for it (self.ops)."""
+        async with self.ops:
+            return await self._emergency()
+
+    async def _emergency(self) -> str:
         n = self.pause("网页上点了 🛑 紧急停止")
         extra = ""
         if self.s.key_exclusive:
@@ -2773,7 +2834,8 @@ class Engine:
             await self.cancel_pass(sweep_all=True)
         except Exception as error:
             self.problem(f"紧急停止：撤单出错（{error}），撤单循环继续撤", key="emergency")
-        left = sum(1 for q in self.open_quotes() for o in q["orders"].values() if o["state"] in MAY_REST)
+        left = self.may_rest()   # the late answers' and the sends judged refused too (audit 12-08: "all cancelled"
+                                 # was said while those rested)
         text = f"已暂停，{n} 场在撤单{extra}" + (f"；还有 {left} 张在撤/核对中，撤单循环继续" if left else "；本程序的挂单都已撤掉")
         self.notify(f"🛑 紧急停止：{text}")
         return text
@@ -2795,6 +2857,11 @@ class Engine:
         self.put("pause_note", json.dumps(self.pause_note, ensure_ascii=False))
         LOG.warning("暂停：%s %s", why, detail)
         return self.close_all("暂停") if close else 0
+
+    def pause_mark(self) -> str:
+        """Which pause this is ("-": none): a resume confirmation offered under one is not taken under another (a tap
+        held back does not undo a pause made after it was offered; audit 12-08)."""
+        return f"{float(self.pause_note.get('at') or 0):.3f}" if self.paused else "-"
 
     def restore_pause(self, paused: bool, note: dict[str, Any]) -> None:
         """The pause as it was before a pause on record for a while (switch_live), nothing else done."""
@@ -2886,12 +2953,22 @@ class Engine:
             await asyncio.sleep(max(0.0, min(pause, end - time.monotonic())))
         return self.may_rest()
 
+    def stray_done(self, order_id: str) -> None:
+        self.strays.discard(order_id)
+        self.stray_until.pop(order_id, None)
+
+    def strays_left(self, now: float) -> int:
+        """The late answers' orders that may still rest: each until the CLOB answers for it or its signed expiry passes
+        (audit 12-08: one the CLOB left out of its answer was asked for ever, and every switch to paper refused)."""
+        return sum(1 for i in self.strays if now < self.stray_until.get(i, float("inf")))
+
     def may_rest(self) -> int:
         """Orders that may still rest: the records' (MAY_REST), the late answers' (strays) and the sends judged
         refused not answered for yet (ghosts): a switch to paper trading or the exit counts them all (audit 12-07)."""
         now = self.now()
-        return (sum(1 for q in self.open_quotes() for o in q["orders"].values() if o["state"] in MAY_REST)
-                + len(self.strays) + sum(1 for g in self.ghosts.values() if not g.get("answered") and now < float(g.get("start") or 0)))
+        return (sum(1 for q in self.open_quotes() if now < float(q["expiration"]) + EXPIRED_MARGIN_S   # past its
+                    for o in q["orders"].values() if o["state"] in MAY_REST)   # signed expiry an order rests nowhere
+                + self.strays_left(now) + sum(1 for g in self.ghosts.values() if not g.get("answered") and now < float(g.get("start") or 0)))
 
     def withdraw_waits(self, begun: float) -> int:
         """The orders a withdrawal begun at `begun` still waits for: an open one (its cancel not answered); one whose
@@ -2902,11 +2979,12 @@ class Engine:
         now = self.now()
         n = 0
         for q in self.open_quotes():
-            live = now < float(q["expiration"]) + EXPIRED_MARGIN_S
+            if now >= float(q["expiration"]) + EXPIRED_MARGIN_S:
+                continue
             for o in q["orders"].values():
                 if o["state"] == "open":
                     n += 1
-                elif o["state"] in UNSURE and live:
+                elif o["state"] in UNSURE:
                     if q["slug"] in self.placing:
                         n += 1
                     elif o.get("hash") and self.id_is_hash is not False:
@@ -2915,7 +2993,7 @@ class Engine:
                         n += not q.get("swept")
         # an order that answered after its record was judged, a send judged refused: cancelled until the CLOB answers
         # (audit 12-07: not waited for, the exit or a switch to paper trading left them resting)
-        n += len(self.strays) + sum(1 for g in self.ghosts.values() if not g.get("answered") and now < float(g.get("start") or 0))
+        n += self.strays_left(now) + sum(1 for g in self.ghosts.values() if not g.get("answered") and now < float(g.get("start") or 0))
         return n
 
     async def wind_down(self, tasks: list[asyncio.Task]) -> int:

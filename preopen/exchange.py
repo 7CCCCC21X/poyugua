@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from decimal import ROUND_UP, Decimal as D
 from typing import Any, Callable, Protocol
 
+from .redact import register
+
 LOG = logging.getLogger(__name__)
 BATCH = 15                      # POST /orders takes 1 to 15 orders
 POSTS_IN_FLIGHT = 1             # the account's order POSTs at a time: the CLOB times out bursts of concurrent submissions
@@ -118,6 +120,8 @@ class OrderSpec:
     expiration: int     # the stated GTD expiration; the order lives until 60 s before it
     neg_risk: bool = False
     market: str = ""    # the condition id (the paper book keeps it; the CLOB knows it from the token)
+    level: int = 0      # the window's level (0: the first, nearest the money): a request with a first level goes ahead
+                        # of the waiting requests of deeper levels only
 
 
 @dataclass
@@ -134,6 +138,8 @@ class Placed:
     whole: bool = False         # the refusal was for the whole request (an HTTP error), not for this order alone
     batch: int = 0              # orders in the request it went in
     http: int = 0               # the HTTP status of a refused request
+    alone: bool = False         # the wait is this order's window's alone ("order timed out" for it), not the account's
+    sent: bool = True           # False: not one byte of it was sent (a stop, an earlier batch refused): nothing rests
 
 
 @dataclass
@@ -177,6 +183,12 @@ class Cancelled:
     throttle: tuple[str, float] | None = None   # a later chunk was refused (429, restart): (reason, seconds); its ids are in neither list
     unanswered: set[str] = field(default_factory=set)   # ids of the chunks not answered (refused, failed): asked again
     error: str = ""                                     # why a later chunk failed (not a refusal before processing)
+
+
+def held(results: Any) -> Placed | None:
+    """The answer that holds what waits to be sent: a refusal of the whole account before processing (a 429, a restart,
+    a request timed out). One order's own "order timed out" holds its window alone."""
+    return next((r for r in results if r.status == "not_sent" and r.wait > 0 and not r.alone), None)
 
 
 class Throttled(Exception):
@@ -524,6 +536,11 @@ class LiveExchange:
         if s.relayer_key:
             kwargs["api_key"] = RelayerApiKey(key=s.relayer_key, address=s.relayer_address)
         self.client = await AsyncSecureClient.create(**kwargs)
+        try:   # derived from the key when not given: blotted out of the logs and messages like the given ones
+            creds = self.client.credentials
+            register(creds.key, creds.secret, creds.passphrase)
+        except Exception as error:
+            LOG.debug("API 凭证：%s", type(error).__name__)
         self.wallet = str(self.client.wallet)
         self.wallet_type = str(self.client.wallet_type)
         LOG.info("Polymarket 账户 %s（%s），签名地址 %s", self.wallet, self.wallet_type, self.client.signer)
@@ -574,7 +591,7 @@ class LiveExchange:
             signed.append((spec, order, order_hash(order, neg_risk=spec.neg_risk)))
         if signed and (self._stopped or epoch != self._epoch):   # a pause, a stop or a switch while signing: not sent
             for spec, _, _ in signed:
-                out[spec.ref] = Placed(spec.ref, "not_sent", code="stopped", message="签名时已暂停或停止，没发")
+                out[spec.ref] = Placed(spec.ref, "not_sent", code="stopped", message="签名时已暂停或停止，没发", sent=False)
             return [out[s.ref] for s in specs]
         if signed and on_signed is not None:
             on_signed([(spec.ref, h, int(o.salt)) for spec, o, h in signed])  # durable before the first byte is sent
@@ -585,10 +602,15 @@ class LiveExchange:
     async def _submit(self, signed: list[tuple[OrderSpec, Any, str]]) -> dict[str, Placed]:
         """Hand signed orders to the sender and wait for their answers. One POST of the account is in flight at a time;
         orders signed meanwhile by the other workers wait and go together, up to 15 to a POST (a window's orders are
-        never split while they fit)."""
+        never split while they fit). Orders with a first level go ahead of those waiting with deeper levels only: a
+        market's first level is the race for the queue, and a window's deeper levels (up to 19, 38 orders, three POSTs)
+        must not hold another market's opening back (12-08)."""
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
-        self._outbox.append((signed, future))
+        at = len(self._outbox)
+        if any(spec.level == 0 for spec, _, _ in signed):
+            at = next((i for i, (group, _) in enumerate(self._outbox) if all(spec.level > 0 for spec, _, _ in group)), at)
+        self._outbox.insert(at, (signed, future))
         if self._wake is None:
             self._wake = asyncio.Event()
         self._senders = [t for t in self._senders if not t.done()]
@@ -608,7 +630,8 @@ class LiveExchange:
         n = 0
         for signed, future in waiting:
             if not future.done():
-                future.set_result({spec.ref: Placed(spec.ref, "not_sent", code="stopped", message=reason, hash=h, salt=int(o.salt))
+                future.set_result({spec.ref: Placed(spec.ref, "not_sent", code="stopped", message=reason, hash=h, salt=int(o.salt),
+                                                    sent=False)
                                    for spec, o, h in signed})
                 n += len(signed)
         return n
@@ -654,13 +677,13 @@ class LiveExchange:
             for signed, future in groups:
                 if not future.done():
                     future.set_result({spec.ref: results[spec.ref] for spec, _, _ in signed})
-            stopped = next((r for r in results.values() if r.status == "not_sent" and r.wait > 0), None)
+            stopped = held(results.values())
             if stopped is not None:  # refused before processing (429, a restart, timed out): what waits is not sent
                 waiting, self._outbox = self._outbox, []
                 for signed, future in waiting:
                     if not future.done():
                         future.set_result({spec.ref: Placed(spec.ref, "not_sent", code=stopped.code, message="前一批被拒，没发",
-                                                            hash=h, salt=int(o.salt), wait=stopped.wait)
+                                                            hash=h, salt=int(o.salt), wait=stopped.wait, sent=False)
                                            for spec, o, h in signed})
 
     async def _post_apart(self, groups: list[list[tuple[OrderSpec, Any, str]]], epoch: int | None = None) -> dict[str, Placed]:
@@ -671,11 +694,11 @@ class LiveExchange:
         for signed in groups:
             if stopped is not None:
                 out.update({spec.ref: Placed(spec.ref, "not_sent", code=stopped.code, message="前一批被拒，没发", hash=h,
-                                             salt=int(o.salt), wait=stopped.wait) for spec, o, h in signed})
+                                             salt=int(o.salt), wait=stopped.wait, sent=False) for spec, o, h in signed})
                 continue
             got = await self._post(signed, epoch)
             out.update(got)
-            stopped = next((r for r in got.values() if r.status == "not_sent" and r.wait > 0), None)
+            stopped = held(got.values())
         return out
 
     async def _post(self, signed: list[tuple[OrderSpec, Any, str]], epoch: int | None = None) -> dict[str, Placed]:
@@ -691,14 +714,15 @@ class LiveExchange:
             if stopped is not None:  # an earlier batch was refused before processing: the rest is not sent
                 for spec, o, h in batch:
                     out[spec.ref] = Placed(spec.ref, "not_sent", code=stopped.code, message="前一批被拒，没发", hash=h,
-                                           salt=int(o.salt), wait=stopped.wait)
+                                           salt=int(o.salt), wait=stopped.wait, sent=False)
                 continue
             self.recover()
             await self.orders.take(len(batch))
             if self._stopped or (epoch is not None and epoch != self._epoch):   # paused or stopped while it waited
                 stopped = Placed("", "not_sent", code="stopped", message="等发的时候已暂停或停止，没发")
                 for spec, o, h in batch:
-                    out[spec.ref] = Placed(spec.ref, "not_sent", code="stopped", message=stopped.message, hash=h, salt=int(o.salt))
+                    out[spec.ref] = Placed(spec.ref, "not_sent", code="stopped", message=stopped.message, hash=h, salt=int(o.salt),
+                                           sent=False)
                 continue
             self.sent.append([time.monotonic(), len(batch), True])
             try:
@@ -763,11 +787,13 @@ class LiveExchange:
                     code = str(getattr(r, "code", "unknown"))
                     if code == "unknown":  # words the SDK does not map: the documented ones are
                         code = refusal_code(message, code)
-                    if code == "timed_out":  # "order timed out" for this order alone: as for the whole request's (a
-                        # 500), off the book, sent again after the backoff (audit 12-07: a refusal sent again at once,
-                        # the backoff reset by the 200 it came in)
+                    if code == "timed_out":  # "order timed out" for this order alone: off the book, its window sent
+                        # again after the backoff (audit 12-07: a refusal sent again at once, the backoff reset by the
+                        # 200 it came in). Its window's alone: the request was processed, the other orders in it and
+                        # the other windows waiting go on (audit 12-08: every window waiting was answered not sent and
+                        # the whole account held)
                         out[spec.ref] = Placed(spec.ref, "not_sent", code=code, message=message, hash=h, salt=int(o.salt),
-                                               batch=len(batch))
+                                               batch=len(batch), alone=True)
                         timed_out.append(out[spec.ref])
                         continue
                     out[spec.ref] = Placed(spec.ref, "unknown" if code == "duplicated" else "rejected", code=code,
@@ -779,7 +805,6 @@ class LiveExchange:
                 for r in timed_out:
                     r.wait = wait
                     r.message = f"下单超时被拒（连续第 {self._timeouts} 次）：{r.message}"
-                stopped = timed_out[0]   # what follows waits the backoff out
             else:
                 self._timeouts = 0
         return out

@@ -79,8 +79,9 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         reply = await handle("/resume", [])
         self.assertTrue(e.paused)                                           # one tap starts nothing
         self.assertIn("确定恢复挂单吗", reply.text)
-        self.assertEqual(reply.markup["inline_keyboard"][0][0]["callback_data"], CONFIRM_RESUME)
-        self.assertEqual(await handle("/" + CONFIRM_RESUME, []), "▶️ 已恢复挂单")
+        mark = reply.markup["inline_keyboard"][0][0]["callback_data"]
+        self.assertEqual(mark, CONFIRM_RESUME + e.pause_mark())             # the pause it was offered under (12-08)
+        self.assertEqual(await handle("/" + mark, []), "▶️ 已恢复挂单")
         self.assertFalse(e.paused)
 
     async def test_the_daily_button_keeps_the_reviews_scope(self):
@@ -101,7 +102,8 @@ class PageTest(unittest.TestCase):
         self.assertNotIn("<script src=", self.page.split("<body>")[0])
         self.assertIn("telegram-web-app.js", self.page)                    # loaded after the page, waited for briefly
         self.assertIn("if (inTelegram) loadTelegram(6000)", self.page)        # inside Telegram, waited for
-        self.assertIn('window.addEventListener("load", () => loadTelegram(0)', self.page)   # in a browser, after the page
+        self.assertNotIn("loadTelegram(0)", self.page)                       # in a browser, not at all (audit 12-08)
+        self.assertIn("else go(state.tab);", self.page)
 
     def test_controls_a_keyboard_reaches_and_names(self):
         self.assertIsNone(re.search(r'<span class="chip[ "]', self.page))

@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 import httpx
+
+from .redact import redact
 
 LOG = logging.getLogger(__name__)
 API = "https://api.telegram.org"
@@ -39,10 +42,16 @@ COMMANDS = [("status", "状态"), ("check", "体检"), ("probe", "只读探测�
             ("days", "每日盈亏：/days、/days 7（最近 7 天）、/days btc、/days 11-18 11-28"),
             ("deposits", "充值提现记录：/deposits、/deposits 7（最近 7 天）、/deposits 11-29"), ("help", "说明和按钮")]
 CONFIRM_PAUSE = "pause!"  # callback data of the inline 确认 button: the handler is asked "/pause!"
-CONFIRM_RESUME = "resume!"  # ...and of resuming (the web page asks first too)
+CONFIRM_RESUME = "resume!"  # ...and of resuming (the web page asks first too), followed by the pause it was offered
+                            # under (Engine.pause_mark): one tapped after a later pause is refused (audit 12-08)
+CONFIRM_TTL_S = 60        # a resume confirmed (tapped, or /resume! typed) later than this after it was offered or
+                          # sent is refused: asked again (audit 12-08: a tap held back undid an emergency stop made after)
 REPORT_BUTTONS = ("set_", "chk_", "exp_", "rev_", "day_")   # buttons under a report: the report stays, the answer comes after it
 CANCEL = "cancel"
-UPDATES_AT_ONCE = 4       # commands and taps handled at once: a slow one (an export, a withdrawal) does not hold ⏸ or 🛑 back
+UPDATES_AT_ONCE = 4       # commands and taps handled at once: a slow one (an export, a withdrawal) does not hold the others
+PRIORITY = {"/pause", "/resume", "/status", "/preopen", "/" + CONFIRM_PAUSE, "/" + CONFIRM_RESUME}   # ...and these
+                          # (and their confirmations, 取消 too) are not held by slow ones at all: they take no turn
+                          # (audit 12-08: four slow taps held ⏸ back, and a resume confirmation queued behind them)
 CALLBACK_WAIT_S = 5.0     # a tap's result waited for this long before the tap is answered "处理中…" (Telegram drops an
                           # answer later than about 15 s, and the button spins till then); the result follows
 
@@ -90,6 +99,7 @@ class Telegram:
         self.outbox: asyncio.Queue[tuple[str, dict | None, tuple[str, bytes] | None]] = asyncio.Queue(maxsize=500)
         self.offset = 0
         self.keyboard_sent = False
+        self.tapping: set[tuple[Any, str]] = set()   # (message, button) taps being handled: the same tap again waits
 
     def keyboard(self) -> dict:
         return {"keyboard": [[{"text": "📊 状态"}, {"text": "🩺 体检"}, {"text": "🧾 拒单"}],
@@ -103,14 +113,14 @@ class Telegram:
         if markup is None and not self.keyboard_sent:
             markup, self.keyboard_sent = self.keyboard(), True
         try:
-            self.outbox.put_nowait((text[:MAX_LEN], markup, None))
+            self.outbox.put_nowait((redact(text)[:MAX_LEN], markup, None))   # a secret an error quotes never goes out
         except asyncio.QueueFull:
             LOG.warning("Telegram 发件队列满，丢弃：%s", text[:80])
 
     def send_file(self, name: str, data: bytes, caption: str = "") -> None:
         """Queue a file (a document: up to 50 MB through the Bot API), sent in turn after the messages before it."""
         try:
-            self.outbox.put_nowait((caption[:1000], None, (name, data)))
+            self.outbox.put_nowait((redact(caption)[:1000], None, (name, data)))
         except asyncio.QueueFull:
             LOG.warning("Telegram 发件队列满，丢弃文件 %s", name)
 
@@ -178,6 +188,11 @@ class Telegram:
             return
         parts = text.split()
         cmd = parts[0].split("@")[0].lower()
+        age = time.time() - float(msg.get("date") or 0)
+        if cmd == "/" + CONFIRM_RESUME and age > CONFIRM_TTL_S:   # typed long ago (the bot was down, a restart): not now
+            self.send(f"没恢复：这条 /{CONFIRM_RESUME} 是 {age / 60:.0f} 分钟前发的，过期了。要恢复请重新发 /resume",
+                      markup=self.keyboard())
+            return
         try:
             reply = await handle(cmd, parts[1:])
         except Exception as error:
@@ -190,16 +205,52 @@ class Telegram:
         for name, data in (reply.files if reply else []):
             self.send_file(name, data)
 
+    def stale(self, data: str, msg: dict) -> str:
+        """Why a resume confirmation is not taken ("" when it is): offered by a version before the confirmations
+        named their pause, or offered more than CONFIRM_TTL_S ago (the message's own date)."""
+        if not data.startswith(CONFIRM_RESUME):
+            return ""
+        if data == CONFIRM_RESUME:
+            return "没恢复：这个确认按钮是旧版本的，过期了。要恢复请重新发 /resume"
+        age = time.time() - float(msg.get("date") or 0)
+        if age > CONFIRM_TTL_S:
+            return f"没恢复：这个确认是 {age / 60:.0f} 分钟前的，过期了（{CONFIRM_TTL_S} 秒内有效）。要恢复请重新发 /resume"
+        return ""
+
     async def on_callback(self, cb: dict, handle: Handler) -> None:
         msg = cb.get("message") or {}
         mine = self.allowed(msg.get("chat"), cb.get("from"))
         data = str(cb.get("data") or "")
+        tap = (msg.get("message_id"), data)
+        if mine and tap in self.tapping:   # the same button again while its first tap is handled: not done twice
+            try:
+                await self._post("answerCallbackQuery", callback_query_id=cb.get("id"), text="正在处理，请稍候")
+            except Exception as error:
+                LOG.warning("Telegram 按钮应答失败：%s", self.scrub(error))
+            return
+        if mine:
+            self.tapping.add(tap)
+        try:
+            await self.on_tap(cb, msg, data, mine, handle)
+        finally:
+            self.tapping.discard(tap)
+
+    async def on_tap(self, cb: dict, msg: dict, data: str, mine: bool, handle: Handler) -> None:
         result = "只接受管理员的操作"
         markup, files = None, []
         answered = False
+        report = mine and msg.get("message_id") and data.startswith(REPORT_BUTTONS)
+        if report:   # a button under a report: its buttons go at once, so it is not tapped again meanwhile
+            try:
+                await self._post("editMessageReplyMarkup", chat_id=self.chat(), message_id=msg["message_id"],
+                                 reply_markup={"inline_keyboard": []})
+            except Exception as error:
+                LOG.warning("Telegram 按钮应答失败：%s", self.scrub(error))
         if mine:
             if data == CANCEL:
                 result = "已取消"
+            elif why := self.stale(data, msg):
+                result = why
             else:
                 task = asyncio.ensure_future(handle("/" + data, []))
                 done, _ = await asyncio.wait({task}, timeout=CALLBACK_WAIT_S)
@@ -220,11 +271,9 @@ class Telegram:
         try:
             if not answered:
                 await self._post("answerCallbackQuery", callback_query_id=cb.get("id"), text=result[:190])
-            if mine and msg.get("message_id") and data.startswith(REPORT_BUTTONS):
-                # a button under a report (the review, the export's choice): the report stays, its buttons go, the
+            if report:
+                # a button under a report (the review, the export's choice): the report stays, its buttons gone, the
                 # result comes as a message of its own (with its own buttons and files)
-                await self._post("editMessageReplyMarkup", chat_id=self.chat(), message_id=msg["message_id"],
-                                 reply_markup={"inline_keyboard": []})
                 self.send(result, markup=markup)
                 for name, blob in files:
                     self.send_file(name, blob)
@@ -250,12 +299,28 @@ class Telegram:
                 self.offset = max(self.offset, int(u.get("update_id", 0)) + 1)
                 if not (u.get("callback_query") or u.get("message")):
                     continue
-                await slots.acquire()
-                task = asyncio.create_task(self.on_update(u, handle, slots))
+                turn = not self.urgent(u)
+                if turn:
+                    await slots.acquire()
+                task = asyncio.create_task(self.on_update(u, handle, slots if turn else None))
                 running.add(task)
                 task.add_done_callback(running.discard)
 
-    async def on_update(self, u: dict, handle: Handler, slots: asyncio.Semaphore) -> None:
+    def urgent(self, u: dict) -> bool:
+        """An admin's pause, resume or status, or a confirmation (取消 too): handled at once, never after slow ones."""
+        cb = u.get("callback_query")
+        if cb:
+            data = str(cb.get("data") or "")
+            return (self.allowed((cb.get("message") or {}).get("chat"), cb.get("from"))
+                    and (data == CANCEL or data.startswith((CONFIRM_PAUSE, CONFIRM_RESUME))))
+        msg = u.get("message") or {}
+        if not self.allowed(msg.get("chat"), msg.get("from")):
+            return False
+        text = str(msg.get("text") or "").strip()
+        words = BUTTONS.get(text, text).split()
+        return bool(words) and words[0].split("@")[0].lower() in PRIORITY
+
+    async def on_update(self, u: dict, handle: Handler, slots: asyncio.Semaphore | None) -> None:
         try:
             if u.get("callback_query"):
                 await self.on_callback(u["callback_query"], handle)
@@ -264,7 +329,8 @@ class Telegram:
         except Exception:
             LOG.exception("Telegram 处理消息出错")
         finally:
-            slots.release()
+            if slots is not None:
+                slots.release()
 
     async def run(self, handle: Handler) -> None:
         await self.setup()

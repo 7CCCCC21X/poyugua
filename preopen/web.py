@@ -23,7 +23,7 @@ import logging
 import os
 import time
 import urllib.parse
-from typing import Any
+from typing import Any, Callable
 
 LOG = logging.getLogger(__name__)
 COOKIE = "preopen_session"
@@ -32,15 +32,29 @@ SESSION_S = SESSION_DAYS * 86400
 INIT_DATA_MAX_AGE_S = 7 * 86400
 LOGIN_FAILS_MAX = 20                # wrong keys (a login or a Bearer header) from one source in LOGIN_WINDOW_S: that
 LOGIN_WINDOW_S = 600                # source is refused for a while
-LOGIN_FAILS_ALL = 200               # ...and from all sources together: nobody is (a guess spread over many addresses)
+LOGIN_FAILS_ALL = 200               # ...and from all sources together (a guess spread over many addresses): then a source
+LOGIN_FAILS_FRESH = 3               # is refused from its LOGIN_FAILS_FRESH-th wrong key on, one with fewer may still try
+                                    # (audit 12-08: everyone was refused, the operator's right key from a new address too)
+ALERT_EVERY_S = 3600                # wrong keys told to Telegram: the first at once, then at most once in this (in
+                                    # LOGIN_WINDOW_S while too many come from everywhere)
 MAX_BODY = 16 * 1024
 HEADERS_MAX = 64                    # a request's header lines, and their bytes (a line longer than that is refused too)
 HEADER_BYTES_MAX = 16 * 1024
-REQUEST_READ_S = 15                 # the whole request (line, headers, body) read within this, not each line
-CONNECTIONS_MAX = 32                # connections served at once; more are answered 503 at once (the console shares the
+HEAD_READ_S = 5                     # the request line and headers read within this (all of them, not each line)
+LOGIN_READ_S = 5                    # a body not signed in for (the login's key) within this...
+REQUEST_READ_S = 15                 # ...a signed-in request's body within this
+CONNECTIONS_MAX = 64                # connections served at once; more are answered 503 at once (the console shares the
                                     # trading process: a flood of slow connections must not tie it up)
+OPEN_MAX = 32                       # ...of them waiting for a body not signed in for (a login's) at once: the rest are
+                                    # for the signed-in (audit 12-08: 32 bodies that never came, from 4 addresses, shut
+                                    # everyone out, the operator's 🛑 too; a request's sign-in is now read off its head,
+                                    # before any body is waited for)
 SOURCE_CONNECTIONS_MAX = 8          # ...and from one source (WebServer.source): one address cannot take them all (audit
                                     # 12-07: 32 slow uploads from one address shut everyone out, the operator's stop too)
+SHARED_SOURCE = "X-Forwarded-For 多行"   # the source of every request with that header more than once (WebServer.source)
+TRACEBACK_EVERY_S = 60              # a request's unexpected error logged with its traceback at most once in this
+ALERT_SOURCES = 100                 # sources named in the wrong keys' notice (the rest counted)
+FRAME_ANCESTORS = "frame-ancestors 'self' https://*.telegram.org"   # framed only by itself and Telegram's web client
 WRITE_S = 15                        # an answer written within this: a client that stops reading is dropped, not waited for
 CLOSE_S = 3                         # the console's close waits this long for connections still open, then goes on (a
                                     # stuck one held a restart for good)
@@ -51,6 +65,13 @@ REASONS = {200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized"
 
 class TooLarge(ValueError):
     pass
+
+
+def same(a: str, b: str) -> bool:
+    """Two secrets compared in constant time, as bytes: whatever a client sends (letters outside ASCII, a lone
+    surrogate) is just not equal (audit 12-08: compare_digest refuses str with letters outside ASCII, and its TypeError
+    was a 500 with a traceback, never counted as a wrong key)."""
+    return hmac.compare_digest(str(a).encode("utf-8", "surrogatepass"), str(b).encode("utf-8", "surrogatepass"))
 
 
 def session_token(web_key: str, secret: bytes, issued: int) -> str:
@@ -70,7 +91,7 @@ def session_ok(token: str, web_key: str, secret: bytes, now: float) -> bool:
         return False
     if not now - SESSION_S <= int(issued) <= now + 300:
         return False
-    return hmac.compare_digest(token, session_token(web_key, secret, int(issued)))
+    return same(token, session_token(web_key, secret, int(issued)))
 
 
 def check_init_data(init_data: str, bot_token: str, admins: Any, now: float | None = None) -> bool:
@@ -88,15 +109,15 @@ def check_init_data(init_data: str, bot_token: str, admins: Any, now: float | No
         return False
     secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
     candidates = [fields, {k: v for k, v in fields.items() if k != "signature"}]  # with or without the newer signature field
-    if not any(hmac.compare_digest(hmac.new(secret, "\n".join(f"{k}={v}" for k, v in sorted(c.items())).encode(),
-                                            hashlib.sha256).hexdigest(), received) for c in candidates):
+    if not any(same(hmac.new(secret, "\n".join(f"{k}={v}" for k, v in sorted(c.items())).encode("utf-8", "surrogatepass"),
+                             hashlib.sha256).hexdigest(), received) for c in candidates):
         return False
     try:
         auth_date = int(fields.get("auth_date", "0"))
         user = json.loads(fields.get("user", "{}"))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return False
-    if (now or time.time()) - auth_date > INIT_DATA_MAX_AGE_S:
+    if not isinstance(user, dict) or (now or time.time()) - auth_date > INIT_DATA_MAX_AGE_S:
         return False
     allowed = {str(a).strip() for a in ([admins] if isinstance(admins, (str, int)) else admins or ()) if str(a).strip()}
     return str(user.get("id", "")) in allowed
@@ -105,19 +126,25 @@ def check_init_data(init_data: str, bot_token: str, admins: Any, now: float | No
 class WebServer:
     """`app` is the console back end (console.Console): report(), settings(), orders(tab, coin, limit), and the
     coroutines review(query), price_detail(query), csv(kind, query), xlsx(query) (query: the review's filter: time,
-    coins, sort), change(body) and action(body)."""
+    coins, sort), change(body) and action(body). `alert(text)` tells the operator (Telegram) of wrong keys."""
 
     def __init__(self, port: int, app: Any, web_key: str = "", bot_token: str = "", admin_id: str = "", host: str = "0.0.0.0",
-                 session_secret: bytes | None = None):
+                 session_secret: bytes | None = None, alert: Callable[[str], Any] | None = None):
         self.port, self.host = port, host
         self.app = app
         self.web_key, self.bot_token, self.admin_id = web_key, bot_token, admin_id
-        self.secret = session_secret or os.urandom(32)   # the sessions' signing secret (main keeps one in the ledger)
+        self.secret = session_secret or os.urandom(32)   # the sessions' signing secret (main keeps one in a file)
+        self.alert = alert
         self.server: asyncio.base_events.Server | None = None
         self.fails: dict[str, list[float]] = {}   # source -> when its keys were wrong (a login, a Bearer header)
         self.fails_all: list[float] = []
+        self.unreported: dict[str, int] = {}       # wrong keys not told yet, by source (ALERT_SOURCES of them at most)
+        self.unreported_n = 0
+        self.alerted_at = float("-inf")
         self.busy = 0                               # connections being served
+        self.opening = 0                            # ...waiting for a body not signed in for (OPEN_MAX)
         self.serving: dict[str, int] = {}           # ...of each source
+        self.trouble_at, self.trouble_quiet = float("-inf"), 0   # the last traceback logged, and those not since
 
     @property
     def sign_in_ready(self) -> bool:
@@ -135,27 +162,38 @@ class WebServer:
             except asyncio.TimeoutError:
                 LOG.warning("网页控制台：还有连接没断开，不等了")
 
-    def authorized(self, headers: dict[str, str]) -> bool:
+    def signed_in(self, headers: dict[str, str]) -> str:
+        """How the request signed in: "telegram" (the Mini App's initData), "cookie" (a session), "bearer" (WEB_KEY in
+        the Authorization header), "" not."""
         if check_init_data(headers.get("x-telegram-init-data", ""), self.bot_token, self.admin_id):
-            return True
+            return "telegram"
         if not self.web_key:
-            return False
+            return ""
         cookies = dict(part.strip().split("=", 1) for part in headers.get("cookie", "").split(";") if "=" in part)
         if session_ok(cookies.get(COOKIE, ""), self.web_key, self.secret, time.time()):
-            return True
+            return "cookie"
         bearer = headers.get("authorization", "")
-        return bearer.startswith("Bearer ") and hmac.compare_digest(bearer[7:].strip(), self.web_key)
+        return "bearer" if bearer.startswith("Bearer ") and same(bearer[7:].strip(), self.web_key) else ""
+
+    def authorized(self, headers: dict[str, str]) -> bool:
+        return bool(self.signed_in(headers))
 
     @staticmethod
     def source(headers: dict[str, str]) -> str:
         """Who is asking: the address the proxy in front (Railway's) put last in X-Forwarded-For (an address the
-        client wrote there itself comes before it), else the connection's own."""
+        client wrote there itself comes before it), else the connection's own. A request with that header more than
+        once is not one the proxy makes of itself: all of them are one source (SHARED_SOURCE), and none is charged to
+        an address its client wrote (audit 12-08: the last line was taken, and the client's line could come last)."""
+        if headers.get("_xff_many"):
+            return SHARED_SOURCE
         forwarded = [part.strip() for part in headers.get("x-forwarded-for", "").split(",") if part.strip()]
         return forwarded[-1] if forwarded else headers.get("_peer", "") or "?"
 
     def locked(self, source: str, now: float) -> bool:
-        """Too many wrong keys lately, from this source or from all of them: refused without a look at the key. Every
-        source's old failures go (audit 12-07: only the asking source's did, so the sources once wrong piled up)."""
+        """Too many wrong keys lately: from this source (LOGIN_FAILS_MAX), or from all of them (LOGIN_FAILS_ALL) and
+        this source wrong LOGIN_FAILS_FRESH times too: refused without a look at the key. A source with fewer wrong
+        keys may still try while all of them are too many: the operator's right key from a new address is not refused
+        for a guess spread over many others (audit 12-08). Every source's old failures go (audit 12-07)."""
         self.fails_all = [t for t in self.fails_all if now - t < LOGIN_WINDOW_S]
         for s in list(self.fails):
             kept = [t for t in self.fails[s] if now - t < LOGIN_WINDOW_S]
@@ -163,56 +201,125 @@ class WebServer:
                 self.fails[s] = kept
             else:
                 del self.fails[s]
-        return len(self.fails.get(source, ())) >= LOGIN_FAILS_MAX or len(self.fails_all) >= LOGIN_FAILS_ALL
+        mine = len(self.fails.get(source, ()))
+        return mine >= LOGIN_FAILS_MAX or (len(self.fails_all) >= LOGIN_FAILS_ALL and mine >= LOGIN_FAILS_FRESH)
 
     def failed(self, source: str, now: float) -> None:
         self.fails.setdefault(source, []).append(now)
         self.fails_all.append(now)
-        if len(self.fails_all) in (LOGIN_FAILS_MAX, LOGIN_FAILS_ALL):
-            LOG.warning("网页控制台：%d 分钟内 %d 次密码错误（最近一次来自 %s）", LOGIN_WINDOW_S // 60, len(self.fails_all), source)
+        self.unreported_n += 1
+        if source in self.unreported or len(self.unreported) < ALERT_SOURCES:
+            self.unreported[source] = self.unreported.get(source, 0) + 1
+        flood = len(self.fails_all) >= LOGIN_FAILS_ALL
+        if now - self.alerted_at >= (LOGIN_WINDOW_S if flood else ALERT_EVERY_S):
+            self.tell_fails(now, flood)
+
+    def tell_fails(self, now: float, flood: bool) -> None:
+        """The wrong keys since the last word, to the log and the operator: the first at once, then at most once an
+        hour (audit 12-08: a guess kept under the limits went unnoticed, a log line at the 20th and the 200th only)."""
+        top = sorted(self.unreported.items(), key=lambda kv: -kv[1])[:3]
+        where = "、".join(f"{s} {n} 次" for s, n in top) + (f" 等 {len(self.unreported)} 个来源" if len(self.unreported) > 3 else "")
+        text = (f"🔐 网页控制台：{'上次提醒以来' if self.alerted_at > float('-inf') else ''}{self.unreported_n} 次密钥错误（{where}）"
+                + (f"；{LOGIN_WINDOW_S // 60} 分钟内各处共错了 {len(self.fails_all)} 次，错过 {LOGIN_FAILS_FRESH} 次的来源先不让试"
+                   if flood else "")
+                + "。不是你自己输错的话：换一个更长的随机 WEB_KEY（Railway 的 Variables 里），已登录的会话会全部失效")
+        LOG.warning(text)
+        self.unreported.clear()
+        self.unreported_n, self.alerted_at = 0, now
+        if self.alert:
+            try:
+                self.alert(text)
+            except Exception as error:  # a notice never stops an answer
+                LOG.warning("网页控制台：提醒没发出去：%s", error)
+
+    def trouble(self) -> None:
+        """A request's unexpected error (called in its except): the traceback logged at most once in TRACEBACK_EVERY_S
+        (audit 12-08: one per request, a flood of them a flood of log lines on the trading loop)."""
+        now = time.monotonic()
+        if now - self.trouble_at < TRACEBACK_EVERY_S:
+            self.trouble_quiet += 1
+            return
+        LOG.exception("网页请求出错" + (f"（上次记下以来另有 {self.trouble_quiet} 次没记）" if self.trouble_quiet else ""))
+        self.trouble_at, self.trouble_quiet = now, 0
+
+    @staticmethod
+    def cross_site(headers: dict[str, str]) -> str:
+        """Why a write signed in by its cookie is not taken: one the browser says came from another site, or whose
+        Origin is not this console's (audit 12-08: a write's guard was "application/json" anywhere in Content-Type,
+        which a form on another site of the same domain can send without asking; the cookie's SameSite=Lax alone was
+        left). A request without these (no browser) is not one a cookie came with unasked."""
+        site = headers.get("sec-fetch-site", "").strip().lower()
+        if site:
+            return "" if site in ("same-origin", "none") else "cross-site request"
+        origin = headers.get("origin", "").strip()
+        if not origin:
+            return ""
+        own = {h.strip().lower() for h in (headers.get("host", "") + "," + headers.get("x-forwarded-host", "")).split(",") if h.strip()}
+        return "" if urllib.parse.urlsplit(origin).netloc.lower() in own else "cross-origin request"
 
     @staticmethod
     def _json(status: int, data: Any, extra: list[tuple[str, str]] | None = None) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         return status, "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False, default=str).encode(), extra or []
 
     async def respond(self, method: str, target: str, headers: dict[str, str], body: bytes) -> tuple[int, str, bytes, list[tuple[str, str]]]:
+        """One request: gate() on its head, then route() with its body."""
         parts = urllib.parse.urlsplit(target)
-        path, query = parts.path, dict(urllib.parse.parse_qsl(parts.query))
+        answer, _ = await self.gate(method, parts.path, headers)
+        if answer is not None:
+            return answer
+        return await self.route(method, parts, headers, body)
+
+    async def gate(self, method: str, path: str, headers: dict[str, str]) -> tuple[tuple[int, str, bytes, list[tuple[str, str]]] | None, str]:
+        """What a request's head decides alone, its body not waited for: the answer (the page, /health, not found, not
+        signed in, too many wrong keys, a write from another site), or None and how it signed in ("login": the login
+        itself, its key in the body). Audit 12-08: every body was waited for, 15 s, before its sign-in was looked at."""
         if path == "/health":
-            return 200, "text/plain; charset=utf-8", b"ok", []
+            return (200, "text/plain; charset=utf-8", b"ok", []), ""
         if path in ("/", "/index.html", "/control", "/journal"):
             if method != "GET":
-                return 405, "text/plain", b"", []
-            return 200, "text/html; charset=utf-8", PAGE_HTML, []
+                return (405, "text/plain", b"", []), ""
+            return (200, "text/html; charset=utf-8", PAGE_HTML, [("Content-Security-Policy", FRAME_ANCESTORS)]), ""
         source, now = self.source(headers), time.time()
         if path == "/api/login":
             if method != "POST":
-                return 405, "text/plain", b"", []
+                return (405, "text/plain", b"", []), ""
             if self.locked(source, now):
-                return self._json(429, {"error": "too many attempts"})
+                return self._json(429, {"error": "too many attempts"}), ""
+            return None, "login"
+        if not path.startswith("/api/"):
+            return (404, "text/plain", b"not found", []), ""
+        bearer = headers.get("authorization", "")
+        if bearer.startswith("Bearer "):  # the key in a header: held to the login's limits (audit 11-27: it was not,
+            if self.locked(source, now):   # so it could be guessed at full speed)
+                return self._json(429, {"error": "too many attempts"}), ""
+            if not (self.web_key and same(bearer[7:].strip(), self.web_key)):
+                self.failed(source, now)
+                await asyncio.sleep(1.0)
+                return self._json(401, {"error": "sign in", "web_key": bool(self.web_key)}), ""
+        how = self.signed_in(headers)
+        if not how:
+            return self._json(401, {"error": "sign in", "web_key": bool(self.web_key)}), ""
+        if method == "POST" and how == "cookie" and (why := self.cross_site(headers)):
+            return self._json(403, {"error": why}), ""
+        return None, how
+
+    async def route(self, method: str, parts: urllib.parse.SplitResult, headers: dict[str, str], body: bytes) -> tuple[int, str, bytes, list[tuple[str, str]]]:
+        """A request gate() let through, with its body."""
+        path, query = parts.path, dict(urllib.parse.parse_qsl(parts.query))
+        if path == "/api/login":
+            source, now = self.source(headers), time.time()
             try:
-                key = str(json.loads(body or b"{}").get("key", ""))
-            except (ValueError, AttributeError):
+                data = json.loads(body or b"{}")
+                key = str(data.get("key", "")) if isinstance(data, dict) else ""
+            except (ValueError, RecursionError):   # a body that is not JSON (or nested past the parser) is a wrong key
                 key = ""
-            if not self.web_key or not hmac.compare_digest(key, self.web_key):
+            if not self.web_key or not same(key, self.web_key):
                 self.failed(source, now)
                 await asyncio.sleep(1.0)
                 return self._json(401, {"error": "wrong key"})
             cookie = (f"{COOKIE}={session_token(self.web_key, self.secret, int(now))}; Path=/; Max-Age={SESSION_S}; HttpOnly; "
                       "Secure; SameSite=Lax")
             return self._json(200, {"ok": True}, [("Set-Cookie", cookie)])
-        if not path.startswith("/api/"):
-            return 404, "text/plain", b"not found", []
-        bearer = headers.get("authorization", "")
-        if bearer.startswith("Bearer "):  # the key in a header: held to the login's limits (audit 11-27: it was not,
-            if self.locked(source, now):   # so it could be guessed at full speed)
-                return self._json(429, {"error": "too many attempts"})
-            if not (self.web_key and hmac.compare_digest(bearer[7:].strip(), self.web_key)):
-                self.failed(source, now)
-                await asyncio.sleep(1.0)
-                return self._json(401, {"error": "sign in", "web_key": bool(self.web_key)})
-        if not self.authorized(headers):
-            return self._json(401, {"error": "sign in", "web_key": bool(self.web_key)})
         if method == "GET":
             if path == "/api/status":  # with the page's version: a page left open across a deploy reloads itself
                 return self._json(200, {**self.app.report(), "page": PAGE_VERSION})
@@ -246,13 +353,13 @@ class WebServer:
             return 404, "text/plain", b"not found", []
         if method != "POST":
             return 405, "text/plain", b"", []
-        if "application/json" not in headers.get("content-type", ""):
-            return self._json(400, {"error": "json only"})
+        if headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":   # the media type itself
+            return self._json(400, {"error": "json only"})   # (audit 12-08: "text/plain; x=application/json" passed)
         try:
             data = json.loads(body or b"{}")
             if not isinstance(data, dict):
                 raise ValueError
-        except ValueError:
+        except (ValueError, RecursionError):
             return self._json(400, {"error": "bad json"})
         if path == "/api/settings":
             ok, message = await self.app.change(data)
@@ -268,13 +375,14 @@ class WebServer:
 
     async def _read_head(self, reader: asyncio.StreamReader) -> tuple[str, str, dict[str, str], int]:
         """One request's line and at most HEADERS_MAX header lines of HEADER_BYTES_MAX bytes in all, and the length of
-        its body (read once its source is known to have a connection to spare)."""
+        its body (read once gate() let it through). X-Forwarded-For more than once: its lines joined in order, and
+        marked (source()); a header named like the server's own marks (_peer, _xff_many) is not taken."""
         line = await reader.readline()
         parts = line.decode("latin-1").split()
         if len(parts) < 2:
             raise ValueError("bad request line")
         headers: dict[str, str] = {}
-        size = 0
+        size, forwarded = 0, []
         while True:
             raw = await reader.readline()
             if raw in (b"\r\n", b"\n", b""):
@@ -283,7 +391,16 @@ class WebServer:
             if len(headers) >= HEADERS_MAX or size > HEADER_BYTES_MAX:
                 raise TooLarge("headers")
             name, _, value = raw.decode("latin-1").partition(":")
-            headers[name.strip().lower()] = value.strip()
+            name = name.strip().lower()
+            if name.startswith("_"):
+                continue
+            if name == "x-forwarded-for":
+                forwarded.append(value.strip())
+            headers[name] = value.strip()
+        if forwarded:
+            headers["x-forwarded-for"] = ", ".join(forwarded)
+            if len(forwarded) > 1:
+                headers["_xff_many"] = "1"
         length = int(headers.get("content-length") or 0)
         if length > MAX_BODY or length < 0:
             raise TooLarge("body")
@@ -322,39 +439,49 @@ class WebServer:
 
     async def _answer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         status, ctype, payload, extra = 500, "text/plain", b"", []
-        source = ""
+        source = ""   # the source whose body not signed in for is waited for (counted in opening and serving)
         try:
-            loop = asyncio.get_running_loop()
-            end = loop.time() + REQUEST_READ_S   # the whole request (line, headers, body) within this
-            method, target, headers, length = await asyncio.wait_for(self._read_head(reader), REQUEST_READ_S)
+            method, target, headers, length = await asyncio.wait_for(self._read_head(reader), HEAD_READ_S)
             peer = writer.get_extra_info("peername")
             headers["_peer"] = str(peer[0]) if isinstance(peer, tuple) and peer else ""   # set here, never by the client
-            who = self.source(headers)
-            if self.serving.get(who, 0) >= SOURCE_CONNECTIONS_MAX:   # this source has its share: its body not waited for
-                await self._skip_input(reader)
-                status, ctype, payload = 429, "text/plain", b"too many connections"
-            else:
-                source = who
-                self.serving[source] = self.serving.get(source, 0) + 1
-                body = await asyncio.wait_for(reader.readexactly(length), max(0.0, end - loop.time())) if length else b""
-                status, ctype, payload, extra = await self.respond(method, target, headers, body)
+            parts = urllib.parse.urlsplit(target)
+            answer, how = await self.gate(method, parts.path, headers)
+            if answer is not None:   # decided by the head: its body (if any) not waited for
+                if length:
+                    await self._skip_input(reader)
+                status, ctype, payload, extra = answer
+            elif how == "login" and length:   # a body not signed in for: OPEN_MAX at once, a source's share of them
+                who = self.source(headers)
+                if self.serving.get(who, 0) >= SOURCE_CONNECTIONS_MAX or self.opening >= OPEN_MAX:
+                    await self._skip_input(reader)
+                    status, ctype, payload = (429, "text/plain", b"too many connections") if self.serving.get(who, 0) \
+                        >= SOURCE_CONNECTIONS_MAX else (503, "text/plain", b"busy")
+                else:
+                    source = who
+                    self.serving[source] = self.serving.get(source, 0) + 1
+                    self.opening += 1
+                    body = await asyncio.wait_for(reader.readexactly(length), LOGIN_READ_S)
+                    status, ctype, payload, extra = await self.route(method, parts, headers, body)
+            else:   # signed in (or a login with no body): the body within REQUEST_READ_S
+                body = await asyncio.wait_for(reader.readexactly(length), REQUEST_READ_S) if length else b""
+                status, ctype, payload, extra = await self.route(method, parts, headers, body)
         except TooLarge as error:
             status, ctype, payload = (413 if str(error) == "body" else 431), "text/plain", b"too large"
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError, ValueError):
             status, ctype, payload = 400, "text/plain", b"bad request"
         except Exception:
-            LOG.exception("网页请求出错")
+            self.trouble()
             status, ctype, payload = 500, "text/plain", b"error"
-        head = [f"HTTP/1.1 {status} {REASONS.get(status, 'OK')}", f"Content-Type: {ctype}", f"Content-Length: {len(payload)}",
-                "Cache-Control: no-store", "Connection: close", "X-Content-Type-Options: nosniff",
-                "Referrer-Policy: no-referrer", "Strict-Transport-Security: max-age=31536000"] + [f"{k}: {v}" for k, v in extra]
-        try:
-            await self._write(writer, ("\r\n".join(head) + "\r\n\r\n").encode("utf-8") + payload)
         finally:
             if source:
+                self.opening -= 1
                 self.serving[source] -= 1
                 if self.serving[source] <= 0:
                     del self.serving[source]
+        head = [f"HTTP/1.1 {status} {REASONS.get(status, 'OK')}", f"Content-Type: {ctype}", f"Content-Length: {len(payload)}",
+                "Cache-Control: no-store", "Connection: close", "X-Content-Type-Options: nosniff",
+                "Referrer-Policy: no-referrer", "Strict-Transport-Security: max-age=31536000"] + [f"{k}: {v}" for k, v in extra]
+        await self._write(writer, ("\r\n".join(head) + "\r\n\r\n").encode("utf-8") + payload)
 
 
 PAGE = r"""<!doctype html>
@@ -573,8 +700,9 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
 const PAGE_VERSION = "__PAGE_VERSION__";
 // Telegram's script never holds the page up: where telegram.org cannot be reached a script in the head left the page
 // blank until the browser gave up (20 s and more). Opened inside Telegram, the page waits for it (its sign-in needs
-// it, and Telegram reaches telegram.org); in a browser the page starts at once and the script comes after the page has
-// loaded, in case this is Telegram after all.
+// it, and Telegram reaches telegram.org); in a browser it is not loaded at all (audit 12-08: it came after the page
+// had loaded, and a script from another site ran beside the session in every browser; its sign-in data comes only
+// from what Telegram puts in the address, which inTelegram reads).
 const TG_SCRIPT = "https://telegram.org/js/telegram-web-app.js";
 const inTelegram = /tgWebApp/.test(location.hash) || !!window.TelegramWebviewProxy || (() => { try { return !!sessionStorage.getItem("__telegram__initParams"); } catch (e) { return false; } })();
 let tg = null, initData = "", native = false;
@@ -799,7 +927,7 @@ function settingsSummary(d) {
   const it = Object.fromEntries(d.items.map((x) => [x.name, x]));
   const val = (n) => (it[n] ? String(it[n].value ?? "") : ""), lab = (n) => (it[n] ? optionLabel(it[n].form, it[n].value) : "—");
   const on = (d.markets || []).filter((m) => m.on), own = (d.markets || []).filter((m) => Object.keys(m.own).length);
-  const deeper = val("PREOPEN_LEVELS").split(",").map((x) => x.trim()).filter(Boolean).map((x) => x.replace(/x/i, "¢×"));
+  const deeper = val("PREOPEN_LEVELS").split(",").map((x) => x.trim()).filter(Boolean).map((x) => x.replace(/[-~～]/, "～").replace(/[x×*]/i, "¢×"));
   const deep = Number(val("PREOPEN_DEEP_AHEAD_MINUTES")) ? `；第 2 档起开场前 ${val("PREOPEN_DEEP_AHEAD_MINUTES")} 分钟内才挂` : "";
   const rows = [["run", "模式", lab("LIVE")],
     ["markets", "市场", on.length ? `${on.length} 个：${on.map((m) => m.label).join(" ")}` : "一个都没开"],
@@ -1500,10 +1628,7 @@ $("emergencyBtn").onclick = () => act("emergency", "紧急停止：暂停，并�
 $("rebindBtn").onclick = () => act("rebind", "确定把账本改绑到当前账户吗？旧账户的记录不再接管（它们的挂单请先到 Polymarket 撤掉，否则到期才失效），程序会重启。");
 window.addEventListener("hashchange", () => go((location.hash || "").slice(1)));
 if (inTelegram) loadTelegram(6000).then(() => { bootTelegram(); go(state.tab); });
-else {
-  go(state.tab);
-  window.addEventListener("load", () => loadTelegram(0).then(() => { bootTelegram(); if (initData) go(state.tab); }));
-}
+else go(state.tab);
 </script>
 </body>
 </html>
