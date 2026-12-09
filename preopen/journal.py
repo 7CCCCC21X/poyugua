@@ -564,21 +564,29 @@ class Takes:
         return out
 
 
-def takes_verdict(rows: list[dict[str, Any]]) -> str:
-    """One sentence: do bigger takes lose more? Said only with enough shares on both ends."""
+def takes_read(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Do bigger takes lose more? One sentence (`text`), how it reads (`tone`: bad, good, none; thin: too few shares on
+    either end to say) and the cents a share on each end (`small`: up to 30 shares taken on a side, `big`: more)."""
     small = [r for r in rows[:2] if r["shares"]]
     big = [r for r in rows[2:] if r["shares"]]
     sh = lambda rs: sum(r["shares"] for r in rs)  # noqa: E731
     if not small or not big or sh(small) < TAKE_MIN_SHARES or sh(big) < TAKE_MIN_SHARES:
-        return "样本还少（一边被吃 30 份以上的不到 200 份），先别下结论"
+        return {"tone": "thin", "text": "样本还少（一边被吃 30 份以上的不到 200 份），先别下结论", "small": None, "big": None}
     per = lambda rs: sum(r["pnl"] for r in rs) / sh(rs) * 100  # noqa: E731
     a, b = per(small), per(big)
     if b < a - 3 and b < 0:
-        return (f"被吃得多的亏得多：一边 30 份以内每份 {a:+.1f}¢，30 份以上每份 {b:+.1f}¢。大单是知道方向的人在扫：这个市场把份数降下来、"
-                "去掉更深的档位，或者不挂")
-    if b > a + 3:
-        return f"被吃得多的反而赚得多（30 份以内每份 {a:+.1f}¢，30 份以上每份 {b:+.1f}¢）：这个市场的大单不是冲着你来的"
-    return f"被吃多少差别不大（30 份以内每份 {a:+.1f}¢，30 份以上每份 {b:+.1f}¢）"
+        tone, text = "bad", (f"被吃得多的亏得多：一边 30 份以内每份 {a:+.1f}¢，30 份以上每份 {b:+.1f}¢。大单是知道方向的人在扫：这个市场把份数降下来、"
+                             "去掉更深的档位，或者不挂")
+    elif b > a + 3:
+        tone, text = "good", f"被吃得多的反而赚得多（30 份以内每份 {a:+.1f}¢，30 份以上每份 {b:+.1f}¢）：这个市场的大单不是冲着你来的"
+    else:
+        tone, text = "", f"被吃多少差别不大（30 份以内每份 {a:+.1f}¢，30 份以上每份 {b:+.1f}¢）"
+    return {"tone": tone, "text": text, "small": a, "big": b}
+
+
+def takes_verdict(rows: list[dict[str, Any]]) -> str:
+    """One sentence: do bigger takes lose more? Said only with enough shares on both ends."""
+    return takes_read(rows)["text"]
 
 
 class Model:
@@ -763,6 +771,91 @@ def model_verdict(total: dict[str, Any]) -> str:
     if z >= 2:
         return f"{said}，超出了运气能解释的范围：买到的那一边赢得比五五开多"
     return f"{said}，在运气能解释的范围内（±2σ）：还看不出比五五开好或差"
+
+
+SUMMARY_MIN = 20          # fills at a price, filled windows of a market: fewer, and the summary does not call it losing
+SUMMARY_NAMED = 3         # the prices and the markets the summary names at most, the worst first
+
+
+def summary(j: dict[str, Any]) -> list[dict[str, str]]:
+    """The review in a few lines (the page's 结论): the result; whether what was won and lost is more than a coin's toss
+    explains; the cancel time; the prices and the markets losing; big takes; the weekend. Each names the table it comes
+    from (`key`) and how it reads (`tone`: good, bad, warn = something to change, none). It says only what the tables
+    under it say, and leaves a line out where there is nothing to say or too little to say it from."""
+    out: list[dict[str, str]] = []
+
+    def line(key: str, tone: str, head: str, text: str = "") -> None:
+        out.append({"key": key, "tone": tone, "head": head, "text": text})
+
+    def usd(v: float) -> str:
+        return f"{'+' if v >= 0 else '-'}${abs(v):.2f}"
+    r = j["totals"]["range"]
+    quoted = r["quoted"] + r["upcoming"]
+    if not r["filled"]:
+        line("day", "", "这段时间没有成交", f"报价 {quoted} 场" if quoted else "")
+        return out
+    settled = r["wins"] + r["losses"] + r["evens"]
+    rate = f"成交率 {r['fill_rate']:.1f}%" if r["fill_rate"] is not None else ""
+    waiting = f"另有 {r['open']} 场待结算" if r["open"] else ""
+    if not settled:
+        line("day", "", f"{r['filled']} 场有成交，都还没结算", rate)
+    else:
+        pnl = r["pnl"]
+        line("day", "good" if pnl > 0 else "bad" if pnl < 0 else "",
+             f"赚了 ${pnl:.2f}" if pnl > 0 else f"亏了 ${-pnl:.2f}" if pnl < 0 else "不赚不亏",
+             "，".join(x for x in (f"收益率 {r['roi']:.1f}%" if r["roi"] is not None else "", f"{r['filled']} 场有成交", rate, waiting) if x))
+    t = (j.get("model") or {}).get("total") or {}
+    if t.get("windows") and t.get("z") is not None:
+        z, diff, n = t["z"], t["diff"], t["windows"]
+        gap = f"实际比模型{'多' if diff >= 0 else '少'} ${abs(diff):.2f}（{z:+.1f}σ）"
+        if n < MODEL_MIN:
+            line("model", "", "是运气还是被吃单，还看不出", f"只有 {n} 场已结算的成交；{gap}")
+        elif z <= -2:
+            line("model", "bad", "被知道方向的人吃单", f"{gap}，超出了运气能解释的范围")
+        elif z >= 2:
+            line("model", "good", "买到的一边赢得比五五开多", f"{gap}，超出了运气能解释的范围")
+        else:
+            line("model", "", "输赢在运气范围内", f"{gap}，看不出比五五开好或差")
+    c = j.get("cancel") or {}
+    late = "、".join(x for x in (f"{c.get('after_start')} 笔在开场后成交" if c.get("after_start") else "",
+                                 f"{c.get('after_cancel')} 笔在撤单确认后成交" if c.get("after_cancel") else "") if x)
+    if late:
+        line("cancel", "bad", "撤单或到期没及时生效", f"有 {late}")
+    if c.get("state") == "change" and c.get("recommend") is not None:
+        level = (c.get("confidence") or {}).get("level") or ""
+        rows = c.get("rows") or []
+        then = next((x["filled"] for x in rows if x["cancel_s"] == c["recommend"]), None)
+        now_n = next((x["filled"] for x in rows if x.get("current")), c.get("filled"))
+        line("cancel", "warn", f"撤单建议改成开场前 {secs_label(c['recommend'])}",
+             f"这 {c['windows']} 场会多 ${c['gain']:.2f}"
+             + (f"，有成交的从 {now_n} 场变成 {then} 场" if then is not None and now_n is not None and then != now_n else "")
+             + (f"（可信度{level}）" if level else ""))
+    elif c.get("state") == "losing" and c.get("best") is not None:
+        line("cancel", "bad", "什么时候撤都不赚", f"回放里最好的是开场前 {secs_label(c['best'])}就撤，那样一场都不成交："
+                                                 "问题不在撤单时间，看价格、份数和市场")
+    elif c.get("state") == "keep" and c.get("current") is not None:
+        line("cancel", "good", "撤单时间不用改", f"现在的开场前 {secs_label(c['current'])}已经是这些记录里最好的")
+    losing = sorted((p for p in j.get("by_price") or [] if p["win_rate"] is not None and p["pnl"] < 0
+                     and p["win_rate"] < p["breakeven"] and p["filled"] >= SUMMARY_MIN), key=lambda p: p["pnl"])[:SUMMARY_NAMED]
+    if losing:
+        line("price", "bad", "、".join(f"{p['price']:g}¢" for p in losing) + " 在亏",
+             "；".join(f"{p['price']:g}¢ 亏 ${-p['pnl']:.2f}（赢 {p['win_rate']:g}%，保本要 {p['breakeven']:g}%）" for p in losing))
+    markets = [x for x in j.get("by_coin") or [] if x["wins"] + x["losses"] + x["evens"]]
+    down = sorted((x for x in markets if x["pnl"] < 0 and x["filled"] >= SUMMARY_MIN), key=lambda x: x["pnl"])
+    if down and len(markets) > 1:
+        rest = [x for x in markets if x not in down]
+        line("coin", "bad", "、".join(x["coin"] for x in down[:SUMMARY_NAMED]) + (" 等" if len(down) > SUMMARY_NAMED else "") + " 在亏",
+             "；".join(f"{x['coin']} {usd(x['pnl'])}" for x in down[:SUMMARY_NAMED])
+             + (f"；其余 {len(rest)} 个市场合计 {usd(sum(x['pnl'] for x in rest))}" if rest else ""))
+    take = takes_read(j.get("by_take") or [])
+    if take["tone"] == "bad":
+        line("take", "bad", "大单在针对：被吃得多的亏得多",
+             f"一边被吃 30 份以内每份 {take['small']:+.1f}¢，30 份以上每份 {take['big']:+.1f}¢：把份数降下来、去掉更深的档位，或者不挂")
+    wk = next((x for x in (j.get("weekend") or {}).get("split") or [] if x.get("key") == "weekend"), None)
+    if j.get("day_type", "all") == "all" and wk and wk.get("settled_filled", 0) >= MODEL_MIN and wk.get("z") is not None and wk["z"] <= -2:
+        line("weekend", "bad", "周末被知道方向的人吃单",
+             f"周末 {wk['settled_filled']} 场实际 {usd(wk['pnl'])}，比模型少 ${-wk['diff']:.2f}（{wk['z']:+.1f}σ）：可以考虑周末不挂")
+    return out
 
 
 def card_totals(records: Iterable[dict], now: float) -> dict[str, dict[str, Any]]:
@@ -993,7 +1086,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
                 "shares": float(x["shares"]), "cost": float(round(x["cost"], 4)), "pnl": float(round(pnl, 4))}
     if cards is not None:
         totals.update({k: cards[k] for k in ("today", "7d", "all")})
-    return {
+    out = {
         "totals": {k: _finish(v) for k, v in totals.items()},
         "span": span_label(span),
         "coins": sorted(mk.name_of(c) for c in wanted) if wanted else [],
@@ -1018,6 +1111,8 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         "unverified": {"count": unverified_n, "latest": [unverified_row(q) for q in reversed(unverified)]},
         "detail_more": max(0, detail_n - DETAIL_SHOWN),
     }
+    out["summary"] = summary(out)
+    return out
 
 
 def price_row(price: D, b: dict[str, Any]) -> dict[str, Any]:
@@ -1295,6 +1390,7 @@ class Replay:
         current = self.current
         out: dict[str, Any] = {"windows": 0, "rows": [], "groups": [], "actual": None, "baseline": None, "by_fill_time": [],
                                "by_coin": [], "current": current, "best": None, "recommend": None, "advice": "", "base": None,
+                               "state": "thin", "gain": 0.0,
                                "excluded": 0, "waiting": self.waiting, "approx": 0, "approx_share": 0.0, "filled": 0,
                                "after_start": 0, "after_cancel": 0, "losses": [], "punctual": self.punctual(),
                                "confidence": {"level": "低", "notes": ["还没有结束的场次"]}}
@@ -1378,8 +1474,12 @@ class Replay:
         gain = by_c[best]["pnl"] - baseline["pnl"]
         filled_n = actual["filled"]
         share = events_approx / events_all if events_all else 0.0
+        # the best time leaves no window with a fill: every time that fills lost, and "the best" is not to trade. That
+        # is said for what it is, never offered as a cancel time to apply (it read as a tuning tip: 改成开场前 2 分)
+        empty = by_c[best]["filled"] == 0 and best != current and gain > TIE_USD
         # never on times mostly guessed: a change is recommended only from fills timed by the trades for the most part
-        recommend = best if filled_n >= CANCEL_SAMPLE and share <= APPROX_MAX and best != current and gain > TIE_USD else None
+        recommend = (best if filled_n >= CANCEL_SAMPLE and share <= APPROX_MAX and best != current and gain > TIE_USD
+                     and not empty else None)
         for r in rows:
             r["delta"] = r["pnl"] - baseline["pnl"]
             r["best"] = r["cancel_s"] == best
@@ -1408,19 +1508,29 @@ class Replay:
             notes.append(f"{self.after_start} 笔开场后成交、{self.after_cancel} 笔撤单确认后成交")
         level = ("低" if filled_n < CANCEL_SAMPLE or share > APPROX_MAX else
                  "高" if filled_n >= 100 and share <= 0.1 and not self.after_cancel and not self.after_start else "中")
+        # which of its cases the advice is (`state`, for the page's 结论): thin, approx, losing, change, keep, none
         if filled_n < CANCEL_SAMPLE:
+            state = "thin"
             advice = f"样本还少（{len(common)} 场里只有 {filled_n} 场有成交），先别改，攒到 {CANCEL_SAMPLE} 场以上再看"
         elif share > APPROX_MAX and best != current:
+            state = "approx"
             advice = (f"成交时刻有 {share:.0%} 是快照推算的，回放不够准，先不改撤单时间"
                       f"（按推算的看，开场前 {secs_label(best)}撤单会多 {gain:.2f}）")
+        elif empty:
+            state = "losing"
+            advice = (f"这些记录里什么时候撤都不赚：最好的是开场前 {secs_label(best)}就撤，那样一场都不成交"
+                      f"（比{baseline['name']}少亏 {gain:.2f}）。问题不在撤单时间，先看价格、份数和市场")
         elif recommend is not None:
+            state = "change"
             advice = (f"改成开场前 {secs_label(recommend)}撤单最好：这 {len(common)} 场会是 {by_c[recommend]['pnl']:+.2f} 美元，"
                       f"比{baseline['name']}（{baseline['pnl']:+.2f}）多 {gain:.2f}")
         elif base_row is not None:
+            state = "keep"
             same = [secs_label(r["cancel_s"]) for r in tied if r["cancel_s"] != current]
             advice = (f"现在的撤单时间（开场前 {secs_label(current)}）已经是这些记录里最好的（{len(common)} 场 {base_row['pnl']:+.2f} 美元）"
                       + (f"；开场前 {'、'.join(same)}一样好，不用改" if same else ""))
         else:
+            state = "none"
             advice = f"没有比实际更好的撤单时间（实际 {actual['pnl']:+.2f} 美元）"
 
         def floats(r: dict) -> dict:
@@ -1428,6 +1538,7 @@ class Replay:
         by_time_f = [floats(t) for t in by_time]
         out.update(windows=len(common), base=base, excluded=len(self.windows) - len(common), approx=approx,
                    approx_share=round(share, 3), filled=filled_n, best=best, recommend=recommend, advice=advice,
+                   state=state, gain=float(round(gain, 4)),
                    after_start=self.after_start, after_cancel=self.after_cancel, by_fill_time=by_time_f,
                    losses=sorted((t for t in by_time_f if t["pnl"] < 0), key=lambda t: t["pnl"])[:3],
                    by_coin=[floats(c) for c in sorted(({**c, "pnl": c["won"] - c["cost"]} for c in coins.values() if c["filled"]),

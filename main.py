@@ -639,7 +639,8 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
         except (NotImplementedError, RuntimeError):  # pragma: no cover - Windows
             pass
     console = Console(engine, env, config.control_path(settings.db_path), overrides or {},
-                      notify=(lambda text: tg.send(text)) if tg else None)
+                      notify=(lambda text: tg.send(text)) if tg else None,
+                      send_file=tg.send_file if tg else None)
     web = None
     if settings.web_port:
         web = WebServer(settings.web_port, console, web_key=settings.web_key, bot_token=settings.telegram_token,

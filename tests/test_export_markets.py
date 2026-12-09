@@ -114,7 +114,8 @@ class DownloadNameTest(unittest.IsolatedAsyncioTestCase):
 class PageTest(unittest.TestCase):
     def test_downloads_take_the_servers_name_and_the_filters_the_markets(self):
         page = web.PAGE_HTML.decode()
-        self.assertIn("a.download = r.name ||", page)
+        self.assertIn("const name = r.name ||", page)                        # the server's name for it, then the page's own
+        self.assertIn("a.download = name;", page)
         self.assertIn("state.journal.markets", page)
         self.assertIn("（已不挂）", page)
 

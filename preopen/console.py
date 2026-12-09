@@ -25,6 +25,8 @@ LOG = logging.getLogger(__name__)
 REVIEW_CACHE_S = 60       # one review (one filter) is worked out at most this often: the page refreshes it every minute
 CARDS_CACHE_S = 600       # the cards' days before today: worked out again after this, a new day or a grown archive
 MARKETS_CACHE_S = 600     # the markets with records (for the filters): asked of the ledger this often
+SEND_GAP_S = 5.0          # between two files the page has the bot send: a tap each, never a stream of megabytes waiting
+                          # in this process for Telegram to take them
 SWITCH_WHY = "切换到模拟盘中"   # the pause a switch to paper trading puts on record while it withdraws
 
 
@@ -55,12 +57,15 @@ def crowd_text(old: config.Settings, new: config.Settings) -> str:
 
 class Console:
     def __init__(self, engine: Any, env: dict[str, str], path: Path, overrides: dict[str, str],
-                 notify: Callable[[str], None] | None = None):
+                 notify: Callable[[str], None] | None = None,
+                 send_file: Callable[[str, bytes, str], Any] | None = None):
         self.engine = engine
         self.env = dict(env)
         self.path = path
         self.overrides = dict(overrides)
         self.notify_cb = notify
+        self.send_file_cb = send_file   # a file into the Telegram chat (the review's export, from the page)
+        self._sent_at = float("-inf")   # when the page last had a file sent (SEND_GAP_S)
         self._reviews: dict[tuple, tuple[float, Any]] = {}
         self._older: tuple[tuple, float, dict] | None = None   # (today, archive size), when, the raw cards before today
         self._markets: tuple[float, list[str]] | None = None   # when, the markets with records
@@ -218,9 +223,13 @@ class Console:
         def work(read: Callable[..., Any]) -> dict[str, Any]:
             out = journal.journal(read(lo, hi), now, cancel_s, span, coins or None, cards=cards,
                                   market_limit=journal.MARKETS_SHOWN, market_sort=how, day_type=day)
-            out.update(span=info, sort=how, market_more=max(0, out["market_count"] - journal.MARKETS_SHOWN),
-                       changes=journal.change_effects(read, now, log, coins or None, day_type=day),
-                       apply_to=target, apply_name=mk.name_of(target) if target else "", markets=markets)
+            changes = journal.change_effects(read, now, log, coins or None, day_type=day)
+            changed = {c[0] for entry in changes for c in entry["changes"]}
+            out.update(span=info, sort=how, market_more=max(0, out["market_count"] - journal.MARKETS_SHOWN), changes=changes,
+                       # the changed settings by the names the settings page gives them (the page showed PREOPEN_…)
+                       labels={k: label for k, label, _ in config.CONTROL_KEYS if k in changed},
+                       apply_to=target, apply_name=mk.name_of(target) if target else "", markets=markets,
+                       telegram=self.send_file_cb is not None)
             return out
         return await self.computed(key, work)
 
@@ -256,6 +265,25 @@ class Console:
             name, data, _ = export.from_engine(self.engine, span, label, read, coins or None, day_type=day)
             return name, data
         return await self.computed(("xlsx", label, span, tuple(coins)), work)
+
+    async def send_export(self, query: dict[str, str] | None = None) -> str:
+        """The review's Excel file for the filter, sent into the Telegram chat (the page's 发到 Telegram: inside
+        Telegram a page cannot save a file). ValueError where there is no bot, or on a filter that is not one."""
+        if self.send_file_cb is None:
+            raise ValueError("没配置 Telegram 机器人（TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID），发不了：用「导出 Excel」下载")
+        last, now = self._sent_at, time.monotonic()
+        if now - last < SEND_GAP_S:   # one being made counts: asks side by side are not each made and queued
+            raise ValueError(f"刚发过一份，{max(1, round(SEND_GAP_S - (now - last)))} 秒后再点")
+        self._sent_at = now
+        try:
+            name, data = await self.xlsx(query)
+            _, label, _ = self.label(query)
+            if self.send_file_cb(name, data, f"📤 网页复盘导出的 {label.replace('_', ' · ')}：第一张「总览」写着每张表看什么") is False:
+                raise ValueError("Telegram 的发件队列满了，过一会儿再点")
+        except BaseException:
+            self._sent_at = last   # nothing went: no wait for the next try (a filter put right, a queue with room)
+            raise
+        return f"已交给机器人，几秒后在 Telegram 聊天里收到：{name}"
 
     async def csv(self, kind: str, query: dict[str, str] | None = None) -> tuple[str, str]:
         """A CSV of the windows in the filter, named after it (the quotes and the fills: all of them, the latest first)."""
@@ -556,6 +584,9 @@ class Console:
             if not ok:
                 raise ValueError(text)
             return text
+        if name == "send_export":  # the review's Excel file for the page's filter, into the Telegram chat
+            query = body.get("query")
+            return await self.send_export({str(k): str(v) for k, v in query.items()} if isinstance(query, dict) else None)
         raise ValueError(f"unknown action {name}")
 
-    ACTIONS = ("pause", "resume", "emergency", "withdraw", "rebind", "set_cancel")
+    ACTIONS = ("pause", "resume", "emergency", "withdraw", "rebind", "set_cancel", "send_export")

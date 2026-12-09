@@ -119,12 +119,15 @@ class Telegram:
         except asyncio.QueueFull:
             LOG.warning("Telegram 发件队列满，丢弃：%s", clip(text, 80))
 
-    def send_file(self, name: str, data: bytes, caption: str = "") -> None:
-        """Queue a file (a document: up to 50 MB through the Bot API), sent in turn after the messages before it."""
+    def send_file(self, name: str, data: bytes, caption: str = "") -> bool:
+        """Queue a file (a document: up to 50 MB through the Bot API), sent in turn after the messages before it.
+        False where the queue is full and the file was dropped (the page's 发到 Telegram says so)."""
         try:
             self.outbox.put_nowait((redact(caption)[:1000], None, (name, data)))
+            return True
         except asyncio.QueueFull:
             LOG.warning("Telegram 发件队列满，丢弃文件 %s", name)
+            return False
 
     async def _send_document(self, name: str, data: bytes, caption: str) -> None:
         r = await self.http.post(f"{API}/bot{self.token}/sendDocument", data={"chat_id": str(self.chat()), "caption": caption},

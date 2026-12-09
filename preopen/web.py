@@ -600,7 +600,7 @@ select { font:inherit; padding:5px 8px; border-radius:8px; border:1px solid var(
 .help.clamp { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; cursor:pointer; }
 .help.clamp.open { display:block; -webkit-line-clamp:unset; }
 .setting .reset, .sec > .reset { font-size:12px; margin:-4px 0 8px; }
-.sec { scroll-margin-top:140px; }
+.sec { scroll-margin-top:calc(var(--stick, 130px) + 10px); } #tab-journal .sec { scroll-margin-top:calc(var(--stick, 96px) + 52px); }
 .sgrid { display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr)); gap:10px; align-items:start; }
 .sgrid .setting { padding:10px 12px; }
 .setting .help, .sec > .help { color:var(--muted); font-size:12px; margin:2px 0 8px; line-height:1.5; }
@@ -614,7 +614,7 @@ details.sec.adv[open] { padding-bottom:12px; } details.sec.adv > summary { font-
 .frow input { padding:5px 8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); font:inherit; min-width:0; }
 #jCustom { margin-top:8px; }
 #jUpdateRow { flex-wrap:nowrap; } #jUpdates { flex:1 1 0; min-width:0; max-width:100%; text-overflow:ellipsis; }
-.tall { max-height:480px; overflow:auto; } .tall th { position:sticky; top:0; background:var(--card); }
+.tall { max-height:min(72vh, 560px); overflow:auto; } .tall th { position:sticky; top:0; background:var(--card); }
 #jBody.busy { opacity:.55; transition:opacity .2s; }
 .chart { position:relative; outline:none; } .chart:focus-visible { box-shadow:0 0 0 2px var(--accent); border-radius:8px; }
 .chart .grid { stroke:var(--line); stroke-width:1; } .chart .axis0 { stroke:var(--muted); stroke-width:1; opacity:.6; }
@@ -636,6 +636,46 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
 .orow .l1 { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; } .orow .l1 button { margin-left:auto; }
 .orow .l2 { margin-top:2px; color:var(--text); }
 #login { max-width:360px; margin:12vh auto; } #login input { width:100%; padding:10px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--text); font:inherit; margin:8px 0; }
+.navrow { display:flex; align-items:center; gap:8px; margin-top:8px; } .navrow nav { margin-top:0; flex:1; min-width:0; }
+#navState { display:none; flex:none; }
+.jnav { position:sticky; top:var(--stick, 0px); z-index:4; background:var(--bg); margin:0 0 10px; border-bottom:1px solid var(--line); }
+.jnav .chips { flex-wrap:nowrap; overflow-x:auto; margin:0; padding:6px 0; scrollbar-width:none; } .jnav .chips::-webkit-scrollbar { display:none; }
+.jnav .chip { flex:none; }
+.jnav .prog { position:absolute; left:0; right:0; bottom:-1px; height:2px; overflow:hidden; }
+.jnav .prog::after { content:""; position:absolute; top:0; bottom:0; left:-40%; width:40%; background:var(--accent); animation:slide 1.1s ease-in-out infinite; }
+@keyframes slide { to { left:100%; } } @keyframes spin { to { transform:rotate(360deg); } }
+.spin { display:inline-block; flex:none; width:16px; height:16px; border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:spin .8s linear infinite; }
+.wait { display:flex; align-items:center; justify-content:center; flex-wrap:wrap; gap:10px; padding:36px 12px; color:var(--muted); text-align:center; }
+@media (prefers-reduced-motion: reduce) { .spin, .jnav .prog::after { animation:none; } .jnav .prog::after { left:0; width:100%; opacity:.6; } }
+.grp { display:flex; align-items:center; gap:10px; margin:20px 0 8px; font-size:13px; font-weight:600; color:var(--muted); } .grp::after { content:""; flex:1; border-top:1px solid var(--line); }
+.grp span { font-weight:400; font-size:12px; }
+button.card { display:block; width:100%; text-align:left; font:inherit; color:var(--text); background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; }
+button.card.on { border-color:var(--accent); box-shadow:inset 0 0 0 1px var(--accent); }
+.card .narrow { display:none; } #jTotals .card .s { min-height:4.5em; }   /* the lines the figures will take: nothing under the cards moves when they come */
+#jScope { font-weight:400; margin-left:8px; } #jTrioNote { margin:-6px 2px 10px; }
+.sline { display:flex; align-items:center; gap:10px; width:100%; text-align:left; font:inherit; color:var(--text); background:none; border:0; border-left:3px solid var(--line); border-radius:0; padding:5px 0 5px 10px; margin:0 0 6px; }
+.sline:last-child { margin-bottom:0; }
+.sline.good { border-left-color:var(--good); } .sline.bad { border-left-color:var(--bad); } .sline.warn { border-left-color:var(--warn); }
+.sline .st { flex:1; min-width:0; } .sline .st b { display:block; font-weight:600; } .sline .st span { display:block; font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
+.sline .go { flex:none; color:var(--muted); font-size:18px; line-height:1; }
+details.how { margin-top:6px; } details.how > summary { font-size:12px; margin:2px 0; } details.how > p { margin:4px 0 0; } details.how > .ops { margin:8px 0 0; }
+p.more { margin:6px 0 0; }
+#s-export .ops { margin-bottom:0; } #xScope { margin:0 0 8px; } #xNote { margin:8px 0 0; overflow-wrap:anywhere; }
+#tab-journal table { border-collapse:separate; border-spacing:0; }
+#tab-journal .scroll th:first-child, #tab-journal .scroll td:first-child { position:sticky; left:0; z-index:1; background:var(--card); }
+#tab-journal .scroll tr.cur td:first-child { background:var(--chip); }
+#tab-journal .tall th { z-index:2; } #tab-journal .tall th:first-child { z-index:3; }
+#tab-journal .scroll.left th:first-child, #tab-journal .scroll.left td:first-child { box-shadow:1px 0 0 var(--line); }
+.scroll.more { -webkit-mask-image:linear-gradient(to right, #000 calc(100% - 28px), transparent); mask-image:linear-gradient(to right, #000 calc(100% - 28px), transparent); }
+@media (max-width:640px) {
+  .top { display:contents; } .head { padding-top:10px; }
+  .stick { position:sticky; top:0; z-index:5; background:var(--bg); padding-bottom:6px; border-bottom:1px solid var(--line); margin-bottom:12px; }
+  #runstate { display:none; } #navState { display:inline-block; }
+  .trio { grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; } .trio .card { padding:8px 10px; } .trio .card .v { font-size:16px; overflow-wrap:anywhere; }
+  .card .wide { display:none; } .card .narrow { display:inline; } #jTotals .card .s { min-height:3em; }
+  #jRange { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; } #jRange .card { padding:10px; } #jRange .card:first-child { grid-column:1 / -1; } #jRange .card .v { font-size:18px; }
+  .jnav .chips { gap:4px; } .jnav .chip { flex:1 0 auto; padding:4px 6px; text-align:center; }
+}
 </style>
 </head>
 <body>
@@ -649,12 +689,16 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
     </section>
   </div>
   <div id="app" hidden>
-    <div class="top">
-      <div class="title"><h1>Polymarket 涨跌预挂</h1><span id="mode" class="badge"></span><span id="runstate" class="badge"></span></div>
-      <div class="bar" id="bar"></div>
-      <nav id="nav" aria-label="页面"><a href="#overview" data-tab="overview">概览</a><a href="#settings" data-tab="settings">参数</a><a href="#orders" data-tab="orders">订单</a><a href="#journal" data-tab="journal">复盘</a></nav>
-      <div id="staleNote" class="notice bad" role="alert" hidden></div>
-      <div id="topWarn" class="notice" role="status" hidden></div>
+    <div class="top" id="top">
+      <div class="head">
+        <div class="title"><h1>Polymarket 涨跌预挂</h1><span id="mode" class="badge"></span><span id="runstate" class="badge"></span></div>
+        <div class="bar" id="bar"></div>
+      </div>
+      <div class="stick" id="stick">
+        <div class="navrow"><nav id="nav" aria-label="页面"><a href="#overview" data-tab="overview">概览</a><a href="#settings" data-tab="settings">参数</a><a href="#orders" data-tab="orders">订单</a><a href="#journal" data-tab="journal">复盘</a></nav><span id="navState" class="badge"></span></div>
+        <div id="staleNote" class="notice bad" role="alert" hidden></div>
+        <div id="topWarn" class="notice" role="status" hidden></div>
+      </div>
     </div>
     <div class="ops"><button id="pauseBtn" class="secondary">⏸ 暂停并撤单</button><button id="resumeBtn">▶️ 恢复挂单</button><button id="emergencyBtn" class="danger">🛑 紧急停止</button></div>
 
@@ -686,56 +730,73 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
     </div>
 
     <div id="tab-journal" hidden>
-      <div class="cards" id="jTotals"></div>
+      <div class="cards trio" id="jTotals"></div>
+      <p class="muted small" id="jTrioNote">这三张是全部记录，不受下面的筛选影响；点一张只看那段时间</p>
       <section>
         <div class="frow"><b>时间</b><span class="chips" id="jRanges"></span></div>
         <div class="frow" id="jCustom" hidden><input type="datetime-local" id="jFrom" aria-label="开始"><span>～</span><input type="datetime-local" id="jTo" aria-label="结束"><button class="small" id="jApply">筛选</button></div>
-        <div class="frow" id="jUpdateRow" style="margin-top:6px" hidden><b>更新</b><select id="jUpdates" aria-label="从哪一次更新开始看"></select></div>
+        <div class="frow" id="jUpdateRow" style="margin-top:6px"><b>更新</b><select id="jUpdates" aria-label="从哪一次更新开始看" disabled><option value="">从某一次更新开始看…</option></select></div>
         <div class="frow" style="margin-top:6px"><b>币种</b><span class="chips" id="jCoins"></span></div>
         <div class="frow" style="margin-top:6px"><b>时段</b><span class="chips" id="jDays"></span></div>
-        <p class="muted small" style="margin:6px 0 0">按开场时间（北京时间）、币种和时段筛选：下面所有内容和导出的文件都只算这些场次；上面三张卡片是全部记录，不受影响。「上次更新起」= 最近一次改参数或交易逻辑更新到现在，想从更早的某一次看起就在「更新」里选。<span id="jBusy"></span></p>
+        <details class="how"><summary>筛选说明</summary><p class="muted small">按开场时间（北京时间）、币种和时段筛选：下面所有内容和导出的文件都只算这些场次；最上面三张卡片是全部记录，不受筛选影响（点一张 = 选那段时间）。「上次更新起」= 最近一次改参数或交易逻辑更新到现在，想从更早的某一次看起就在「更新」里选。周末 = 北京时间周六 00:00 ～ 周一 08:00 开场的场次。</p></details>
       </section>
-      <div id="jBody">
+      <div class="jnav" id="jNav" role="navigation" aria-label="复盘的各部分" hidden><div class="chips" id="jNavChips"></div><div class="prog" id="jProg" role="status" aria-label="计算中" hidden></div></div>
+      <div class="wait" id="jWait" role="status"><i class="spin" id="jSpin"></i><span id="jWaitText">正在计算复盘…记录多的时候要几秒</span><button class="small" id="jRetry" hidden>重试</button></div>
+      <div id="jBody" hidden>
       <p class="warn" id="jUnverified" hidden></p>
+      <section class="sec" id="s-sum"><h2><span>结论<span class="muted small" id="jScope"></span></span></h2><div id="jSummary"></div></section>
       <div class="cards" id="jRange"></div>
-      <section><h2>每日汇总：每天的盈亏（北京时间，按开场日）</h2><p id="jDayHead"></p><div class="scroll tall"><table id="jDay"></table></div>
-        <p class="muted small" id="jDayNote">成交额 = 买到的份数 × 买价（还没结算的也算）；盈亏、收益率、单场均盈亏只算已经结算的场次；成交率只算已经开场的场次。</p></section>
-      <section id="jChartBox" hidden><h2>累计盈亏（已结算，按开场日）</h2><div id="jChart" class="chart" tabindex="0" aria-label="累计盈亏图，左右方向键看每一天"></div>
-        <p class="muted small">每一天的数字在上面「每日汇总」表里。</p></section>
-      <section id="jModelBox" hidden><h2>模型 EV 对实际盈亏（已结算，按开场时间累计）</h2><p id="jModelVerdict"></p>
+
+      <div class="grp sec" id="g-result" role="heading" aria-level="2">结果</div>
+      <section class="sec" id="s-day"><h2>每日汇总：每天的盈亏（北京时间，按开场日）</h2><p id="jDayHead"></p><div class="scroll"><table id="jDay"></table></div>
+        <details class="how"><summary>怎么看</summary><p class="muted small" id="jDayNote"></p></details></section>
+      <section id="jChartBox" hidden><h2>累计盈亏（已结算，按开场日）</h2><div id="jChart" class="chart" tabindex="0" aria-label="累计盈亏图，左右方向键看每一天"></div></section>
+      <section class="sec" id="s-coin"><h2>按币种</h2><div class="scroll"><table id="jCoin"></table></div></section>
+
+      <div class="grp sec" id="g-why" role="heading" aria-level="2">原因<span>钱是怎么赚的、在哪亏的</span></div>
+      <section id="jModelBox" class="sec" hidden><h2>模型 EV 对实际盈亏（已结算，按开场时间累计）</h2><p id="jModelVerdict"></p>
         <div class="legend" id="jModelLegend"></div>
         <div id="jModel" class="chart" tabindex="0" aria-label="模型 EV 对实际盈亏图，左右方向键看每个点"></div>
         <div class="scroll"><table id="jModelCoin"></table></div>
         <details><summary>曲线每个点的数字</summary><div class="scroll tall"><table id="jModelPoints"></table></div></details>
-        <p class="muted small" id="jModelNote"></p></section>
-      <section id="jWeekendBox" hidden><h2>周末 vs 工作日</h2><p id="jWeekendVerdict"></p>
+        <details class="how"><summary>怎么看</summary><p class="muted small" id="jModelNote"></p></details></section>
+      <section class="sec" id="s-price"><h2>按挂价：哪个价格赚钱</h2><div class="scroll"><table id="jPrice"></table></div>
+        <details class="how"><summary>怎么看</summary><p class="muted small">「买到的那一边赢的比例」低于「保本比例」（= 价格）的价格在亏钱。点价格列出这个价格成交的每一场，亏得最多的在前。成交率只算已经开场的场次。</p></details>
+        <div id="jPriceDetail"></div></section>
+      <section class="sec" id="s-take"><h2>按被吃的份数：挂多了是不是被针对</h2><p id="jTakeVerdict"></p><div class="scroll"><table id="jTake"></table></div>
+        <details class="how"><summary>怎么看</summary><p class="muted small">一场里单边多出来的份数（配成对的不算）按多少分组。知道方向的人会把挂着的全扫掉，不知道的只吃一点：所以被吃得越多、赢的比例越低，就是大单在针对这个市场，把这个市场的份数降下来、去掉更深的档位，或者不挂。先在上面选一个币种再看。</p></details></section>
+      <section class="sec" id="s-side"><h2>按方向：配对和单边</h2><div class="scroll"><table id="jSide"></table></div>
+        <details class="how"><summary>怎么看</summary><p class="muted small">一涨一跌配成对的份数不管谁赢都回 $1（锁定价差）；多出来的单边份数靠结果赢输。三行加起来就是已结算盈亏。</p></details></section>
+
+      <div class="grp sec" id="g-when" role="heading" aria-level="2">时段<span>周末和工作日、一天里的钟点</span></div>
+      <section id="jWeekendBox" class="sec" hidden><h2>周末 vs 工作日</h2><p id="jWeekendVerdict"></p>
         <div class="scroll"><table id="jWeekendSplit"></table></div>
         <h3 class="small">周末的四段</h3><div class="scroll"><table id="jWeekendParts"></table></div>
-        <h3 class="small">逐个周末（点一行只看那个周末）</h3><div class="scroll tall"><table id="jWeekendEach"></table></div>
-        <p class="muted small" id="jWeekendNote"></p></section>
-      <div class="ops"><button id="xlsxAll">导出 Excel（全部表）</button><button class="secondary" id="csvMarkets">导出市场盈亏 CSV</button><button class="secondary" id="csvDaily">导出每日汇总 CSV</button><button class="secondary" id="csvDetail">导出成交明细 CSV</button><button class="secondary" id="csvQuotes">导出全部报价 CSV</button><button class="secondary" id="csvCancel">导出撤单时间复盘 CSV</button></div>
-      <section><h2>撤单时间回放：开场前几秒撤单最好</h2><p id="cAdvice"></p><p class="small" id="cConf"></p><div class="scroll"><table id="cRows"></table></div>
-        <p class="muted small" id="cNote"></p></section>
-      <section><h2>按挂价：哪个价格赚钱</h2><div class="scroll"><table id="jPrice"></table></div>
-        <p class="muted small">「买到的那一边赢的比例」低于「保本比例」（= 价格）的价格在亏钱。点价格列出这个价格成交的每一场，亏得最多的在前。成交率只算已经开场的场次。</p>
-        <div id="jPriceDetail"></div></section>
-      <section><h2>按被吃的份数：挂多了是不是被针对</h2><p id="jTakeVerdict"></p><div class="scroll"><table id="jTake"></table></div>
-        <p class="muted small">一场里单边多出来的份数（配成对的不算）按多少分组。知道方向的人会把挂着的全扫掉，不知道的只吃一点：所以被吃得越多、赢的比例越低，就是大单在针对这个市场，把这个市场的份数降下来、去掉更深的档位，或者不挂。先在上面选一个币种再看。</p></section>
-      <section><h2>改参数前后对比</h2><div id="jChanges" class="small"></div></section>
-      <section><h2>什么时候成交的（按成交时刻）</h2><div class="scroll"><table id="cTimes"></table></div>
-        <p class="muted small">买的那一边最后赢的比例低于保本线（=买价），这个时段的成交就是亏的：撤单时间应该提前到它之前。</p></section>
-      <section><h2>按市场：每一场的盈亏<span class="chips" id="mSort"></span></h2><div class="scroll tall"><table id="jMarket"></table></div><p class="muted small" id="mNote"></p></section>
-      <div class="grid2">
-        <section><h2>按方向：配对和单边</h2><div class="scroll"><table id="jSide"></table></div>
-          <p class="muted small">一涨一跌配成对的份数不管谁赢都回 $1（锁定价差）；多出来的单边份数靠结果赢输。三行加起来就是已结算盈亏。</p></section>
-        <section><h2>抢排队速度（第一档，开放后几秒挂上）</h2><div class="scroll"><table id="jSpeed"></table></div>
-          <p class="muted small">挂得越快排队越靠前；如果挂慢的那几行双边率低、亏钱，说明吃到的多是知道方向的单。</p></section>
-      </div>
-      <div class="grid2">
-        <section><h2>按币种</h2><div class="scroll"><table id="jCoin"></table></div></section>
-        <section><h2>按开场时段（北京时间几点）</h2><div class="scroll tall"><table id="jHour"></table></div><p class="muted small" id="jHourNote"></p></section>
-      </div>
-      <section><h2>成交明细（每一档，最近 200 条）</h2><div class="scroll"><table id="jDetail"></table></div><p class="muted small" id="jMore"></p></section>
+        <h3 class="small">逐个周末（点一行只看那个周末）</h3><div class="scroll"><table id="jWeekendEach"></table></div>
+        <details class="how"><summary>怎么看</summary><p class="muted small" id="jWeekendNote"></p></details></section>
+      <section class="sec" id="s-hour"><h2>按开场时段（北京时间几点）</h2><div class="scroll"><table id="jHour"></table></div><p class="muted small" id="jHourNote"></p></section>
+
+      <div class="grp sec" id="g-tune" role="heading" aria-level="2">调参<span>撤单时间、排队、改完有没有变好</span></div>
+      <section class="sec" id="s-cancel"><h2>撤单时间回放：开场前几秒撤单最好</h2><p id="cAdvice"></p><p class="small" id="cConf"></p><div class="scroll"><table id="cRows"></table></div>
+        <details class="how"><summary>怎么看</summary><p class="muted small" id="cNote"></p></details></section>
+      <section class="sec" id="s-times"><h2>什么时候成交的（按成交时刻）</h2><div class="scroll"><table id="cTimes"></table></div>
+        <details class="how"><summary>怎么看</summary><p class="muted small">买的那一边最后赢的比例低于保本线（=买价），这个时段的成交就是亏的：撤单时间应该提前到它之前。</p></details></section>
+      <section class="sec" id="s-speed"><h2>抢排队速度（第一档，开放后几秒挂上）</h2><div class="scroll"><table id="jSpeed"></table></div>
+        <details class="how"><summary>怎么看</summary><p class="muted small">挂得越快排队越靠前；如果挂慢的那几行双边率低、亏钱，说明吃到的多是知道方向的单。</p></details></section>
+      <section class="sec" id="s-changes"><h2>改参数前后对比</h2><div id="jChanges" class="small"></div>
+        <details class="how" id="jChangesHow"><summary>怎么看</summary><p class="muted small">按开场时间分前后，两段一样长（改之前不早于上一次改参）；改之后的时间短、场次少时先别下结论。</p></details></section>
+
+      <div class="grp sec" id="g-detail" role="heading" aria-level="2">明细</div>
+      <section class="sec" id="s-market"><h2>按市场：每一场的盈亏<span class="chips" id="mSort"></span></h2><div class="scroll"><table id="jMarket"></table></div><p class="muted small" id="mNote"></p></section>
+      <section class="sec" id="s-detail"><h2>成交明细（每一档，最近 200 条）</h2><div class="scroll"><table id="jDetail"></table></div><p class="muted small" id="jMore"></p></section>
+
+      <div class="grp sec" id="g-export" role="heading" aria-level="2">导出</div>
+      <section class="sec" id="s-export">
+        <p class="muted small" id="xScope"></p>
+        <div class="ops"><button id="xlsxAll">导出 Excel（全部表）</button><button class="secondary" id="xlsxSend" hidden>发到 Telegram</button></div>
+        <p class="small" id="xNote" role="status" hidden></p>
+        <details class="how"><summary>只要其中一张表（CSV）</summary><div class="ops"><button class="secondary" id="csvMarkets">市场盈亏</button><button class="secondary" id="csvDaily">每日汇总</button><button class="secondary" id="csvDetail">成交明细</button><button class="secondary" id="csvQuotes">全部报价</button><button class="secondary" id="csvCancel">撤单时间复盘</button></div></details>
+      </section>
       </div>
     </div>
     <p class="muted small" id="stamp"></p>
@@ -817,6 +878,18 @@ $("loginBtn").onclick = async () => {
 };
 $("key").addEventListener("keydown", (e) => { if (e.key === "Enter") $("loginBtn").click(); });
 
+// how tall the part of the header that stays in sight is (all of it on a wide screen, the tabs and the notices on a
+// phone): what sticks under it, and what is jumped to, clears it
+function measure() {
+  const top = $("top"), el = getComputedStyle(top).display === "contents" ? $("stick") : top;
+  const h = Math.ceil(el.getBoundingClientRect().height);
+  if (h) document.documentElement.style.setProperty("--stick", h + "px");
+}
+if (window.ResizeObserver) { const seen = new ResizeObserver(measure); seen.observe($("top")); seen.observe($("stick")); }
+window.addEventListener("resize", measure);
+// the run state twice: beside the title, and beside the tabs, where it stays in sight on a phone (the title and the
+// figures under it scroll away there; they took a fifth of the screen)
+function runState(text, kind, title) { for (const id of ["runstate", "navState"]) { const b = $(id); b.textContent = text; b.className = "badge " + kind; b.title = title || ""; } }
 const state = { tab: (location.hash || "").slice(1) || (location.pathname === "/journal" ? "journal" : "") || store.get("tab", "overview"), ordersTab: store.get("ordersTab", "open"), coin: store.get("coin", ""), report: null,
   jRange: store.get("jRange", "all"), jFrom: store.get("jFrom", ""), jTo: store.get("jTo", ""), mSort: store.get("mSort", "time"),
   jDay: store.get("jDay", "all"), journal: null };
@@ -863,9 +936,10 @@ function renderStale() {
   // the status could not be read: the state shown is as old as the last good read, and the header says so (a green
   // 运行中 from minutes ago is not shown as now)
   const age = state.okAt ? Math.round((Date.now() - state.okAt) / 1000) : null;
-  $("runstate").textContent = "状态未知"; $("runstate").className = "badge stale"; $("runstate").title = state.fail || "";
+  runState("状态未知", "stale", state.fail || "");
   $("staleNote").hidden = false;
   $("staleNote").textContent = `⚠️ ${state.fail}：` + (age == null ? "还没读到过状态" : `页面上是 ${age} 秒前的数据`) + "，自动重试中。紧急情况仍可点下面的按钮";
+  measure();
 }
 
 function renderTop(d) {
@@ -873,9 +947,7 @@ function renderTop(d) {
   // the process running is not the same as new orders being placed: a hold (risk, cooldown) or a block says so here,
   // on every tab, and the other tabs say why under the header (the overview says it in full)
   const hold = !d.blocked && !d.paused ? (d.hold || d.cooldown || "") : "";
-  $("runstate").textContent = d.blocked ? "不工作" : d.paused ? "已暂停" : hold ? "暂不新挂" : "运行中";
-  $("runstate").className = "badge " + (d.blocked ? "stop" : d.paused ? "pause" : hold ? "hold" : "run");
-  $("runstate").title = d.blocked || hold || "";
+  runState(d.blocked ? "不工作" : d.paused ? "已暂停" : hold ? "暂不新挂" : "运行中", d.blocked ? "stop" : d.paused ? "pause" : hold ? "hold" : "run", d.blocked || hold || "");
   $("staleNote").hidden = true;
   const why = d.blocked ? "⛔ 不工作：" + d.blocked : hold ? "⏳ 暂不新挂：" + hold : "";
   $("topWarn").hidden = !why || state.tab === "overview"; $("topWarn").textContent = why;
@@ -886,6 +958,7 @@ function renderTop(d) {
     .filter(Boolean).map((x) => `<span>${x}</span>`).join("");
   $("pauseBtn").disabled = d.paused; $("resumeBtn").disabled = !d.paused;
   $("stamp").textContent = "北京时间 " + d.now_text;
+  measure();
 }
 function card(k, v, s) { return `<div class="card"><div class="k">${esc(k)}</div><div class="v">${v}</div><div class="s">${s || ""}</div></div>`; }
 function cancelNote(t) {
@@ -1203,14 +1276,23 @@ $("coinFilter").onchange = () => { state.coin = $("coinFilter").value; store.set
 
 // ---- 复盘
 const RANGES = [["all", "全部"], ["today", "今天"], ["yesterday", "昨天"], ["7d", "近 7 天"], ["30d", "近 30 天"], ["update", "上次更新起"], ["custom", "自定义"]];
-const DAYS = [["all", "全部"], ["weekend", "仅周末（周六0点～周一8点）"], ["weekday", "仅工作日"]];
+const DAYS = [["all", "全部", ""], ["weekend", "仅周末", "北京时间周六 0 点～周一 8 点开场的场次"], ["weekday", "仅工作日", ""]];
 const MSORT = [["time", "按时间"], ["loss", "亏最多"], ["gain", "赚最多"]];
+// the review's parts in reading order: the chips under the filter jump to them, and the one in sight is lit
+const PARTS = [["s-sum", "结论"], ["g-result", "结果"], ["g-why", "原因"], ["g-when", "时段"], ["g-tune", "调参"], ["g-detail", "明细"], ["g-export", "导出"]];
+const SUMMARY_AT = {day: "s-day", model: "jModelBox", cancel: "s-cancel", price: "s-price", coin: "s-coin", take: "s-take", weekend: "jWeekendBox"};
 const shares = (v) => v == null ? "—" : String(Math.round(Number(v) * 100) / 100);
 const plus = (v) => v == null ? "—" : `<span class="${v >= 0 ? "good" : "bad"}">${v >= 0 ? "+" : "-"}${Math.abs(Number(v)).toFixed(2)}</span>`;
 state.jCoins = String(store.get("jCoins", "") || "").split(",").filter(Boolean);
 state.mSort = state.mSort || "time";
-function jWant(next) {
-  return Object.assign({range: state.jRange, from: state.jFrom, to: state.jTo, coins: state.jCoins.slice(), sort: state.mSort, day: state.jDay}, next || {});
+// the filter the chips show: the one being worked out (a chip lights up when it is clicked, not seconds later when the
+// answer is back), else the last one the server took
+function jFilter() {
+  return state.jPending || {range: state.jRange, from: state.jFrom, to: state.jTo, coins: state.jCoins, sort: state.mSort, day: state.jDay};
+}
+function jWant(next) {   // a second chip clicked while the first is worked out adds to it (it was dropped)
+  const f = jFilter();
+  return Object.assign({range: f.range, from: f.from, to: f.to, coins: f.coins.slice(), sort: f.sort, day: f.day}, next || {});
 }
 function jQuery(f) {
   f = f || jWant();
@@ -1222,12 +1304,73 @@ function jQuery(f) {
   if (f.day && f.day !== "all") p.set("day", f.day);
   return p.toString();
 }
+const shownQuery = () => state.jShown != null ? state.jShown : jQuery();   // the filter of what is on the page: an export is of that
+// A long table shows its first rows; 展开 puts all of them in a box of its own with the header in sight. (The boxes
+// were there from the start: on a phone a swipe over one moved the table and not the page, 500 rows deep.)
+const CAPS = {jDay: 10, jMarket: 12, jDetail: 12, jWeekendEach: 6, jPriceRows: 12};
+const opened = new Set(), tables = {};
 function table(id, head, rows, empty) {
-  $(id).innerHTML = "<tr>" + head.map((h) => `<th>${h}</th>`).join("") + "</tr>" + (rows.join("") || `<tr><td colspan="${head.length}" class="muted">${empty || "这段时间没有记录"}</td></tr>`);
+  const t = $(id); if (!t) return;
+  const cap = CAPS[id] || 0, long = cap > 0 && rows.length > cap + 2, open = long && opened.has(id);
+  tables[id] = [head, rows, empty];
+  t.innerHTML = "<tr>" + head.map((h) => `<th>${h}</th>`).join("") + "</tr>" + ((long && !open ? rows.slice(0, cap) : rows).join("") || `<tr><td colspan="${head.length}" class="muted">${empty || "这段时间没有记录"}</td></tr>`);
+  if (!cap) return;
+  const box = t.parentElement; box.classList.toggle("tall", open);
+  let more = box.nextElementSibling;
+  if (!more || !more.classList.contains("more")) { more = document.createElement("p"); more.className = "more"; box.after(more); }
+  more.hidden = !long; more.replaceChildren();
+  if (!long) return;
+  const b = document.createElement("button"); b.type = "button"; b.className = "link";
+  b.textContent = open ? `收起，只看前 ${cap} 行` : `展开全部 ${rows.length} 行`;
+  b.setAttribute("aria-expanded", String(open));
+  b.onclick = () => {
+    if (open) opened.delete(id); else opened.add(id);
+    table(id, ...tables[id]); edges();
+    if (open) { box.scrollTop = 0; const sec = box.closest("section"); if (sec && sec.getBoundingClientRect().top < 0) sec.scrollIntoView({block: "start"}); }
+  };
+  more.appendChild(b);
 }
+// a name with its hint in brackets: the hint under it (a first column that stays in sight must be narrow)
+const twoLine = (name) => { const m = /^(.*?)（(.*)）$/.exec(name); return m ? `${esc(m[1])}<br><span class="muted small">${esc(m[2])}</span>` : esc(name); };
+const thisYear = () => String(new Date(Date.now() + 8 * 3600 * 1000).getUTCFullYear());
+const shortDay = (day, weekday) => (day.slice(0, 4) === thisYear() ? day.slice(5) : day) + (weekday ? " " + weekday : "");
+function how(id, text) { const p = $(id); p.textContent = text || ""; p.parentElement.hidden = !text; }   // a 怎么看 with nothing in it is not shown
+const calm = () => window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+function jump(id) {
+  let el = $(id); if (!el) return;
+  while (el && el.hidden) el = el.previousElementSibling;   // a part with nothing to show: the heading before it
+  if (!el) return;
+  // a short way glides; a long one goes at once (the page is nine screens: gliding through it took a second and a half)
+  const far = Math.abs(el.getBoundingClientRect().top) > 2 * window.innerHeight;
+  el.scrollIntoView({behavior: calm() || far ? "auto" : "smooth", block: "start"});
+}
+// a table wider than the screen fades out at its right edge while there is more that way, and its first column
+// (which stays in sight) gets a line once the rest has moved under it
+function edge(s) { s.classList.toggle("more", s.scrollWidth - s.clientWidth - s.scrollLeft > 6); s.classList.toggle("left", s.scrollLeft > 2); }
+function edges() { for (const s of document.querySelectorAll("#tab-journal .scroll")) edge(s); }
+document.addEventListener("scroll", (ev) => { const s = ev.target; if (s && s.classList && s.classList.contains("scroll")) edge(s); }, true);
+document.addEventListener("toggle", () => requestAnimationFrame(edges), true);   // a table inside a <details> just opened
+$("jNavChips").innerHTML = PARTS.map(([id, name]) => `<button type="button" class="chip" data-go="${id}">${name}</button>`).join("");
+for (const b of document.querySelectorAll("[data-go]")) b.onclick = () => jump(b.dataset.go);
+let spyWait = false;
+function spy() {
+  spyWait = false;
+  if (state.tab !== "journal" || $("jBody").hidden) return;
+  const line = $("jNav").getBoundingClientRect().bottom + 28;
+  let cur = PARTS[0][0];
+  for (const [id] of PARTS) if ($(id).getBoundingClientRect().top <= line) cur = id;
+  if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) cur = PARTS[PARTS.length - 1][0];   // the last part is short
+  for (const b of document.querySelectorAll("[data-go]")) {
+    const on = b.dataset.go === cur;
+    if (on && !b.classList.contains("on")) { const row = $("jNavChips"); row.scrollLeft = Math.max(0, b.offsetLeft - row.clientWidth / 2 + b.offsetWidth / 2); }
+    b.classList.toggle("on", on); if (on) b.setAttribute("aria-current", "true"); else b.removeAttribute("aria-current");
+  }
+}
+window.addEventListener("scroll", () => { if (!spyWait) { spyWait = true; requestAnimationFrame(spy); } }, {passive: true});
 function renderFilters(info) {
-  $("jRanges").innerHTML = RANGES.map(([k, label]) => `<button type="button" class="chip ${k === state.jRange ? "on" : ""}" aria-pressed="${k === state.jRange}" data-jr="${k}">${label}</button>`).join("");
-  $("jCustom").hidden = state.jRange !== "custom" && $("jCustom").dataset.open !== "1";
+  const F = jFilter();
+  $("jRanges").innerHTML = RANGES.map(([k, label]) => `<button type="button" class="chip ${k === F.range ? "on" : ""}" aria-pressed="${k === F.range}" data-jr="${k}">${label}</button>`).join("");
+  $("jCustom").hidden = F.range !== "custom" && $("jCustom").dataset.open !== "1";
   for (const el of document.querySelectorAll("[data-jr]")) el.onclick = () => {
     const k = el.dataset.jr;
     if (k === "custom") {  // the picker opens on the bounds shown now (or the last 7 days); 筛选 applies it
@@ -1240,12 +1383,13 @@ function renderFilters(info) {
   };
   // the update points (a settings change, a new version of the trading), the latest first: 上次更新起 is the first one
   const ups = (info && info.updates) || [], sel = $("jUpdates");
-  $("jUpdateRow").hidden = !ups.length;
+  if (info) $("jUpdateRow").hidden = !ups.length;   // before the first review the row is there, empty: nothing under it moves when the list comes
+  sel.disabled = !ups.length;
   sel.replaceChildren();
   const opt = (value, text) => { const o = document.createElement("option"); o.value = value; o.textContent = text; sel.appendChild(o); return o; };
   opt("", "从某一次更新开始看…");
   ups.forEach((u, i) => opt(String(i), `${u.when} ${u.kind}${u.text ? "：" + u.text : ""}`));
-  const chosen = state.jRange === "update" ? 0 : state.jRange === "since" ? ups.findIndex((u) => u.from === state.jFrom) : -1;
+  const chosen = F.range === "update" ? 0 : F.range === "since" ? ups.findIndex((u) => u.from === F.from) : -1;
   sel.value = chosen >= 0 ? String(chosen) : "";
   sel.onchange = () => {
     if (sel.value === "") return;
@@ -1253,17 +1397,17 @@ function renderFilters(info) {
     $("jCustom").dataset.open = "";
     loadJournal(i === 0 ? {range: "update"} : {range: "since", from: ups[i].from});
   };
-  $("jDays").innerHTML = DAYS.map(([k, label]) => `<button type="button" class="chip ${k === state.jDay ? "on" : ""}" aria-pressed="${k === state.jDay}" data-jd="${k}">${label}</button>`).join("");
+  $("jDays").innerHTML = DAYS.map(([k, label, tip]) => `<button type="button" class="chip ${k === F.day ? "on" : ""}" aria-pressed="${k === F.day}" data-jd="${k}"${tip ? ` title="${tip}"` : ""}>${label}</button>`).join("");
   for (const el of document.querySelectorAll("[data-jd]")) el.onclick = () => loadJournal({day: el.dataset.jd});
   const named = {};
   for (const m of (state.report && state.report.markets) || []) named[m.key] = m.name;
   for (const m of (state.journal && state.journal.markets) || []) if (!(m.key in named)) named[m.key] = m.name + (m.on ? "" : "（已不挂）");
   const coins = Object.keys(named);
-  for (const c of state.jCoins) if (!coins.includes(c)) coins.push(c);
-  $("jCoins").innerHTML = `<button type="button" class="chip ${state.jCoins.length ? "" : "on"}" aria-pressed="${!state.jCoins.length}" data-jc="">全部</button>` +
-    coins.map((c) => `<button type="button" class="chip ${state.jCoins.includes(c) ? "on" : ""}" aria-pressed="${state.jCoins.includes(c)}" data-jc="${esc(c)}">${esc(named[c] || c.toUpperCase())}</button>`).join("");
+  for (const c of F.coins) if (!coins.includes(c)) coins.push(c);
+  $("jCoins").innerHTML = `<button type="button" class="chip ${F.coins.length ? "" : "on"}" aria-pressed="${!F.coins.length}" data-jc="">全部</button>` +
+    coins.map((c) => `<button type="button" class="chip ${F.coins.includes(c) ? "on" : ""}" aria-pressed="${F.coins.includes(c)}" data-jc="${esc(c)}">${esc(named[c] || c.toUpperCase())}</button>`).join("");
   for (const el of document.querySelectorAll("[data-jc]")) el.onclick = () => {
-    const c = el.dataset.jc, now = state.jCoins.slice();
+    const c = el.dataset.jc, now = jFilter().coins.slice();
     const next = !c ? [] : now.includes(c) ? now.filter((x) => x !== c) : now.concat([c]);
     loadJournal({coins: next});
   };
@@ -1441,17 +1585,16 @@ function renderWeekend() {
     `<td>${pct(r.fill_rate)}</td><td>${pct(r.both_rate)}</td><td>${r.filled} / ${r.quoted}${r.upcoming ? `<span class="muted">+${r.upcoming}</span>` : ""}</td>` +
     `<td>${money(r.volume)}</td><td>${r.avg_pnl == null ? "—" : signed(r.avg_pnl)}</td><td>${pct(r.roi)}</td>`;
   table("jWeekendSplit", head, W.split.map((r) => `<tr${(state.jDay === r.key) ? ' class="cur"' : ""}><td>${esc(r.name)}</td>${cells(r)}</tr>`));
-  const named = (name) => { const m = /^(.*?)（(.*)）$/.exec(name);   // the stretch, its hint under it: a narrower column
-    return m ? `${esc(m[1])}<br><span class="muted small">${esc(m[2])}</span>` : esc(name); };
-  table("jWeekendParts", head, W.parts.map((r) => `<tr><td>${named(r.name)}</td>${cells(r)}</tr>`), "这段时间没有周末的场次");
+  table("jWeekendParts", head, W.parts.map((r) => `<tr><td>${twoLine(r.name)}</td>${cells(r)}</tr>`), "这段时间没有周末的场次");
   table("jWeekendEach", head, W.each.map((r, i) => `<tr data-we="${i}" style="cursor:pointer"><td><button type="button" class="link">${esc(r.name.replace("（进行中）", ""))}</button>` +
     `${r.ongoing ? '<br><span class="muted small">进行中</span>' : ""}</td>${cells(r)}</tr>`), "这段时间没有周末的场次");
-  for (const el of document.querySelectorAll("[data-we]")) el.onclick = () => {
-    const r = W.each[Number(el.dataset.we)];
-    loadJournal({range: "custom", from: r.from, to: r.to, day: "all"});   // that weekend whole (under 仅工作日 it would be empty)
+  $("jWeekendEach").onclick = (ev) => {   // on the table: its rows are written again when it is opened out
+    const tr = ev.target.closest && ev.target.closest("[data-we]"), each = (state.journal.weekend || {}).each || [];
+    const r = tr && each[Number(tr.dataset.we)];
+    if (r) loadJournal({range: "custom", from: r.from, to: r.to, day: "all"});   // that weekend whole (under 仅工作日 it would be empty)
   };
-  $("jWeekendNote").textContent = "周末 = " + W.definition + "。这三张表总是把周末和工作日放在一起比（上面「时段」选的是什么都一样），时间和币种按上面的筛选。" +
-    "周末一轮 56 小时、工作日 112 小时，总盈亏不能直接比，看「单场均」「收益率」和 z 值；z 值低于 −2 说明那段时间买到的一边赢得明显比五五开少。";
+  how("jWeekendNote", "周末 = " + W.definition + "。这三张表总是把周末和工作日放在一起比（上面「时段」选的是什么都一样），时间和币种按上面的筛选。" +
+    "周末一轮 56 小时、工作日 112 小时，总盈亏不能直接比，看「单场均」「收益率」和 z 值；z 值低于 −2 说明那段时间买到的一边赢得明显比五五开少。");
 }
 let chartTimer = null;
 window.addEventListener("resize", () => { clearTimeout(chartTimer); chartTimer = setTimeout(() => { renderChart(); if (state.journal) renderModel(); }, 200); });
@@ -1465,37 +1608,44 @@ function renderMarkets() {
     `<td>${money(x.volume)}</td><td>${x.up ? shares(x.up) : ""}</td><td>${x.down ? shares(x.down) : ""}</td><td>${esc(x.levels)}</td></tr>`), "这段时间没有成交的场次");
   const R = d.totals.range, idle = R.quoted + R.upcoming - R.filled;
   $("mNote").textContent = (d.market_count ? `${d.market_count} 场有成交` + (idle > 0 ? `，另有 ${idle} 场报价了但没成交（盈亏为 0，不列出）` : "") : "") +
-    (d.market_more ? `；按「${(MSORT.find((m) => m[0] === state.mSort) || MSORT[0])[1]}」排在全部 ${d.market_count} 场里，页面列前 ${d.by_market.length} 场，全部的在「导出市场盈亏 CSV」` : "");
+    (d.market_more ? `；按「${(MSORT.find((m) => m[0] === state.mSort) || MSORT[0])[1]}」排在全部 ${d.market_count} 场里，页面列前 ${d.by_market.length} 场，全部的在「导出」的市场盈亏 CSV` : "");
 }
 let priceSeq = 0;
 async function openPrice(price) {
   const seq = ++priceSeq, box = $("jPriceDetail"); box.innerHTML = '<p class="muted small">读取中…</p>';
-  const r = await api("/api/journal/price?" + jQuery() + "&price=" + encodeURIComponent(price), {timeout: 60000});
+  opened.delete("jPriceRows");   // another price: its first rows, not the last one's whole list
+  const r = await api("/api/journal/price?" + shownQuery() + "&price=" + encodeURIComponent(price), {timeout: 60000});
   if (seq !== priceSeq) return;   // another price (or another filter) was asked meanwhile
   if (r.status !== 200) { box.innerHTML = ""; return toast((r.data && r.data.error) || "读不到", true); }
   const d = r.data;
-  box.innerHTML = `<h3 class="small">${d.price}¢ 成交的 ${d.count} 次（已结算的合计 ${signed(d.pnl)}，${d.losing} 次亏）<button type="button" class="link" id="jPriceClose">收起</button></h3><div class="scroll tall"><table id="jPriceRows"></table></div>` +
+  box.innerHTML = `<h3 class="small">${d.price}¢ 成交的 ${d.count} 次（已结算的合计 ${signed(d.pnl)}，${d.losing} 次亏）<button type="button" class="link" id="jPriceClose">收起</button></h3><div class="scroll"><table id="jPriceRows"></table></div>` +
     (d.more ? `<p class="muted small">只列亏得最多的 ${d.rows.length} 次，另有 ${d.more} 次在导出的成交明细里</p>` : "");
   table("jPriceRows", ["市场（开场）", "第几档", "涨（份）", "跌（份）", "成本", "结果", "盈亏", "首次成交距开场"], d.rows.map((x) =>
     `<tr><td>${marketLink(x.slug, x.coin + " " + x.when)}</td><td>${x.level}</td><td>${x.up || ""}</td><td>${x.down || ""}</td><td>${money(x.cost)}</td>` +
     `<td>${x.result ? esc(x.result) : '<span class="muted">待结算</span>'}</td><td>${x.pnl == null ? "—" : signed(x.pnl)}</td><td>${secs(x.first_fill_lead_s)}</td></tr>`));
   $("jPriceClose").onclick = () => { box.innerHTML = ""; };
+  edges();
 }
-function renderChanges(list) {
+const CHANGES_SHOWN = 3;
+function renderChanges(list, labels) {
   const box = $("jChanges");
+  $("jChangesHow").hidden = !list || !list.length;
   if (!list || !list.length) { box.innerHTML = '<p class="muted">还没有改过参数（从这个版本起，每次在网页、Telegram 或 Railway 变量里改参数都会记下时间）。</p>'; return; }
+  const L = labels || {}, long = list.length > CHANGES_SHOWN + 1, open = long && opened.has("jChanges");
   const stat = (name, h, s) => `<tr><td>${name}</td><td>${h} 小时</td><td>${s.quoted}</td><td>${pct(s.fill_rate)}</td><td>${pct(s.both_rate)}</td><td>${money(s.volume)}</td><td>${signed(s.pnl)}</td><td>${s.avg_pnl == null ? "—" : signed(s.avg_pnl)}</td></tr>`;
-  box.innerHTML = list.map((c, i) => `<div class="change"><div class="frow"><b>${esc(c.when)}</b><span class="muted">${esc(c.via)}</span>` +
+  // a setting by the name the 参数 tab gives it (the page showed PREOPEN_CANCEL_SECONDS)
+  box.innerHTML = (long && !open ? list.slice(0, CHANGES_SHOWN) : list).map((c, i) => `<div class="change"><div class="frow"><b>${esc(c.when)}</b><span class="muted">${esc(c.via)}</span>` +
     `<button type="button" class="link" data-since="${i}">从这次改参开始看 →</button></div>` +
-    `<div class="muted">${c.changes.map((x) => esc(x[0] + "：" + (x[1] || "（空）") + " → " + (x[2] || "（空）"))).join("；")}</div>` +
+    `<div class="muted">${c.changes.map((x) => esc((L[x[0]] || x[0]) + "：" + (x[1] || "（空）") + " → " + (x[2] || "（空）"))).join("；")}</div>` +
     `<div class="scroll"><table><tr><th></th><th>时长</th><th>报价场次</th><th>成交率</th><th>双边率</th><th>成交额</th><th>已结算盈亏</th><th>单场均盈亏</th></tr>` +
     stat("改之前", c.before_hours, c.before) + stat("改之后", c.after_hours, c.after) + "</table></div></div>").join("") +
-    '<p class="muted">按开场时间分前后，两段一样长（改之前不早于上一次改参）；改之后的时间短、场次少时先别下结论。</p>';
+    (long ? `<p class="more"><button type="button" class="link" id="jChangesMore" aria-expanded="${open}">${open ? `收起，只看最近 ${CHANGES_SHOWN} 次` : `展开全部 ${list.length} 次改参`}</button></p>` : "");
   for (const el of box.querySelectorAll("[data-since]")) el.onclick = () => {
     const c = list[Number(el.dataset.since)];
     const from = new Date((c.at + 8 * 3600) * 1000).toISOString().slice(0, 16);   // Beijing, as the picker writes it
     loadJournal({range: "since", from});   // from this change on, with no end: tomorrow's windows are in it too
   };
+  if (long) $("jChangesMore").onclick = () => { if (open) opened.delete("jChanges"); else opened.add("jChanges"); renderChanges(list, labels); edges(); };
 }
 function punctualLine(p) {
   // how late the cancels at their time were confirmed (records from 12-05 on keep their cancel time), and what came
@@ -1505,11 +1655,12 @@ function punctualLine(p) {
   const transit = p.transit_fills ? `；撤单在路上（过了撤单时间、还没确认）成交 ${p.transit_fills} 笔 ${shares(p.transit_shares)} 份，盈亏 ${signed(p.transit_pnl)}` : "";
   return `<br><span class="muted">撤单准时：${p.windows} 场到点撤单，确认比设定晚中位 ${p.median.toFixed(1)} 秒、最慢 ${p.max.toFixed(1)} 秒</span>${late}<span class="muted">${transit}</span>`;
 }
+// the cancel time is changed from the page only on the whole sample of what it would change: one market chosen (its
+// own), none (the global one); never from the weekend's or the weekdays' alone, nor for several markets at once
+const replayPart = (d) => state.jDay !== "all" || d.apply_to == null;
 function renderReplay(C) {
-  // what the button changes: one market chosen, its own cancel time; none, the global one; several (or markets with
-  // a cancel time of their own), nothing. Never from the weekend's or the weekdays' sample alone.
   const d = state.journal || {}, target = d.apply_to;
-  const part = state.jDay !== "all" || target == null;
+  const part = replayPart(d);
   const rec = part ? null : C.recommend;
   const whose = target ? `${d.apply_name} 的` : "";
   $("cAdvice").innerHTML = "<b>结论：" + esc(C.advice || "—") + "</b>" +
@@ -1525,19 +1676,41 @@ function renderReplay(C) {
   const A = C.actual, base = C.baseline;
   const span = (g) => (g.from === g.to ? g.from + " 秒" : `${g.from}～${g.to} 秒`) + (g.current ? "（现在）" : "");
   table("cRows", ["开场前几秒撤", "盈亏", base ? "比" + esc(base.name) : "差", "有成交", "双边", "成交份数", "可比场次"],
-    (A ? [`<tr><td><b>实际发生的</b> <span class="muted">（当时的撤单）</span></td><td>${signed(A.pnl)}</td><td>${base ? plus(A.pnl - base.pnl) : ""}</td><td>${A.filled}</td><td>${A.both}</td><td>${shares(A.shares)}</td><td>${A.windows}</td></tr>`] : [])
+    (A ? [`<tr><td><b>实际发生的</b><br><span class="muted small">当时的撤单</span></td><td>${signed(A.pnl)}</td><td>${base ? plus(A.pnl - base.pnl) : ""}</td><td>${A.filled}</td><td>${A.both}</td><td>${shares(A.shares)}</td><td>${A.windows}</td></tr>`] : [])
       .concat((C.groups || []).map((g) => `<tr${g.current ? ' class="cur"' : ""}><td>${span(g)}${g.best ? " ★" : ""}</td><td>${signed(g.pnl)}</td>` +
         `<td>${g.current ? '<span class="muted">基准</span>' : plus(g.delta)}</td><td>${g.filled}</td><td>${g.both}</td><td>${shares(g.shares)}</td><td>${C.windows}</td></tr>`)), "还没有结束的场次");
-  $("cNote").textContent = C.groups && C.groups.length ? `同一批 ${C.windows} 场按「如果开场前 X 秒撤单」重算（X 秒之后的成交当作没发生），结果相同的相邻秒数合成一行；` +
+  how("cNote", C.groups && C.groups.length ? `同一批 ${C.windows} 场按「如果开场前 X 秒撤单」重算（X 秒之后的成交当作没发生），结果相同的相邻秒数合成一行，★ 是最好的一行；` +
     `「比…」一列是和${base ? base.name : "实际"}在这批场次上的差。比开场前 ${C.base} 秒更晚撤算不出来：那时单子已经撤了。` +
-    (C.current != null && C.base != null && C.current < C.base ? `现在设的 ${C.current} 秒比这些场次当时撤得晚，算不出来，所以和实际比。` : "") : "";
+    (C.current != null && C.base != null && C.current < C.base ? `现在设的 ${C.current} 秒比这些场次当时撤得晚，算不出来，所以和实际比。` : "") : "");
   table("cTimes", ["成交时距开场", "份数", "成本", "盈亏", "那一边赢的比例", "保本线"], (C.by_fill_time || []).map((x) =>
     `<tr><td>${esc(x.bucket)}</td><td>${shares(x.shares)}</td><td>${money(x.cost)}</td><td>${signed(x.pnl)}</td><td class="${x.win_rate >= x.breakeven ? "good" : "bad"}">${(x.win_rate * 100).toFixed(0)}%</td><td>${(x.breakeven * 100).toFixed(0)}%</td></tr>`), "还没有成交");
 }
+// the three cards over the filter: every record, whatever is chosen under them (the line under them says so); a click
+// on one makes its time the filter. On a phone: side by side, the P&L and two figures each.
+const TRIO = [["today", "今天", "today"], ["7d", "近 7 天", "7d"], ["all", "累计", "all"]];
+function renderTrio(T) {
+  const F = jFilter();
+  $("jTotals").innerHTML = TRIO.map(([k, name, range]) => {
+    const x = T && T[k], on = F.range === range;
+    const wide = x ? `成交 ${x.filled} 场 / 报价 ${x.quoted}（${pct(x.fill_rate)}）` + (x.upcoming ? `，还没开场 ${x.upcoming}` : "") + `；双边率 ${pct(x.both_rate)}；赢 ${x.wins} 输 ${x.losses}` + (x.evens ? ` 平 ${x.evens}` : "") + (x.open ? `，待结算 ${x.open}` : "") + `；成交额 ${money(x.volume)}，收益率 ${pct(x.roi)}` : "";
+    const narrow = x ? `成交 ${x.filled} 场<br>收益率 ${pct(x.roi)}` : "";
+    return `<button type="button" class="card${on ? " on" : ""}" data-trio="${range}" aria-pressed="${on}" title="点一下只看${name === "累计" ? "全部" : name}"><div class="k">${name}</div><div class="v">${x ? signed(x.pnl) : "—"}</div>` +
+      `<div class="s"><span class="wide">${wide}</span><span class="narrow">${narrow}</span></div></button>`;
+  }).join("");
+  for (const el of document.querySelectorAll("[data-trio]")) el.onclick = () => { $("jCustom").dataset.open = ""; loadJournal({range: el.dataset.trio}); };
+}
+// 结论: the review in a few lines, each a way to the table it comes from (journal.summary, the same on any device)
+function renderSummary(d, scope) {
+  $("jScope").textContent = scope;
+  const items = d.summary || [];
+  $("jSummary").innerHTML = items.map((x, i) => {
+    const note = x.key === "cancel" && x.tone === "warn" && replayPart(d) ? "；这是筛出来的一部分场次，改之前只选一个市场或回到「全部」再看" : "";
+    return `<button type="button" class="sline ${esc(x.tone)}" data-sum="${i}"><span class="st"><b>${esc(x.head)}</b>${x.text || note ? `<span>${esc(x.text + note)}</span>` : ""}</span><span class="go" aria-hidden="true">›</span></button>`;
+  }).join("") || '<p class="muted">这段时间没有记录</p>';
+  for (const el of document.querySelectorAll("[data-sum]")) el.onclick = () => jump(SUMMARY_AT[items[Number(el.dataset.sum)].key] || "g-result");
+}
 function renderJournal() {
-  const d = state.journal, T = d.totals, R = T.range, names = {today: "今天", "7d": "近 7 天", all: "累计"};
-  $("jTotals").innerHTML = Object.keys(names).map((k) => card(names[k], signed(T[k].pnl),
-    `成交 ${T[k].filled} 场 / 报价 ${T[k].quoted}（${pct(T[k].fill_rate)}）` + (T[k].upcoming ? `，还没开场 ${T[k].upcoming}` : "") + `；双边率 ${pct(T[k].both_rate)}；赢 ${T[k].wins} 输 ${T[k].losses}` + (T[k].evens ? ` 平 ${T[k].evens}` : "") + (T[k].open ? `，待结算 ${T[k].open}` : "") + `；成交额 ${money(T[k].volume)}，收益率 ${pct(T[k].roi)}`)).join("");
+  const d = state.journal, T = d.totals, R = T.range;
   const U = d.unverified || {};   // fills that could not be verified: said above everything (audit 11-28)
   $("jUnverified").hidden = !U.count;
   $("jUnverified").textContent = U.count ? `⚠️ 有 ${U.count} 场的成交没能核实，按已知的记（可能少记或多记）：` +
@@ -1545,8 +1718,10 @@ function renderJournal() {
     (U.count > 5 ? "…" : "") + "。请到 Polymarket 的成交记录核对；结算时能读到成交记录的会自动核实。" : "";
   const info = d.span || {range: "all", label: "全部"};
   renderFilters(info);
+  renderTrio(T);
   const scope = info.label + (d.coins && d.coins.length ? " · " + d.coins.join("、") : "") +
     (d.day_type === "weekend" ? " · 仅周末" : d.day_type === "weekday" ? " · 仅工作日" : "");
+  renderSummary(d, scope);
   $("jRange").innerHTML = card(`已结算盈亏（${scope}）`, signed(R.pnl), `收益率 ${pct(R.roi)}；单场均 ${R.avg_pnl == null ? "—" : signed(R.avg_pnl)}`) +
     card("已结算成本", money(R.cost), `回款 ${money(R.payout)}`) +
     card("成交场次", String(R.filled), `报价 ${R.quoted} 场，成交率 ${pct(R.fill_rate)}` + (R.upcoming ? `；还没开场 ${R.upcoming} 场（不算成交率）` : "")) +
@@ -1561,7 +1736,7 @@ function renderJournal() {
     `<td class="${x.win_rate == null ? "" : x.win_rate >= x.breakeven ? "good" : "bad"}">${x.win_rate == null ? "—" : x.win_rate + "%"} / ${x.breakeven}%</td>` +
     `<td>${pct(x.fill_rate)}</td><td>${x.quotes}${x.upcoming ? `<span class="muted">（+${x.upcoming} 未开场）</span>` : ""}</td><td>${x.both}</td><td>${shares(x.shares)}</td><td>${esc(x.levels)}</td></tr>`));
   for (const el of document.querySelectorAll("[data-price]")) el.onclick = () => openPrice(el.dataset.price);
-  renderChanges(d.changes);
+  renderChanges(d.changes, d.labels);
   // settled: the windows settled, won and lost; waiting: filled and not settled yet, at what their fills cost
   const settledOf = (x) => x.wins + x.losses + x.evens;
   const settledText = (x) => settledOf(x) ? `${settledOf(x)}（赢 ${x.wins} 输 ${x.losses}${x.evens ? " 平 " + x.evens : ""}）` : "—";
@@ -1571,21 +1746,22 @@ function renderJournal() {
   const head = ["盈亏", "已结算（赢/输）", "成交额", "成交份数", "成交场次", "待结算（成本）", "报价场次", "成交率", "双边", "双边率", "单场均", "收益率"];
   const days = d.by_day.slice(0, 120);
   const latest = d.by_day[0];
-  $("jDayHead").innerHTML = latest ? `<b>${esc(latest.day.slice(5))}${latest.weekday ? " " + esc(latest.weekday) : ""}</b>：盈亏 <b>${signed(latest.pnl)}</b> · 已结算 ${settledText(latest)} · 成交额 ${money(latest.volume)}` +
+  $("jDayHead").innerHTML = latest ? `<b>${esc(shortDay(latest.day, latest.weekday))}</b>：盈亏 <b>${signed(latest.pnl)}</b> · 已结算 ${settledText(latest)} · 成交额 ${money(latest.volume)}` +
     (latest.open ? ` · 待结算 ${waitingText(latest)}` : "") : "还没有记录";
-  table("jDay", ["日期"].concat(head), days.map((x) => row(x.day + (x.weekday ? `（${x.weekday}）` : ""), x)));
-  $("jDayNote").textContent = "成交额 = 买到的份数 × 买价（还没结算的也算）；盈亏、收益率、单场均盈亏只算已经结算的场次；成交率只算已经开场的场次（报价场次后面的 +N 是还没开场的）。" +
-    (d.by_day.length > days.length ? `页面列最近 ${days.length} 天，共 ${d.by_day.length} 天，全部在「导出每日汇总 CSV」。` : "");
+  table("jDay", ["日期"].concat(head), days.map((x) => row(shortDay(x.day, x.weekday), x)));
+  how("jDayNote", "成交额 = 买到的份数 × 买价（还没结算的也算）；盈亏、收益率、单场均盈亏只算已经结算的场次；成交率只算已经开场的场次（报价场次后面的 +N 是还没开场的）。" +
+    (d.by_day.length > days.length ? `页面列最近 ${days.length} 天，共 ${d.by_day.length} 天，全部在「导出」的每日汇总 CSV。` : ""));
   table("jCoin", ["币种"].concat(head), d.by_coin.map((x) => row(x.coin, x)));
   table("jHour", ["开场"].concat(head), d.by_hour.map((x) => row(String(x.hour).padStart(2, "0") + ":00", x)));
   $("jHourNote").textContent = d.day_type === "weekend" ? "周末包括周一 00–08 点，所以每个周末 00–07 点有 3 天、08–23 点只有 2 天：比较哪个钟点好坏看「单场均」和「收益率」，别看总盈亏。" : "";
+  $("jHourNote").hidden = !$("jHourNote").textContent;
   $("jTakeVerdict").textContent = d.take_verdict || "";
   table("jTake", ["一边被吃了", "场次", "份数", "成本", "盈亏", "每份", "赢的比例 / 保本"], (d.by_take || []).filter((x) => x.shares).map((x) =>
     `<tr><td>${esc(x.name)}${x.thin ? ' <span class="muted small">样本少</span>' : ""}</td><td>${x.windows}</td><td>${shares(x.shares)}</td><td>${money(x.cost)}</td><td>${signed(x.pnl)}</td>` +
     `<td><span class="${x.per_share >= 0 ? "good" : "bad"}">${x.per_share >= 0 ? "+" : ""}${x.per_share.toFixed(1)}¢</span></td>` +
     `<td><span class="${x.win_rate >= x.breakeven ? "good" : "bad"}">${x.win_rate}%</span> / ${x.breakeven}%</td></tr>`), "还没有已结算的单边成交");
   table("jSide", ["", "份数", "成本", "回款", "盈亏", "赢的比例 / 保本"], d.by_side.map((x) =>
-    `<tr><td>${esc(x.name)}</td><td>${shares(x.shares)}</td><td>${money(x.cost)}</td><td>${x.payout == null ? "—" : money(x.payout)}</td><td>${x.pnl == null ? "—" : signed(x.pnl)}</td>` +
+    `<tr><td>${twoLine(x.name)}</td><td>${shares(x.shares)}</td><td>${money(x.cost)}</td><td>${x.payout == null ? "—" : money(x.payout)}</td><td>${x.pnl == null ? "—" : signed(x.pnl)}</td>` +
     `<td>${x.win_rate == null ? (x.breakeven == null ? "" : "— / " + x.breakeven + "%") : `<span class="${x.win_rate >= x.breakeven ? "good" : "bad"}">${x.win_rate}%</span> / ${x.breakeven}%`}</td></tr>`));
   table("jSpeed", ["开放后几秒挂上", "报价", "成交率", "双边率", "已结算盈亏"], d.by_speed.map((x) =>
     `<tr><td>${esc(x.bucket)}</td><td>${x.quotes}</td><td>${pct(x.fill_rate)}</td><td>${pct(x.both_rate)}</td><td>${signed(x.pnl)}</td></tr>`), "没有第一档的报价");
@@ -1594,26 +1770,51 @@ function renderJournal() {
     `<tr><td>${esc(x.coin)} ${esc(x.when)}</td><td>${x.level}</td><td>${x.price}¢</td><td>${x.up || ""}</td><td>${x.down || ""}</td><td>${money(x.cost)}</td><td>${esc(x.result)}</td><td>${x.pnl == null ? "" : signed(x.pnl)}</td>` +
     `<td>${secs(x.placed_lead_s)}</td><td>${x.cancel_lead_s == null ? "—" : "开场前 " + secs(x.cancel_lead_s)}</td><td>${secs(x.first_fill_lead_s)}</td><td>${x.attempt}</td></tr>`), "还没有成交");
   $("jMore").textContent = d.detail_more ? `另有 ${d.detail_more} 条在导出的成交明细里` : "";
+  // the files are of what the page shows; inside Telegram a page cannot save one, so the bot sends it into the chat
+  $("xScope").textContent = `导出的是上面筛选的场次：${scope}。Excel 里是这一页的全部表，第一张「总览」写着每张表看什么。`;
+  $("xlsxSend").hidden = !d.telegram;
+  $("xlsxSend").className = initData ? "" : "secondary"; $("xlsxAll").className = initData && d.telegram ? "secondary" : "";
+  $("xlsxSend").style.order = initData ? "-1" : "";   // inside Telegram it leads: the first of the two, and the coloured one
+  requestAnimationFrame(() => { edges(); spy(); });
 }
+// what the page shows while there is no review yet: that it is being worked out, or why there is none and a way to
+// try again (a review that failed left the page empty without a word)
+function jWaiting(text, failed) {
+  $("jWait").hidden = false; $("jBody").hidden = true; $("jNav").hidden = true;   // nothing to jump to yet
+  $("jWaitText").textContent = text; $("jSpin").hidden = !!failed; $("jRetry").hidden = !failed;
+}
+$("jRetry").onclick = () => loadJournal({}, true);
 let jLoading = null, jSeq = 0;
 async function loadJournal(next, force) {
   // a new filter is kept (and remembered) only once the server took it; one it refuses leaves the last good one.
-  // While a review is worked out (seconds on a long ledger) the page keeps the last one, dimmed.
+  // While a review is worked out (seconds on a long ledger) the page keeps the last one, dimmed, a bar running under
+  // the chips; the first time there is none to keep, and the page says it is being worked out. The minute's refresh
+  // of the review that is shown is quiet: nothing dims under the reader, and a miss is tried again without a word
+  // (the top of the page says when the server is not answering).
   const want = jWant(next);
   const query = jQuery(want);
   if (jLoading === query && !force) return;
   const seq = ++jSeq;   // the newest ask wins, even one for the same filter (a refresh after a change)
+  const quiet = !next && !force && !!state.journal && query === state.jShown;
   if (query !== state.jShown) { priceSeq++; $("jPriceDetail").innerHTML = ""; }   // a price's fills were of the last filter
-  jLoading = query; $("jBody").classList.add("busy"); $("jBusy").textContent = "　计算中…";
+  jLoading = query; state.jPending = want;
+  if (!quiet) {
+    renderFilters(state.journal && state.journal.span); renderTrio(state.journal && state.journal.totals);
+    $("jBody").classList.add("busy"); $("jProg").hidden = false;
+  }
+  if (!state.journal) jWaiting("正在计算复盘…记录多的时候要几秒", false);
+  let failed = "";
   try {
     const r = await api("/api/journal?" + query, {timeout: 60000});
     if (seq !== jSeq) return;  // a newer ask went out meanwhile
     if (r.status === 400) {
       toast((r.data && r.data.error) || "时间不对", true);
-      if (!next && state.jRange !== "all") loadJournal({range: "all"});  // a remembered filter gone bad: everything
+      state.jPending = null;
+      if (want.range !== "all" && (!next || !state.journal)) loadJournal({range: "all"});  // a remembered filter gone bad: everything
+      else if (!state.journal) failed = "复盘没算出来：" + ((r.data && r.data.error) || "筛选不对");
       return;
     }
-    if (r.status !== 200) return;
+    if (r.status !== 200 || !r.data || typeof r.data !== "object") { failed = `复盘没算出来（HTTP ${r.status}）`; return; }
     state.jAt = Date.now(); state.jShown = query;
     state.jRange = want.range; store.set("jRange", want.range);
     if (want.range === "custom") { state.jFrom = want.from; state.jTo = want.to; store.set("jFrom", want.from); store.set("jTo", want.to); }
@@ -1621,39 +1822,72 @@ async function loadJournal(next, force) {
     state.jCoins = want.coins; store.set("jCoins", want.coins.join(","));
     state.jDay = want.day; store.set("jDay", want.day);
     state.mSort = want.sort; store.set("mSort", want.sort);
+    state.jPending = null;
     const text = JSON.stringify(r.data);
     if (text === state.jText && !force) return;   // nothing changed: the tables (and where they are scrolled) stay
     state.jText = text; state.journal = r.data;
     const kept = {};
     for (const s of document.querySelectorAll("#tab-journal .scroll")) { const t = s.querySelector("table"); if (t && t.id) kept[t.id] = [s.scrollLeft, s.scrollTop]; }
+    $("jWait").hidden = true; $("jBody").hidden = false; $("jNav").hidden = false;   // in the page before it is drawn: the charts take their width from it
     renderJournal();
     for (const s of document.querySelectorAll("#tab-journal .scroll")) { const t = s.querySelector("table"); if (t && kept[t.id]) [s.scrollLeft, s.scrollTop] = kept[t.id]; }
+  } catch (e) {
+    if (String(e.message) === "sign in") return;
+    if (seq === jSeq) failed = e && e.name === "AbortError" ? "算了 60 秒还没出来（记录很多）：先选短一点的时间，或者重试" : "连不上服务器，复盘没读到";
   } finally {
-    if (seq === jSeq) { jLoading = null; $("jBody").classList.remove("busy"); $("jBusy").textContent = ""; }
+    if (seq === jSeq) {
+      jLoading = null; state.jPending = null; $("jBody").classList.remove("busy"); $("jProg").hidden = true;
+      if (failed && !state.journal) jWaiting(failed, true);
+      else if (failed && !quiet) toast(failed + "，页面上还是上一次的结果", true);
+      const d = state.journal;   // the chips back on the filter that is shown (a refused one, a failed one)
+      if (!quiet) { renderFilters(d && d.span); renderTrio(d && d.totals); }
+    }
   }
 }
-async function download(kind) {
-  const r = await api("/api/journal.csv?kind=" + kind + "&" + jQuery());
-  if (r.status !== 200) return toast((r.data && r.data.error) || "导出失败", true);
-  const url = URL.createObjectURL(new Blob([r.data], {type: "text/csv;charset=utf-8"}));
-  const a = document.createElement("a"); a.href = url; a.download = r.name || `${kind}-${((state.journal && state.journal.span && state.journal.span.label) || "全部").replace(/[\s:～]/g, "")}.csv`;
+function saveFile(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a"); a.href = url; a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
-  if (initData) toast("Telegram 里可能下载不了：发 /export 让机器人把文件发给你");
 }
-$("csvDetail").onclick = () => download("detail");
-$("csvMarkets").onclick = () => download("markets");
-$("xlsxAll").onclick = async () => {
-  const r = await api("/api/journal.xlsx?" + jQuery()); if (r.status !== 200) return toast((r.data && r.data.error) || "导出失败", true);
-  const url = URL.createObjectURL(r.data);
-  const a = document.createElement("a"); a.href = url; a.download = r.name || `复盘_${((state.journal && state.journal.span && state.journal.span.label) || "全部").replace(/[\s:～]/g, "")}.xlsx`;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
-  if (initData) toast("Telegram 里可能下载不了：在机器人里点 📤 导出");
-};
-$("csvDaily").onclick = () => download("daily");
-$("csvQuotes").onclick = () => download("quotes");
-$("csvCancel").onclick = () => download("cancel");
+const scopeTag = () => ((state.journal && state.journal.span && state.journal.span.label) || "全部").replace(/[\s:～]/g, "");
+// what came of an export stays under the buttons (a toast would cover them, and is gone in seconds); a failure is
+// also said the loud way
+function xNote(text, bad) { const p = $("xNote"); p.hidden = !text; p.textContent = text; p.className = "small " + (bad ? "bad" : "muted"); if (bad) toast(text, true); }
+// one export per button at a time, and the button says it is working: a workbook of a long ledger takes seconds,
+// nothing showed meanwhile, and a second tap made a second file
+async function exporting(b, work) {
+  if (b.disabled) return;
+  const label = b.textContent; b.disabled = true; b.textContent = "正在生成…";
+  try { await work(); }
+  catch (e) { if (String(e.message) !== "sign in") xNote(e && e.name === "AbortError" ? "等了 60 秒还没生成出来：选短一点的时间再导" : "连不上服务器，没导出来", true); }
+  finally { b.disabled = false; b.textContent = label; }
+}
+const refused = (r) => (r.data && typeof r.data === "object" && !(r.data instanceof Blob) && r.data.error) || `没导出来（HTTP ${r.status}）`;
+function download(kind, b) {
+  return exporting(b, async () => {
+    const r = await api("/api/journal.csv?kind=" + kind + "&" + shownQuery(), {timeout: 60000});
+    if (r.status !== 200 || typeof r.data !== "string") return xNote(refused(r), true);
+    const name = r.name || `${kind}-${scopeTag()}.csv`;   // the server's name for it
+    saveFile(new Blob([r.data], {type: "text/csv;charset=utf-8"}), name);
+    xNote("已导出：" + name + (initData ? "。Telegram 里可能存不下来：发 /export csv 让机器人把文件发给你" : ""));
+  });
+}
+for (const [id, kind] of [["csvMarkets", "markets"], ["csvDaily", "daily"], ["csvDetail", "detail"], ["csvQuotes", "quotes"], ["csvCancel", "cancel"]]) $(id).onclick = () => download(kind, $(id));
+$("xlsxAll").onclick = () => exporting($("xlsxAll"), async () => {
+  const r = await api("/api/journal.xlsx?" + shownQuery(), {timeout: 60000});
+  if (r.status !== 200 || !(r.data instanceof Blob)) return xNote(refused(r), true);
+  const name = r.name || `复盘_${scopeTag()}.xlsx`;
+  saveFile(r.data, name);
+  xNote("已导出：" + name + (!initData ? "" : state.journal && state.journal.telegram ? "。Telegram 里可能存不下来：点旁边的「发到 Telegram」" : "。Telegram 里可能存不下来：在机器人里点 📤 导出"));
+});
+// the same file, sent by the bot into the Telegram chat: the way to get it where a page cannot save a file
+$("xlsxSend").onclick = () => exporting($("xlsxSend"), async () => {
+  let r;
+  try { r = await api("/api/action", {method: "POST", timeout: 90000, body: JSON.stringify({action: "send_export", query: Object.fromEntries(new URLSearchParams(shownQuery()))})}); }
+  catch (e) { if (String(e.message) === "sign in") throw e; return xNote("没收到结果（超时或断网）：看看 Telegram 里收到没有，没有再点一次", true); }
+  const a = said(r, "已交给机器人，几秒后在 Telegram 聊天里收到"); xNote(a.text, !a.ok);
+});
 
 // ---- 操作
 const busy = new Set();   // actions in flight: each kind once at a time (the emergency stop is a kind of its own)
