@@ -44,7 +44,20 @@ CANCEL_CHUNK = 200              # DELETE /orders takes up to 1000 ids; a chunk i
 # The CLOB's refusal messages (docs: resources/error-codes, "Order Processing Errors"). They come per order in a 200, or
 # for the whole request as a 400 (`not enough balance / allowance` among them): the words decide the code, not the status.
 REFUSALS: tuple[tuple[str | tuple[str, ...], str], ...] = (
+    ("allowance is not enough", "not_enough_allowance"),   # "not enough balance / allowance: the allowance is not enough
+                                                          # -> spender: {exchange}, missing approvals: …" (a whole request,
+                                                          # 400): an approval missing, or from 12-29 not the maximum
     ("not enough balance / allowance", "not_enough_balance"),
+    # NEX (12-14) words of its own (docs: nex/trading-reference, Error Messages)
+    ("account is frozen", "account_frozen"),
+    ("account is paused", "account_frozen"),
+    ("account is not registered", "account_not_registered"),   # NEX has no balance on record for the wallet
+    ("open order limit", "open_order_limit"),
+    ("matching work limit", "match_work_limit"),
+    ("could not process order", "process_failed"),   # its internal error: the order's state to be checked (by its hash)
+    ("while held", "held_failed"),                     # a held order (the taker delay) not placed when released:
+    ("when released", "held_failed"),                  # "order expired while held …", "order failed risk checks when
+    ("order was held", "held_failed"),                 # released", "market was cleared while the order was held"
     ("crosses book", "post_only_would_cross"),
     ("crosses the book", "post_only_would_cross"),
     ("minimum tick size", "invalid_tick"),
@@ -76,12 +89,20 @@ REFUSALS: tuple[tuple[str | tuple[str, ...], str], ...] = (
 # engine holds all new placement for a while instead (Engine.refused), so one account-wide refusal never strikes off
 # every window it meets.
 WINDOW_CODES = {"post_only_would_cross", "invalid_tick", "invalid_size", "invalid", "canceled_onchain", "unmatched",
-                "fok_not_filled", "fak_not_filled"}
+                "fok_not_filled", "fak_not_filled", "match_work_limit"}
 
 
 NO_ORDER_WORDS = ("not found", "does not exist", "doesn't exist", "no order", "no such order", "invalid order", "unknown order")
-TRANSIENT_WAIT = {"insert_failed": 5.0}   # the exchange's own hiccup under load: not inserted; sent again after this
-NO_SPLIT = {"auth", "banned", "closed_only"}   # a whole request refused for these: the account's, not one window's
+TRANSIENT_WAIT = {"insert_failed": 5.0, "process_failed": 5.0}   # the exchange's own hiccup under load; sent again after this
+NO_SPLIT = {"auth", "banned", "closed_only", "account_frozen", "account_not_registered"}   # a whole request refused
+                                                            # for these: the account's, not one window's (an allowance is
+                                                            # one exchange's: the other exchange's markets go on, apart)
+MAYBE_PLACED = {"duplicated", "process_failed"}   # refused in these words, the order may rest all the same ("Duplicated":
+                                                  # it does; NEX's "could not process order": its state is to be checked):
+                                                  # answered unknown, looked for and cancelled by its hash
+MAX_ALLOWANCE = 2 ** 255   # a pUSD allowance at least this is the maximum (2**256-1; an unlimited one is not spent down).
+                           # From 12-29 15:00 UTC the CLOB accepts no other (changelog 12-09: a partial one is refused
+                           # even if it covers the order): its refusal is what holds then, not the date
 
 
 def refusal_code(message: str, fallback: str) -> str:
@@ -371,6 +392,35 @@ def v2_allowance_of(allowances: Any) -> D | None:
     return None
 
 
+def raw_allowances(allowances: Any) -> dict[str, int]:
+    """The pUSD each exchange may spend for the account, in the token's units (6 decimals), by its address in lower case:
+    the CLOB's COLLATERAL allowances, those it names and that read as a whole number."""
+    out: dict[str, int] = {}
+    if isinstance(allowances, dict):
+        for spender, amount in allowances.items():
+            try:
+                out[str(spender).lower()] = int(str(amount))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+EXCHANGE_NAMES = {STANDARD_EXCHANGE.lower(): "旧市场的交易所（CTF Exchange）",
+                  V2_EXCHANGE.lower(): "V2 市场的交易所（ExchangeV3）"}
+
+
+def partial_allowances(allowances: dict[str, int], v1: bool, v2: bool) -> list[tuple[str, D]]:
+    """The exchanges the bot quotes on whose pUSD allowance is known and not the maximum: (name, dollars). From 12-29
+    the CLOB refuses every order from such a wallet (changelog 12-09). `v1`/`v2`: whether the old (CTF) markets and the
+    Polymarket Protocol V2 markets are quoted."""
+    out = []
+    for address, wanted in ((STANDARD_EXCHANGE, v1), (V2_EXCHANGE, v2)):
+        raw = allowances.get(address.lower())
+        if wanted and raw is not None and raw < MAX_ALLOWANCE:
+            out.append((EXCHANGE_NAMES[address.lower()], D(raw) / D(1_000_000)))
+    return out
+
+
 def _is_v2_position(asset: str) -> bool:
     try:
         from polymarket._internal.protocol import is_v2_position_id
@@ -444,6 +494,7 @@ class LiveExchange:
         self.wallet = ""
         self.wallet_type = ""
         self.v2_allowance: D | None = None   # what ExchangeV3 may spend (None: the CLOB does not say), read with the balance
+        self.allowances: dict[str, int] = {}  # every exchange's pUSD allowance, raw, by its address (raw_allowances)
         self.failed_seen: dict[str, dict[str, D]] = {}   # market -> the FAILED trades' shares by order (trade_log)
         self.signing: tuple[str, float] = ("", 0.0)   # the ECDSA backend and the ms an order takes to sign (start())
         self.tier = ""
@@ -815,9 +866,9 @@ class LiveExchange:
                                                salt=int(o.salt), wait=stopped.wait)
                     continue
                 # a 4xx is the request refused as it stood (nothing rests), "Duplicated" aside (the very order is on the
-                # book already); a 5xx without those words, a 408 or a 409 may come after processing: unknown, looked for
-                # by the hash
-                refused = 400 <= error.status < 500 and error.status not in (408, 409) and code != "duplicated"
+                # book already) and NEX's "could not process order" (its state unknown); a 5xx without those words, a 408
+                # or a 409 may come after processing: unknown, looked for by the hash
+                refused = 400 <= error.status < 500 and error.status not in (408, 409) and code not in MAYBE_PLACED
                 for spec, o, h in batch:
                     out[spec.ref] = Placed(spec.ref, "rejected" if refused else "unknown", code=code,
                                            message=str(error), hash=h, salt=int(o.salt), wait=TRANSIENT_WAIT.get(code, 0.0),
@@ -856,7 +907,7 @@ class LiveExchange:
                                                batch=len(batch), alone=True)
                         timed_out.append(out[spec.ref])
                         continue
-                    out[spec.ref] = Placed(spec.ref, "unknown" if code == "duplicated" else "rejected", code=code,
+                    out[spec.ref] = Placed(spec.ref, "unknown" if code in MAYBE_PLACED else "rejected", code=code,
                                            message=message, hash=h, salt=int(o.salt), wait=TRANSIENT_WAIT.get(code, 0.0),
                                            batch=len(batch))
             if timed_out:
@@ -965,22 +1016,30 @@ class LiveExchange:
         the bot's orders are post-only, so they are the maker orders of the trades. A trade without a time has 0."""
         out: dict[str, list[tuple[float, D]]] = {}
         failed: dict[str, D] = {}
-        seen: set[str] = set()
+        fills: list[list[Any]] = []                     # [order id, FAILED, matched at, shares], in the order listed
+        index: dict[tuple[str, str], list[Any]] = {}    # (trade id, order id) -> its fill
         async for page in self.client.list_account_trades(market=condition_id):
             for t in page.items:
                 tid = str(getattr(t, "id", "") or "")
-                if tid:  # a trade listed twice (pages that shifted while new trades came in) counts once
-                    if tid in seen:
-                        continue
-                    seen.add(tid)
-                if str(getattr(t, "status", "")).upper() == "FAILED":  # never settled on chain: no shares came of it
-                    for m in t.maker_orders:   # kept apart: a fill counted from the order's own record is taken out
-                        failed[str(m.order_id)] = failed.get(str(m.order_id), D(0)) + D(str(m.matched_amount))
-                    continue
+                bad = str(getattr(t, "status", "")).upper() == "FAILED"   # not settled on chain: no shares came of it
                 at = getattr(t, "matched_at", None)
                 ts = at.timestamp() if hasattr(at, "timestamp") else 0.0
-                for m in t.maker_orders:
-                    out.setdefault(str(m.order_id), []).append((ts, D(str(m.matched_amount))))
+                for m in t.maker_orders or []:
+                    oid, shares = str(m.order_id), D(str(m.matched_amount))
+                    known = index.get((tid, oid)) if tid else None
+                    if known is None:   # a fill is a trade and a maker order: on NEX one trade id is a settlement group,
+                        # several makers' fills (docs: nex/trading-reference, "deduplicate by (trade_id, order_id)")
+                        fill = [oid, bad, ts, shares]
+                        fills.append(fill)
+                        if tid:
+                            index[(tid, oid)] = fill
+                    elif known[1] and not bad:   # listed twice (pages that shifted while new trades came in): once. Seen
+                        known[1:] = [False, ts, shares]   # FAILED and settled, settled: on NEX FAILED is not final
+        for oid, bad, ts, shares in fills:
+            if bad:   # kept apart: a fill counted from the order's own record is taken out at settlement
+                failed[oid] = failed.get(oid, D(0)) + shares
+            else:
+                out.setdefault(oid, []).append((ts, shares))
         self.failed_seen[condition_id] = failed
         while len(self.failed_seen) > 200:
             self.failed_seen.pop(next(iter(self.failed_seen)))
@@ -1048,9 +1107,10 @@ class LiveExchange:
         return f"{self.wallet.lower()}|{signer.lower()}"
 
     async def balance(self) -> D:
-        """The pUSD balance; the V2 exchange's allowance read with it (v2_allowance)."""
+        """The pUSD balance; the exchanges' allowances read with it (v2_allowance, allowances)."""
         b = await self.client.get_balance_allowance(asset_type="COLLATERAL")
         self.v2_allowance = v2_allowance_of(getattr(b, "allowances", None))
+        self.allowances = raw_allowances(getattr(b, "allowances", None))
         return D(int(b.balance)) / D(1_000_000)
 
     async def refresh_allowance(self) -> None:
@@ -1139,6 +1199,7 @@ class PaperExchange:
         self.failed_log: dict[str, D] = {}   # order id -> shares of trades the chain failed (tests: fill(), then this)
         self.left: dict[str, D] = {}           # order id -> what is left of it as the CLOB counts (after its first fill)
         self.v2_allowance: D | None = None   # V2 approvals do not exist on paper; a test sets D(0) to play them missing
+        self.allowances: dict[str, int] = {}  # none on paper; a test sets one below MAX_ALLOWANCE to play a partial one
 
     async def start(self) -> None:
         return None

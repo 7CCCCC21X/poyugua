@@ -41,8 +41,8 @@ from . import config
 from . import markets as mk
 from . import refusals
 from .config import GTD_THRESHOLD_S, Settings
-from .exchange import (MATCHED_STATES, WINDOW_CODES, Cancelled, Exchange, OrderSpec, Placed, Row, Throttled, refusal_code,
-                       retryable, unrecognised)
+from .exchange import (MATCHED_STATES, MAX_ALLOWANCE, STANDARD_EXCHANGE, V2_EXCHANGE, WINDOW_CODES, Cancelled, Exchange,
+                       OrderSpec, Placed, Row, Throttled, partial_allowances, refusal_code, retryable, unrecognised)
 from .gamma import PublicThrottled, depth_at
 from .redact import clip, redact
 from .ledger import (ENDED, MAY_REST, NEVER_PLACED, Ledger, balance_basis_note, balance_change, quote_key,
@@ -134,6 +134,9 @@ SETTLE_AFTER_S = 60       # a window's result is looked for this long after its 
 RESULT_RETRY_S = 30
 REDEEM_RETRY_S = 600
 FILL_LOG_TRIES = 3        # a window's trades read for the fills' exact times this many passes, then settled without them
+FAILED_GRACE_S = 1800     # shares of trades the chain FAILED are taken out this long after the window's end, not before:
+                          # on NEX a FAILED trade can still be CONFIRMED (docs: nex/trading-reference). Counted meanwhile
+FAILED_RETRY_S = 300      # ...and the trades read again this often till then
 REDEEM_TRIES = 6
 SETTINGS_KEPT = 200       # settings changes kept (when, how, what from and to), for the review's 参数 sheet
 V2_HOLD_S = 600           # a V2 market refused for the balance or allowance with ExchangeV3's not known granted: V2 waits
@@ -144,12 +147,25 @@ V2_HELP = ("账户的 pUSD 还没授权给 Polymarket Protocol V2 的交易所�
            "机器人自己开始挂 V2 市场。旧的（CTF）市场照常挂，不受影响")
 STALE_EXTRA_S = 15
 BALANCE_HOLD_S = 60       # the CLOB refused or cancelled an order for the balance: no new order this long
+FUNDS_SHARED_S = 86400    # the exchange seen checking the account's open BUYs together (learn_funds): funds shared this
+                          # long, then each market on its own again till the next such refusal (re-checked daily)
+FUNDS_SAY_S = 7 * 86400   # ...said on Telegram when first seen, and again only this long after
+ORDER_LIMIT_KEEP_S = 6 * 3600   # the exchange's open-order limit, learnt from its refusal: kept this long, then tried anew
+ORDER_LIMIT_MARGIN = 2          # ...the account's open orders kept this many under it
+BALANCE_NUMBERS = re.compile(r"balance:\s*([0-9][0-9,_]*(?:\.[0-9]+)?).*?required amount:\s*([0-9][0-9,_]*(?:\.[0-9]+)?)",
+                             re.IGNORECASE | re.DOTALL)
 RECONCILE_BUDGET_S = 20   # a reconcile pass is cut off after this (its reads are retried next pass)
 ERRORS_KEPT = 30
 UNSURE = ("unknown", "placing", "prepared")   # sent (or maybe sent) and not answered for: looked for by the hash
 REFUSE_HOLD_S = 30        # the CLOB refused orders for a reason not the window's own: no new order this long, doubling
 REFUSE_HOLD_MAX_S = 600   # to this while it keeps refusing (an accepted order resets it); no window is struck off for it
-ACCOUNT_REFUSALS = {"invalid_expiration", "banned", "closed_only", "batch_too_large", "invalid_payload", "auth"}
+ACCOUNT_REFUSALS = {"invalid_expiration", "banned", "closed_only", "batch_too_large", "invalid_payload", "auth",
+                    "account_frozen", "account_not_registered"}
+ALLOWANCE_HELP = ("到 Polymarket 网页或 App 重新授权 pUSD，选最大（无限）额度：12-29 23:00（北京时间）起交易所只认最大额度的授权，"
+                  "额度不是最大的钱包所有买单都会被拒，哪怕额度够这一张单。授权后几分钟内机器人自己恢复")
+ALLOWANCE_NOTE_S = 86400  # a partial allowance found in the balance reads: said once a day (kept across restarts)
+ALLOWANCE_WATCH_S = 3600  # after an allowance refusal, the CLOB is asked to read the allowances afresh (every
+                          # V2_REFRESH_S) this long, so that an approval made on the website shows
 REFUSAL_HELP = {          # what an account-wide refusal means for the operator, said with it
     "auth": "签名私钥和 API Key 不是同一个账户：Railway 里的 POLY_PRIVATE_KEY 和 POLY_API_KEY / POLY_API_SECRET / "
             "POLY_API_PASSPHRASE 要属于同一个账户（最简单是删掉 POLY_API_ 这三项，程序会用私钥自己生成）",
@@ -158,6 +174,10 @@ REFUSAL_HELP = {          # what an account-wide refusal means for the operator,
     "invalid_expiration": "交易所说到期时间无效（检查撤单/到期秒数的设置）",
     "invalid_payload": "交易所说订单格式不对",
     "batch_too_large": "一次发的单超过了交易所的上限",
+    "account_frozen": "交易所说这个账户被冻结或暂停了，不能下单：到 Polymarket 网页看账户状态，或联系 Polymarket",
+    "account_not_registered": "新交易所 NEX 还没有这个钱包的余额记录（刚切换到 NEX，或刚充值、NEX 还没读到那个区块）："
+                              "过一会儿自动再试，一直这样就联系 Polymarket",
+    "not_enough_allowance": "pUSD 授权不够（缺授权，或不是最大额度）：" + ALLOWANCE_HELP,
 }
 DEEP_AFTER_OPEN_S = 30    # a market just opened: only its nearest level goes at once (the race for the queue is at the
                           # best price); the deeper ones this long after the opening, so the opening burst stays small
@@ -221,6 +241,15 @@ FINAL_TRIES = 6           # an order off the book whose final record cannot be r
                           # its fills are read from the trades
 SHORT_READS, SHORT_READ_S = 3, 20   # an order off the book with no record, short of its size by the trades: they are
                                     # read again this often, this far apart, before its window is withdrawn for it
+
+
+SPENDER = re.compile(r"spender:\s*(0x[0-9a-fA-F]{40})")
+
+
+def allowance_spender(message: str) -> str:
+    """The exchange an allowance refusal names ("… -> spender: 0x…, missing approvals: …"), in lower case; "" if none."""
+    m = SPENDER.search(message or "")
+    return m.group(1).lower() if m else ""
 
 
 def dnum(value: Any) -> D:
@@ -355,6 +384,10 @@ class Engine:
         self.ops = asyncio.Lock()             # the operator's 🛑 and resumes one at a time: a resume never lands in the
                                               # middle of an emergency stop (audit 12-08)
         self.v2_hold_until = 0.0              # V2 markets wait (their approval seems missing) until then
+        self.funds = self.read_funds()        # {"since", "until", "said"}: the exchange checks the account's BUYs together
+        self.order_limit = self.read_kept("order_limit")   # {"limit", "until", "at"}: the exchange's open-order limit
+        self.v2_allowance_until = 0.0         # ...or (refused for ExchangeV3's allowance) until then or its maximum read
+        self.allowance_refused_at = float("-inf")   # an order last refused for an allowance (allowance_refused)
         self.idle_ask_at = 0.0                # the next CLOB "accepting?" read of a long-idle listing not before then
         self.openings: dict[str, dict] = {}   # slug -> a fresh window's opening: its order requests and their answers
         self.last_opened = 0.0                # when a market was last seen opening (its 429s are the rush: OPENING_RUSH_S)
@@ -711,6 +744,12 @@ class Engine:
         at once (the balance read every 30 s brings the allowance)."""
         allowance = getattr(self.x, "v2_allowance", None)
         need = max([self.ms(k).window_usd for k in self.s.coins] or [self.s.window_usd])
+        if self.now() < self.v2_allowance_until:   # refused for ExchangeV3's allowance (12-29 on: not the maximum, even
+            raw = (getattr(self.x, "allowances", None) or {}).get(V2_EXCHANGE.lower())   # one that covers an order)
+            if raw is not None and raw >= MAX_ALLOWANCE:   # approved in full since: quoted at once
+                self.v2_allowance_until = 0.0
+            else:
+                return "交易所拒了 V2 市场的单，pUSD 授权给 V2 交易所（ExchangeV3）的额度不够或不是最大：" + ALLOWANCE_HELP
         if allowance is not None and allowance >= need:
             self.v2_hold_until = 0.0
             return ""
@@ -725,6 +764,54 @@ class Engine:
         """V2 markets left unquoted for the approval: said now and then (Telegram, the errors), not at every retry."""
         if self.now() - self.notified.get("v2-approval", float("-inf")) >= V2_NOTE_S:
             self.problem(text, key="v2-approval")
+
+    def allowance_refused(self, listing: mk.Listing, message: str) -> "Hold":
+        """An order refused for the pUSD allowance ("not enough balance / allowance: the allowance is not enough ->
+        spender: {exchange}, missing approvals: …"): an approval missing, or from 12-29 one not the maximum (changelog
+        12-09: refused even if it covers the order). ExchangeV3's (named; or none named, on a V2 market): the V2 markets
+        wait as for a V2 approval missing, the others go on (their windows sent apart: the request is refused whole).
+        Any other exchange's: every placement waits, 30 s doubling to 10 min (refuse). Meanwhile the CLOB is asked to
+        read the allowances afresh now and then (account_once), so that an approval made on the website shows."""
+        spender = allowance_spender(message)
+        self.allowance_refused_at = self.now()
+        if spender == V2_EXCHANGE.lower() or (not spender and listing.version == "v2"):
+            self.v2_allowance_until = self.now() + V2_HOLD_S
+            self.v2_warn("交易所拒了 V2 市场的单：pUSD 授权给 V2 交易所（ExchangeV3）的额度不够或不是最大。" + ALLOWANCE_HELP)
+            return Hold("V2 市场的 pUSD 授权不够：" + ALLOWANCE_HELP, V2_HOLD_S)
+        self.refuse("not_enough_allowance", message)
+        return Hold("pUSD 授权不够（交易所拒单）", None)
+
+    def allowance_short(self) -> tuple[bool, list[tuple[str, D]]]:
+        """Whether the pUSD allowances of the exchanges the bot quotes on (the old markets' and the V2 markets', as the
+        listings in range hold them) are known, and those of them not the maximum: (name, dollars)."""
+        versions = {listing.version for listing in self.listings.values()}
+        v1, v2 = any(v != "v2" for v in versions), "v2" in versions
+        allowances = getattr(self.x, "allowances", None) or {}
+        known = bool(versions) and all(a.lower() in allowances for a, wanted in ((STANDARD_EXCHANGE, v1), (V2_EXCHANGE, v2))
+                                       if wanted)
+        return known, partial_allowances(allowances, v1, v2)
+
+    def allowance_problem(self) -> str:
+        """Said when an exchange the bot quotes on is allowed less than the maximum ("" when none is known so)."""
+        _, short = self.allowance_short()
+        if not short:
+            return ""
+        what = "；".join(f"{name} " + (f"${amount:,.2f}" if amount < 10 ** 12 else "很大但不是最大值") for name, amount in short)
+        return f"pUSD 授权额度不是最大（{what}）。" + ALLOWANCE_HELP
+
+    def warn_allowance(self) -> None:
+        """A partial allowance in the balance read: said once a day, the day kept across restarts (a deploy restarts)."""
+        text = self.allowance_problem()
+        if not text:
+            return
+        try:
+            said = float(self.ledger.get("allowance_said") or 0)
+        except (TypeError, ValueError):
+            said = 0.0
+        if self.now() - said < ALLOWANCE_NOTE_S:
+            return
+        self.put("allowance_said", str(round(self.now())))
+        self.problem(text, key="max-allowance")
 
     def stale_after(self) -> float:
         return 3 * max(self.s.snapshot_s, self.snapshot_took) + STALE_EXTRA_S
@@ -1011,8 +1098,103 @@ class Engine:
 
     def cap_room(self) -> D:
         """PREOPEN_MAX_OPEN_USD: the bot's own resting orders in all at most this (the exchange does not limit the sum,
-        which can be many times the balance); unlimited when 0."""
-        return self.s.max_open_usd - self.reserved() if self.s.max_open_usd > 0 else D("Infinity")
+        which can be many times the balance); unlimited when 0. With the funds shared (funds_shared), also what the
+        balance leaves."""
+        cap = self.s.max_open_usd - self.reserved() if self.s.max_open_usd > 0 else D("Infinity")
+        return min(cap, self.shared_room())
+
+    def read_funds(self) -> dict:
+        return self.read_kept("funds_shared")
+
+    def read_kept(self, key: str) -> dict:
+        try:
+            kept = json.loads(self.ledger.get(key) or "{}")
+        except (TypeError, ValueError):
+            kept = {}
+        return kept if isinstance(kept, dict) else {}
+
+    def open_count(self) -> int:
+        """The account's open orders as the exchange counts them: the bot's that may rest, and every other one on it."""
+        return sum(1 for q in self.open_quotes() for o in q["orders"].values() if o["state"] in MAY_REST) + len(self.unmanaged)
+
+    def slots(self) -> int | None:
+        """How many more orders the account may rest under the exchange's open-order limit (learnt from its refusal:
+        learn_order_limit); None while no limit is known."""
+        try:
+            if self.now() >= float(self.order_limit.get("until") or 0):
+                return None
+            return int(self.order_limit["limit"]) - ORDER_LIMIT_MARGIN - self.open_count()
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def learn_order_limit(self, message: str) -> None:
+        """NEX refused an order for the account's open orders ("open order limit reached", docs: nex/trading-reference):
+        the account's open orders then (the request's accepted ones counted) are taken for its limit, kept
+        ORDER_LIMIT_KEEP_S. Within it the sweep places the soonest windows first; the others wait till earlier windows'
+        cancels make room. A limit still kept and refused again is lowered."""
+        now, n = self.now(), self.open_count()
+        old = self.slots()
+        limit = min(n, int(self.order_limit["limit"])) if old is not None else n
+        self.order_limit = {"limit": max(limit, 2), "until": now + ORDER_LIMIT_KEEP_S, "at": now}
+        self.put("order_limit", json.dumps(self.order_limit))
+        self.problem(f"交易所说挂单数到了上限（{clip(message, 120)}）：当时账户上有 {n} 张挂单，记为上限。之后挂单数不超过它，"
+                     "开场最近的场次先挂，前面的撤单后再挂后面的；6 小时后再试一次。想多挂：减少市场、档位或提前挂单的时间",
+                     key="order-limit")
+
+    def within_slots(self, levels: list[int], slots: int | None) -> list[int]:
+        """The levels (two orders each) that fit in the open-order limit's room (all of them while no limit is known)."""
+        return levels if slots is None else levels[:max(0, slots // 2)]
+
+    def funds_shared(self) -> bool:
+        """The exchange checks the account's open BUYs together against the balance (seen in a refusal, learn_funds)."""
+        try:
+            return self.now() < float(self.funds.get("until") or 0)
+        except (TypeError, ValueError):
+            return False
+
+    def shared_room(self) -> D:
+        """With the funds shared: the balance less every open BUY on the account, the bot's and any other's (unlimited
+        while each market is checked on its own)."""
+        if not self.funds_shared():
+            return D("Infinity")
+        if self.balance is None:
+            return D(0)
+        return self.balance - self.reserved() - self.unmanaged_usd()
+
+    def learn_funds(self, q: dict, message: str) -> bool:
+        """A balance refusal of NEX's says what the order needed: "balance: X, required amount: Y", Y counting the
+        account's open orders (docs: nex/trading-reference; the CLOB before it said "order amount", the order alone).
+        Against the balance, Y tells which orders it counts: this market's own (each market's BUYs checked against the
+        balance on their own, as since 11-13) or every market's (the account's together, the documented rule). Seen to
+        be the account's, the funds are shared from then on (cap_room): every open BUY together within the balance, the
+        soonest windows first. Re-checked after FUNDS_SHARED_S. Returns whether it is taken as the account's."""
+        m = BALANCE_NUMBERS.search(message or "")
+        if not m or not self.balance or self.balance <= 0:
+            return False
+        try:
+            have, need = (D(g.replace(",", "").replace("_", "")) for g in m.groups())
+        except (ArithmeticError, ValueError):
+            return False
+        if have <= 0 or need <= 0:
+            return False
+        order = dnum(q["price"]) * dnum(q["shares"])
+        market = (self.market_rests(q["slug"]) + self.unmanaged_usd(q["condition_id"]) + order) / self.balance
+        account = (self.reserved() + self.unmanaged_usd() + order) / self.balance
+        seen = need / have   # in the exchange's own units on both sides: what it counted, in balances
+        if account < 2 * market or seen * seen < market * account:   # not told apart, or nearer this market's own
+            return False
+        now = self.now()
+        said = float(self.funds.get("said") or 0)
+        self.funds = {"since": float(self.funds.get("since") or now), "until": now + FUNDS_SHARED_S, "said": said}
+        LOG.info("交易所按整个账户核对余额：需要的是余额的 %.2f 倍（这一场 %.2f 倍、全部挂单 %.2f 倍）", seen, market, account)
+        if now - said >= FUNDS_SAY_S:
+            self.funds["said"] = now
+            self.problem(f"交易所现在按整个账户核对余额（新交易所 NEX）：所有挂单加起来不能超过余额。这次拒单时它算的需要是余额的 "
+                         f"{seen:.1f} 倍（本程序挂单合计 ${self.reserved():.2f}，余额 ${self.balance:.2f}）。机器人改成所有场次共用余额："
+                         "开场最近的先挂，挂不下的等前面的场次撤单后再挂。想多挂场次：充值，或在网页「参数」里减少市场、档位或"
+                         "提前挂单的时间", key="funds-shared")
+        self.put("funds_shared", json.dumps(self.funds))
+        return True
 
     def fit(self, levels: list[int], room: D, key: str = "") -> list[int]:
         """The levels (of market `key`) that fit in `room`, the nearest first (a level's two sides together); a deeper
@@ -1030,11 +1212,14 @@ class Engine:
         return sum((2 * self.ms(key).levels[i].usd for i in levels), D(0))
 
     def short_of(self, listing: mk.Listing, levels: list[int], cap: D) -> str:
-        """Why not even the first of these levels fits: "cap" (PREOPEN_MAX_OPEN_USD reached), "balance" (this market's
-        room), or "" when it fits."""
+        """Why not even the first of these levels fits: "cap" (PREOPEN_MAX_OPEN_USD reached), "shared" (the funds
+        shared, the balance taken by the open orders), "balance" (this market's room), or "" when it fits."""
         if not levels or self.fit(levels, min(self.market_room(listing), cap), listing.coin):
             return ""
-        return "cap" if cap < 2 * self.ms(listing.coin).levels[levels[0]].usd else "balance"
+        if cap >= 2 * self.ms(listing.coin).levels[levels[0]].usd:
+            return "balance"
+        own_cap = self.s.max_open_usd - self.reserved() if self.s.max_open_usd > 0 else D("Infinity")
+        return "shared" if self.funds_shared() and self.shared_room() <= own_cap else "cap"
 
     def budget_problem(self, listing: mk.Listing, levels: list[int]) -> str:
         """Why not even the first of these levels fits ("" when it does)."""
@@ -1046,6 +1231,10 @@ class Engine:
         need = 2 * self.ms(listing.coin).levels[levels[0]].usd
         if why == "cap":
             return f"本程序挂单合计到了上限 PREOPEN_MAX_OPEN_USD=${self.s.max_open_usd}（已挂 ${self.reserved():.2f}，再挂一场要 ${need:.2f}）"
+        if why == "shared":
+            others = self.unmanaged_usd()
+            return (f"余额都被挂单占了：交易所按整个账户核对余额（余额 ${self.balance:.2f}，本程序已挂 ${self.reserved():.2f}"
+                    + (f"，别的挂单 ${others:.2f}" if others else "") + f"，再挂一场要 ${need:.2f}）；前面的场次撤单后再挂")
         mine, others = self.market_rests(listing.slug), self.unmanaged_usd(listing.condition_id)
         return (f"余额不够这一场：余额 ${self.balance:.2f}" + (f"，这一场已挂 ${mine:.2f}" if mine else "")
                 + (f"，这一场别的挂单 ${others:.2f}" if others else "") + f"，要 ${need:.2f}（各场分别核对余额，不共用）")
@@ -1192,16 +1381,21 @@ class Engine:
     def sweep(self) -> None:
         """Every listed window in range with a level to quote and not queued is queued (a hold that cleared, a level
         withdrawn, a deeper level now near, money back), the soonest first. Each market is checked against the balance
-        on its own (funds are not shared between markets); PREOPEN_MAX_OPEN_USD, when set, caps the bot's orders in
-        all, the soonest windows taking it first."""
+        on its own (funds are not shared between markets) unless the exchange is seen checking the account's orders
+        together (funds_shared: the balance is shared, the soonest windows taking it first); PREOPEN_MAX_OPEN_USD, when
+        set, caps the bot's orders in all, the soonest windows taking it first."""
         if self.hold():
             self.budget_note = ""  # a hold is reported on its own
             return
         cap = self.cap_room()
+        slots = self.slots()
         for slug in self.queued | self.placing:  # windows on their way: their share of the cap is spoken for
             if slug in self.listings:
                 listing = self.listings[slug]
-                cap -= self.need_of(self.fit(self.wanted(listing), min(self.market_room(listing), cap), listing.coin), listing.coin)
+                levels = self.fit(self.wanted(listing), min(self.market_room(listing), cap), listing.coin)
+                cap -= self.need_of(levels, listing.coin)
+                if slots is not None and slug not in self.placing:   # a placing window's orders are counted already
+                    slots -= 2 * len(levels)
         short: collections.Counter = collections.Counter()
         least: D | None = None   # the least a window short of money needs: its market's first level, both sides
         for t, coin in self.windows_in_range(self.now()):
@@ -1213,6 +1407,10 @@ class Engine:
             if not wanted:  # every level rests (nearly every window, nearly every sweep): its room is not worked
                 continue    # out (11-25: more than half of a sweep's 37 ms at 2000 windows x 3 levels)
             levels = self.fit(wanted, min(self.market_room(listing), cap), coin)
+            if levels and not self.within_slots(levels, slots):
+                short["slots"] += 1
+                continue
+            levels = self.within_slots(levels, slots)
             if not levels:
                 why = self.short_of(listing, wanted, cap) or "balance"
                 short[why] += 1
@@ -1221,10 +1419,17 @@ class Engine:
                     least = need if least is None else min(least, need)
                 continue
             cap -= self.need_of(levels, coin)
+            if slots is not None:
+                slots -= 2 * len(levels)
             self.enqueue(slug)
         parts = []
+        if short["slots"]:
+            parts.append(f"{short['slots']} 场等挂单数（交易所的挂单数上限 {self.order_limit.get('limit')} 张，开场最近的先挂）")
         if short["cap"]:
             parts.append(f"{short['cap']} 场等挂单合计上限 PREOPEN_MAX_OPEN_USD=${self.s.max_open_usd}（开场最近的先挂）")
+        if short["shared"]:
+            parts.append(f"{short['shared']} 场等余额（交易所按整个账户核对余额：所有挂单合计不超过余额 ${self.balance or 0:.2f}，"
+                         "开场最近的先挂）")
         if short["balance"]:
             parts.append(f"{short['balance']} 场余额不够（余额 ${self.balance or 0:.2f}，一场的第一档要 ${least or 2 * self.s.first.usd:.2f} 起；"
                          f"各场分别核对余额，不共用）")
@@ -1414,6 +1619,10 @@ class Engine:
         fitting = self.fit(levels, min(self.market_room(listing), self.cap_room()), listing.coin)
         if not fitting:
             return Hold(self.budget_problem(listing, levels), None)
+        room = self.within_slots(fitting, self.slots())
+        if not room:
+            return Hold(f"挂单数到了交易所的上限（{self.order_limit.get('limit')} 张）：前面的场次撤单后再挂", None)
+        fitting = room
         if len(fitting) < len(levels):
             LOG.info("%s 余额只放得下前 %d 档（共要挂 %d 档）", slug, len(fitting), len(levels))
         levels = fitting
@@ -1487,6 +1696,7 @@ class Engine:
                 self.read_queue(listing, next(q for q in quotes if int(q["level"]) == 0), done)
         waits = [r.wait for r in results if r.wait > 0]
         token_counted = False   # "invalid token id": once a request, however many levels were in it
+        limit_hit: str | None = None   # "open order limit reached": learnt once the request's answers are all applied
         for q in quotes:
             answers = {side: by_ref.get(f"{q['key']}/{side}") for side in mk.SIDES}
             # one side rested and the other's token is unknown yet: the count of refusals is not reset by the rest
@@ -1540,7 +1750,13 @@ class Engine:
                                  + V2_HELP)
                 elif r.code == "not_enough_balance":
                     hold = longer(hold, Hold("余额或授权不足（交易所拒单）", None))
+                    self.learn_funds(q, r.message)
                     self.hold_balance("交易所拒单：余额或授权不足（到 Polymarket 核对 pUSD 余额和交易授权）")
+                elif r.code == "not_enough_allowance":
+                    hold = longer(hold, self.allowance_refused(listing, r.message))
+                elif r.code == "open_order_limit":
+                    limit_hit = r.message
+                    hold = longer(hold, Hold("挂单数到了交易所的上限", None))
             if q["phase"] != "active" and all(o["state"] == "not_sent" and o.get("code") == "withdrawn"
                                               for o in q["orders"].values()):
                 # withdrawn while its orders waited, and not one of them sent (still_quoted): no refusal, nothing to
@@ -1624,6 +1840,8 @@ class Engine:
                 if o["state"] in ("rejected", "unknown") and not retryable(str(o.get("code") or "")):
                     self.problem(f"{mk.window_name(q['coin'], q['start'])} {mk.SIDES_CN[side]} {o['state']}：{o.get('code')} {clip(o['error'], 120)}",
                                  key=f"reject-{o.get('code')}")
+        if limit_hit is not None:
+            self.learn_order_limit(limit_hit)
         return hold
 
     def still_quoted(self, ref: str) -> bool:
@@ -2187,7 +2405,24 @@ class Engine:
                     return
                 o["absent"] = int(o.get("absent") or 0) + 1
                 if self.id_is_hash and o["absent"] >= 2 and now >= float(o.get("sent") or 0) + GIVE_UP_S:
-                    self.never_placed(q, side, "交易所查无此订单哈希（订单号就是哈希），确认没挂上")
+                    # No record is no order resting. On NEX it is not "never placed": its order reads answer for open
+                    # orders only (docs: nex/start-trading), and one placed and eaten since has no record either. What
+                    # it bought is in the trades, under its hash: read before it is given up
+                    try:
+                        fills = await self.trades_of(q["condition_id"], since=now)
+                    except Exception as error:   # not concluded without them: asked again
+                        LOG.debug("按哈希读成交失败 %s：%s", h, error)
+                        self.save(q)
+                        return
+                    if o["state"] not in UNSURE:   # moved on while the trades were read
+                        return
+                    got = fills.get(h, D(0))
+                    if got > 0:
+                        self.gone_with_fills(q, side, h, got)
+                        return
+                    self.never_placed(q, side, "交易所查无此订单哈希（订单号就是哈希），成交记录里也没有，确认没挂上")
+                    o["by_trades"] = True   # its trades read again at settlement: a fill listed late is added then
+                    self.save(q)
                     return
         if o["state"] not in UNSURE:
             return
@@ -2195,6 +2430,17 @@ class Engine:
             self.save(q)
             return
         await self.unknown_expired(q, side)
+
+    def gone_with_fills(self, q: dict, side: str, h: str, got: D) -> None:
+        """An order of unknown state with no record (NEX: none rests) that the trades show bought `got` under its hash:
+        placed after all, and off the book now. Its fills recorded (its window withdrawn long before: UNKNOWN_GRACE_S)."""
+        o, now = q["orders"][side], self.now()
+        o.update(id=h)
+        self.by_id[h] = (q["key"], side)
+        self.learn_id_is_hash(True)
+        self.note_fill(q, side, got, at=now)
+        o.update(state="final", final_at=now, by_trades=True, note="交易所查不到这张单（已不在盘口），按成交记录：有成交")
+        self.save(q)
 
     def never_placed(self, q: dict, side: str, note: str) -> None:
         o = q["orders"][side]
@@ -2324,8 +2570,15 @@ class Engine:
             if withdraw:
                 # off the book short of its size and no record to say why (cancelled, expired, gone with the market):
                 # the window is withdrawn as for a cancel the record shows. It stayed open, the other side resting on
-                # its own with nothing to pair what it bought (audit 12-07)
-                self.close(q, f"{mk.SIDES_CN[side]}方挂单离开盘口、交易所查不到记录（成交 {mk.fmt(got)} 份）", free=True, save=False)
+                # its own with nothing to pair what it bought (audit 12-07). On NEX, whose order reads answer for open
+                # orders only, a cancel made elsewhere ends here: one that bought nothing is counted towards the guard
+                # like one the record shows (the website's 取消所有 is a stop), the window not charged for it. One that
+                # bought some is not: more likely eaten, its last fills not listed yet, than cancelled
+                reason = f"{mk.SIDES_CN[side]}方挂单离开盘口、交易所查不到记录（成交 {mk.fmt(got)} 份）"
+                if got > 0:
+                    self.close(q, reason, free=True, save=False)
+                else:
+                    self.cancelled_elsewhere(q, side, "查不到记录", reason, charge=False)
             self.save(q)
             return
         self.note_fill(q, side, row.matched, at=float(o.get("gone") or self.now()))
@@ -2358,30 +2611,44 @@ class Engine:
                     self.clock_at = 0.0  # checked again at once (the settle loop)
                     self.problem(f"{mk.window_name(q['coin'], q['start'])} 的单在撤单时间之前就到期了：本机时钟可能比交易所慢，"
                                  "马上重新对时", key="early-expiry")
-            else:  # cancelled by someone else (the website, another program with the key)
-                now = self.now()
-                self.external.append((now, q["slug"]))
-                if len({s for t, s in self.external if t > now - EXTERNAL_WINDOW_S}) >= EXTERNAL_MASS:
-                    # many windows at once (the website's 取消所有): a stop. Paused, said so; no window charged for it
-                    self.close(q, f"{mk.SIDES_CN[side]}方挂单被别处成批撤掉（{row.status}）", free=True, save=False)
-                    for other in {s for t, s in self.external if t > now - EXTERNAL_WINDOW_S} - {q["slug"]}:
-                        for r in self.quotes_of(other):  # the first ones of the batch were charged before it was one
-                            if r.get("counted") and "挂单被撤（" in str(r.get("reason") or "") and \
-                                    float(r.get("closing_at") or 0) > now - EXTERNAL_WINDOW_S:
-                                r["counted"] = False
-                                r["reason"] = str(r["reason"]).replace("挂单被撤（", "挂单被别处成批撤掉（")
-                                self.save(r)
-                    if not self.paused:
-                        batch = [r for s in {s for t, s in self.external if t > now - EXTERNAL_WINDOW_S}
-                                 for r in self.quotes_of(s) if "被别处成批撤掉" in str(r.get("reason") or "")]
-                        detail = self.external_detail(batch)
-                        self.pause(EXTERNAL_WHY, detail)
-                        self.problem(f"{EXTERNAL_WHY}（{detail}）：网页上的「取消所有」、用同一个 Key 的别的程序，"
-                                     "或者交易所撤的。已暂停新挂并撤掉其余挂单；要继续请在控制台点「恢复挂单」或发 /resume",
-                                     key="external-cancel")
-                else:  # one window: counted, quoted again up to the cap
-                    self.close(q, f"{mk.SIDES_CN[side]}方挂单被撤（{row.status}）", free=False, save=False)
+            else:  # cancelled by someone else (the website, another program with the key): one window counted,
+                # quoted again up to the cap
+                self.cancelled_elsewhere(q, side, row.status, f"{mk.SIDES_CN[side]}方挂单被撤（{row.status}）", charge=True)
         self.save(q)
+
+    def cancelled_elsewhere(self, q: dict, side: str, how: str, alone: str, charge: bool) -> None:
+        """An order of an active window gone from the book before its cancel time, short of its size, by no doing of the
+        bot: cancelled elsewhere (`how`: the exchange's status for it), or gone with no record left to say why (NEX
+        answers for open orders only: no record, and no fills to explain it). Several windows within EXTERNAL_WINDOW_S
+        are a stop (the website's 取消所有, another program with the key, the exchange clearing the books): paused, said,
+        no window charged for it. One alone: closed with `alone` for its reason (`charge`: counted as an attempt), and
+        quoted again."""
+        now = self.now()
+        self.external.append((now, q["slug"]))
+        recent = {s for t, s in self.external if t > now - EXTERNAL_WINDOW_S}
+        if len(recent) < EXTERNAL_MASS:
+            self.close(q, alone, free=not charge, save=False)
+            return
+        self.close(q, f"{mk.SIDES_CN[side]}方挂单被别处成批撤掉（{how}）", free=True, save=False)
+        for other in recent - {q["slug"]}:
+            for r in self.quotes_of(other):  # the first ones of the batch were closed (charged) before it was one
+                reason = str(r.get("reason") or "")
+                if float(r.get("closing_at") or 0) <= now - EXTERNAL_WINDOW_S:
+                    continue
+                if r.get("counted") and "挂单被撤（" in reason:
+                    r["counted"] = False
+                    r["reason"] = reason.replace("挂单被撤（", "挂单被别处成批撤掉（")
+                    self.save(r)
+                elif "挂单离开盘口、交易所查不到记录（" in reason:   # one gone so (no fills to explain it, on NEX): not charged
+                    r["reason"] = re.sub(r"挂单离开盘口、交易所查不到记录（[^）]*）", "挂单被别处成批撤掉（查不到记录）", reason)
+                    self.save(r)
+        if not self.paused:
+            batch = [r for s in recent for r in self.quotes_of(s) if "被别处成批撤掉" in str(r.get("reason") or "")]
+            detail = self.external_detail(batch)
+            self.pause(EXTERNAL_WHY, detail)
+            self.problem(f"{EXTERNAL_WHY}（{detail}）：网页上的「取消所有」、用同一个 Key 的别的程序，"
+                         "或者交易所撤的。已暂停新挂并撤掉其余挂单；要继续请在控制台点「恢复挂单」或发 /resume",
+                         key="external-cancel")
 
     def note_fill(self, q: dict, side: str, matched: D, at: float | None = None) -> None:
         """A fill seen (`at`: when it was first seen; an order gone from the book was filled by that snapshot)."""
@@ -2410,7 +2677,8 @@ class Engine:
         rows = await self.x.open_orders()
         self.snapshot_took = self.now() - began
         self.apply_snapshot(rows, began)
-        held_v2 = bool(self.v2_blocked()) and self.now() - self.v2_refreshed >= V2_REFRESH_S
+        held_v2 = (bool(self.v2_blocked()) or self.now() - self.allowance_refused_at < ALLOWANCE_WATCH_S) and \
+            self.now() - self.v2_refreshed >= V2_REFRESH_S
         if held_v2 and hasattr(self.x, "refresh_allowance"):  # an approval made on the website: the CLOB reads it afresh
             self.v2_refreshed = self.now()
             await self.x.refresh_allowance()
@@ -2423,6 +2691,7 @@ class Engine:
             else:
                 self.balance = await self.x.balance()
             self.balance_at = self.now()
+            self.warn_allowance()
         if claims:
             await self.read_claims()
         if due:
@@ -2681,8 +2950,13 @@ class Engine:
             q["fill_log_tries"] = int(q.get("fill_log_tries") or 0) + 1
             return False
         log, failed = got
+        wait = False
+        for side in q["orders"]:
+            wait = self.check_fills(q, side, log, failed) or wait
+        if wait:   # a fill the chain FAILED, not given up on yet: settled later, its shares counted till then
+            q["result_retry"] = min(self.now() + FAILED_RETRY_S, q["start"] + mk.period_of(q["coin"]) + FAILED_GRACE_S)
+            return False
         for side, o in q["orders"].items():
-            self.check_fills(q, side, log, failed)
             if dnum(o.get("filled")) > 0 and o.get("id") in log:
                 o["fills_at"] = [[round(ts, 3), str(shares)] for ts, shares in sorted(log[o["id"]]) if ts > 0]
         q["fills_logged"] = True
@@ -2695,15 +2969,16 @@ class Engine:
         were never read). It needs an id the trades know (its id, or its hash while the id may be the hash)."""
         return bool(o.get("unverified") or o.get("by_trades")) and bool(o.get("id") or (o.get("hash") and self.id_is_hash is not False))
 
-    def check_fills(self, q: dict, side: str, log: dict[str, list[tuple[float, D]]], failed: dict[str, D]) -> None:
+    def check_fills(self, q: dict, side: str, log: dict[str, list[tuple[float, D]]], failed: dict[str, D]) -> bool:
         """An order's fills against the account's trades, read at settlement anyway (audit 11-28: what the record held was
         never checked). A fill the reads missed is added; shares the chain failed (FAILED trades: none came) are taken
-        out when the failed trades account for the difference; an order whose fills could not be verified is verified
-        by them, when they can tell (its id is known, or its hash is in them). Each change is said."""
+        out when the failed trades account for the difference, FAILED_GRACE_S after the window's end (True till then:
+        the window waits); an order whose fills could not be verified is verified by them, when they can tell (its id is
+        known, or its hash is in them). Each change is said."""
         o = q["orders"][side]
         oid = o.get("id") or (o.get("hash") if o.get("hash") and self.id_is_hash is not False else "")
         if not oid:
-            return
+            return False
         held = dnum(o.get("filled"))
         mine = log.get(oid) or []
         confirmed = sum((sh for _, sh in mine), D(0))
@@ -2721,10 +2996,12 @@ class Engine:
                          key="fills-fixed")
         elif held - confirmed > FILLS_TOLERANCE and failed.get(oid, D(0)) > 0 \
                 and confirmed + failed[oid] + FILLS_TOLERANCE >= held:
+            if self.now() < q["start"] + mk.period_of(q["coin"]) + FAILED_GRACE_S:
+                return True   # NEX retries a FAILED trade, which can still be CONFIRMED: not taken out yet
             o["filled"] = str(confirmed)
             o["note"] = (o.get("note") or "") + f"；{mk.fmt(held - confirmed)} 份成交在链上失败（FAILED），不算"
-            self.problem(f"{name}有 {mk.fmt(held - confirmed)} 份成交在链上失败了（FAILED，没拿到份额）：已从成交里去掉，"
-                         f"按 {mk.fmt(confirmed)} 份算", key="fills-fixed")
+            self.problem(f"{name}有 {mk.fmt(held - confirmed)} 份成交在链上失败了（FAILED，结束 {FAILED_GRACE_S // 60} 分钟后"
+                         f"仍没成功，没拿到份额）：已从成交里去掉，按 {mk.fmt(confirmed)} 份算", key="fills-fixed")
         if o.get("unverified") and o.get("id"):   # its id known (or its hash found as one): the trades are its whole story
             if abs(dnum(o.get("filled")) - confirmed) <= FILLS_TOLERANCE:
                 o["unverified"] = False
@@ -2734,6 +3011,7 @@ class Engine:
                 o["note"] = (o.get("note") or "") + f"；结算时成交记录里只有 {mk.fmt(confirmed)} 份，和记的对不上"
                 self.problem(f"{name}记的成交是 {mk.fmt(dnum(o.get('filled')))} 份，成交记录里只有 {mk.fmt(confirmed)} 份，"
                              "差额说不清：按记的算，请到 Polymarket 核对", key="unverified")
+        return False
 
 
     async def settle_pass(self) -> None:
@@ -3933,12 +4211,20 @@ class Engine:
             lines.append(f"⚠️ 下单超时（order timed out）连续 {timeouts} 次")
         v2 = sum(1 for listing in self.listings.values() if listing.version == "v2")
         allowance = getattr(self.x, "v2_allowance", None)
-        if self.v2_blocked():
+        blocked_v2 = self.v2_blocked()
+        if blocked_v2 and self.now() < self.v2_allowance_until:   # refused for the allowance (not the maximum)
+            lines.append(f"⛔ V2 市场：不挂（已发现 {v2} 场 V2 市场）。{blocked_v2}")
+        elif blocked_v2:
             lines.append(f"⛔ V2 市场：没授权，不挂（已发现 {v2} 场 V2 市场）。{V2_HELP}")
         elif allowance is not None and allowance > 0:
             lines.append(f"✅ V2 市场：已授权（Polymarket Protocol V2）" + (f"，已发现 {v2} 场" if v2 else ""))
         elif v2:
             lines.append(f"ℹ️ V2 市场：已发现 {v2} 场，交易所还没报授权情况；被拒就会只停 V2 市场并提醒你授权")
+        known, short = self.allowance_short()
+        if short:
+            lines.append(f"⚠️ {self.allowance_problem()}")
+        elif known and self.x.live:
+            lines.append("✅ pUSD 授权：最大额度（12-29 起交易所只认最大额度的授权）")
         if self.accepted_at:
             lines.append(f"✅ 下单：最近一次被交易所接受是 {mk.span(now - self.accepted_at)}前")
         elif self.last_refusal:
@@ -3984,6 +4270,13 @@ class Engine:
         lines.append(f"ℹ️ 挂单合计：${self.reserved():.2f}" + (f"（上限 ${self.s.max_open_usd}）" if self.s.max_open_usd else "")
                      + (f"（其中 ${going:.2f} 正在撤）" if going else "")
                      + (f"；账户里另有 {len(self.unmanaged)} 张别的挂单 ${self.unmanaged_usd():.2f}" if self.unmanaged else ""))
+        if self.funds_shared():
+            lines.append(f"ℹ️ 资金：交易所按整个账户核对余额（{mk.hm(float(self.funds.get('since') or now))} 起看到），"
+                         "所有挂单共用余额，开场最近的先挂；每天重新确认一次")
+        if self.slots() is not None:
+            lines.append(f"ℹ️ 挂单数：交易所的上限按 {self.order_limit.get('limit')} 张算（{mk.hm(float(self.order_limit.get('at') or now))} "
+                         f"被拒时记下），现在 {self.open_count()} 张，留 {ORDER_LIMIT_MARGIN} 张余量；"
+                         f"{mk.hm(float(self.order_limit.get('until') or now))} 后再试更多")
         marks = collections.Counter(str(q.get("redeem") or "") for q in self.ledger.rows.values())
         queued, by_hand = marks["pending"] + marks["retry"], marks["failed"] + marks["manual"]
         held = self.claims_text()

@@ -55,6 +55,10 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
                          "读不到最终记录的单到期前不放弃；校对交易所时间时跨一秒连读几次；V2 市场按持仓领赢的一边，"
                          "领奖单独一个循环；「已在别处领取」要连续两次读不到；裁决后才结算；启动时先核对账户再撤单；"
                          "按实盘启动后恢复会存 LIVE=on"),
+    ("2026-12-10 01:38", "适配新交易所 NEX（12-14）和 12-29 只认最大额度的 pUSD 授权：状态不明的单查不到时先看成交记录；"
+                         "查不到记录、也没成交的单计入别处成批撤单；FAILED 成交结束后等 30 分钟再去掉；成交按编号加订单号去重；"
+                         "认得 NEX 的拒单原话；交易所按整个账户核对余额时所有场次共用余额；记下挂单数上限；"
+                         "授权不是最大时每天提醒，因授权被拒时 V2 的只停 V2 市场"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration

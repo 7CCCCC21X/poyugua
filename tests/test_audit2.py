@@ -178,6 +178,9 @@ class UnverifiedTest(unittest.IsolatedAsyncioTestCase):
         x.failed_log[oid] = D("10")
         clock.t = T0 + 1800 + 400
         pub.results[m["slug"]] = {**m, "closed": True, "outcomePrices": '["1", "0"]'}
+        await e.settle_pass()       # NEX: a FAILED trade can still be CONFIRMED. Waited for, the shares counted meanwhile
+        self.assertEqual((q["phase"], q["orders"]["up"]["filled"]), ("closed", "10"))
+        clock.t = T0 + 1800 + 300 + 1800
         await e.settle_pass()
         self.assertEqual((q["orders"]["up"]["filled"], q["pnl"]), ("0", 0.0))   # was: +5.10 for shares never received
         self.assertIn("链上失败", " ".join(t for _, t in e.errors))

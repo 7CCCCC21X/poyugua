@@ -25,8 +25,29 @@ EXPLAIN: dict[str, tuple[str, str, str]] = {
                         "有人挂上了就马上挂"),
     "market_not_ready": ("市场还没开放下单", "新发布的场次要过一会儿才开放（V2 市场约在创建后 10 秒开放，旧市场 70～90 秒）", "每 0.2 秒问一次，开放了马上挂"),
     "not_enough_balance": ("余额或授权不够",
-                           "交易所看到这一场已有的挂单加上新单超过了余额；或者账户没做交易授权；成交多了余额变少也会这样",
-                           "全部新挂暂停 1 分钟，重读余额后再挂。一直出现就看余额，或到网页上手动交易一次完成授权"),
+                           "交易所看到这一场已有的挂单加上新单超过了余额；或者账户没做交易授权；成交多了余额变少也会这样。"
+                           "新交易所 NEX（12-14 起）会报「需要多少」：如果那是全部挂单加起来，说明它按整个账户核对余额",
+                           "全部新挂暂停 1 分钟，重读余额后再挂；看出交易所按整个账户核对时，改成所有场次共用余额、开场最近的先挂。"
+                           "一直出现就看余额，或到网页上手动交易一次完成授权"),
+    "not_enough_allowance": ("pUSD 授权不够",
+                             "账户给交易所合约的 pUSD 授权缺了或不是最大额度。12-29 23:00（北京时间）起交易所只认最大额度的授权，"
+                             "额度不是最大的钱包，所有买单都会被拒，哪怕额度够这一张单",
+                             "V2 市场的授权不够只停 V2 市场，其他的全部新挂暂停并告警（30 秒起、加倍到 10 分钟）；"
+                             "到 Polymarket 网页或 App 重新授权，选最大（无限）额度，几分钟后自动恢复"),
+    "account_frozen": ("账户被冻结或暂停", "交易所说这个账户现在不能下单（account is frozen / paused）",
+                       "全部新挂暂停并告警（30 秒起、加倍到 10 分钟）；联系 Polymarket"),
+    "account_not_registered": ("交易所还没有这个钱包的余额记录",
+                               "新交易所 NEX 自己记账户余额，还没记上这个钱包（刚切换到 NEX，或充值的那个区块 NEX 还没读到）",
+                               "全部新挂暂停并告警（30 秒起、加倍到 10 分钟）；一直这样就联系 Polymarket"),
+    "open_order_limit": ("挂单数到了交易所的上限", "新交易所 NEX 限制一个账户同时挂的单数，本程序提前挂很多场会碰到",
+                         "记下这个上限（当时账户上的挂单数），之后挂单数不超过它，开场最近的场次先挂；前面的撤单后再挂后面的。"
+                         "想多挂：减少市场、档位或提前挂单的时间"),
+    "match_work_limit": ("这张单要撮合的对手单太多", "新交易所 NEX 限制一张单一次能吃掉的挂单数（本程序是 post-only 单，一般碰不到）",
+                         "这一场算失败一次，过一会儿再试"),
+    "process_failed": ("交易所内部出错", "新交易所 NEX 的原话 could not process order：这张单可能挂上了，也可能没有",
+                       "按订单哈希核对：挂上了就接着管，没挂上就 5 秒后重挂"),
+    "held_failed": ("单在交易所的延迟里没挂上", "交易所对吃单有延迟，单在等的时候过期、市场被清空或没通过风控",
+                    "只把这一场过一会儿再挂，不算失败"),
     "post_only_would_cross": ("挂单会立刻成交", "这个价位已经有人在卖，post-only 单不能吃单",
                               "这一场算失败一次，60 秒后再试，最多 3 次"),
     "invalid_tick": ("价格不在最小价位上", "这个市场的最小价位和你设的价格对不上", "这一场算失败一次；检查价格设置"),
@@ -67,7 +88,8 @@ DEFAULT = ("交易所的原话没见过", "看下面交易所的原话",
 NUMBERS = "❶❷❸❹❺❻❼❽❾❿"
 RUSH = "opening_rush"   # a 429 in a market's opening rush (Engine.opening_rush): grouped apart from the bot's own pace
 ACCOUNT_WIDE = {"rate_limited", RUSH, "restarting", "timed_out", "insert_failed", "auth", "banned", "closed_only",
-                "trading_disabled", "cancel_only", "post_only_mode", "not_enough_balance"}
+                "trading_disabled", "cancel_only", "post_only_mode", "not_enough_balance", "not_enough_allowance",
+                "account_frozen", "account_not_registered", "open_order_limit", "process_failed"}
 
 
 def explain(code: str) -> tuple[str, str, str]:
