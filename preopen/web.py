@@ -652,6 +652,7 @@ a.mlink { color:inherit; text-decoration:none; border-bottom:1px dotted var(--mu
 button.card { display:block; width:100%; text-align:left; font:inherit; color:var(--text); background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; }
 button.card.on { border-color:var(--accent); box-shadow:inset 0 0 0 1px var(--accent); }
 .card .narrow { display:none; } #jTotals .card .s { min-height:4.5em; }   /* the lines the figures will take: nothing under the cards moves when they come */
+.trio { grid-template-columns:repeat(4, minmax(0, 1fr)); }   /* today, yesterday, 7 days, all: one row */
 #jScope { font-weight:400; margin-left:8px; } #jTrioNote { margin:-6px 2px 10px; }
 .sline { display:flex; align-items:center; gap:10px; width:100%; text-align:left; font:inherit; color:var(--text); background:none; border:0; border-left:3px solid var(--line); border-radius:0; padding:5px 0 5px 10px; margin:0 0 6px; }
 .sline:last-child { margin-bottom:0; }
@@ -671,7 +672,7 @@ p.more { margin:6px 0 0; }
   .top { display:contents; } .head { padding-top:10px; }
   .stick { position:sticky; top:0; z-index:5; background:var(--bg); padding-bottom:6px; border-bottom:1px solid var(--line); margin-bottom:12px; }
   #runstate { display:none; } #navState { display:inline-block; }
-  .trio { grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; } .trio .card { padding:8px 10px; } .trio .card .v { font-size:16px; overflow-wrap:anywhere; }
+  .trio { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; } .trio .card { padding:8px 10px; } .trio .card .v { font-size:16px; overflow-wrap:anywhere; }   /* two by two: four in a row leave a figure no room */
   .card .wide { display:none; } .card .narrow { display:inline; } #jTotals .card .s { min-height:3em; }
   #jRange { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; } #jRange .card { padding:10px; } #jRange .card:first-child { grid-column:1 / -1; } #jRange .card .v { font-size:18px; }
   .jnav .chips { gap:4px; } .jnav .chip { flex:1 0 auto; padding:4px 6px; text-align:center; }
@@ -731,14 +732,14 @@ p.more { margin:6px 0 0; }
 
     <div id="tab-journal" hidden>
       <div class="cards trio" id="jTotals"></div>
-      <p class="muted small" id="jTrioNote">这三张是全部记录，不受下面的筛选影响；点一张只看那段时间</p>
+      <p class="muted small" id="jTrioNote">这四张是全部记录，不受下面的筛选影响；点一张只看那段时间</p>
       <section>
         <div class="frow"><b>时间</b><span class="chips" id="jRanges"></span></div>
         <div class="frow" id="jCustom" hidden><input type="datetime-local" id="jFrom" aria-label="开始"><span>～</span><input type="datetime-local" id="jTo" aria-label="结束"><button class="small" id="jApply">筛选</button></div>
         <div class="frow" id="jUpdateRow" style="margin-top:6px"><b>更新</b><select id="jUpdates" aria-label="从哪一次更新开始看" disabled><option value="">从某一次更新开始看…</option></select></div>
         <div class="frow" style="margin-top:6px"><b>币种</b><span class="chips" id="jCoins"></span></div>
         <div class="frow" style="margin-top:6px"><b>时段</b><span class="chips" id="jDays"></span></div>
-        <details class="how"><summary>筛选说明</summary><p class="muted small">按开场时间（北京时间）、币种和时段筛选：下面所有内容和导出的文件都只算这些场次；最上面三张卡片是全部记录，不受筛选影响（点一张 = 选那段时间）。「上次更新起」= 最近一次改参数或交易逻辑更新到现在，想从更早的某一次看起就在「更新」里选。周末 = 北京时间周六 00:00 ～ 周一 08:00 开场的场次。</p></details>
+        <details class="how"><summary>筛选说明</summary><p class="muted small">按开场时间（北京时间）、币种和时段筛选：下面所有内容和导出的文件都只算这些场次；最上面四张卡片（今天 / 昨天 / 近 7 天 / 累计）是全部记录，不受筛选影响（点一张 = 选那段时间）。「上次更新起」= 最近一次改参数或交易逻辑更新到现在，想从更早的某一次看起就在「更新」里选。周末 = 北京时间周六 00:00 ～ 周一 08:00 开场的场次。</p></details>
       </section>
       <div class="jnav" id="jNav" role="navigation" aria-label="复盘的各部分" hidden><div class="chips" id="jNavChips"></div><div class="prog" id="jProg" role="status" aria-label="计算中" hidden></div></div>
       <div class="wait" id="jWait" role="status"><i class="spin" id="jSpin"></i><span id="jWaitText">正在计算复盘…记录多的时候要几秒</span><button class="small" id="jRetry" hidden>重试</button></div>
@@ -1698,9 +1699,10 @@ function renderReplay(C) {
   table("cTimes", ["成交时距开场", "份数", "成本", "盈亏", "那一边赢的比例", "保本线"], (C.by_fill_time || []).map((x) =>
     `<tr><td>${esc(x.bucket)}</td><td>${shares(x.shares)}</td><td>${money(x.cost)}</td><td>${signed(x.pnl)}</td><td class="${x.win_rate >= x.breakeven ? "good" : "bad"}">${(x.win_rate * 100).toFixed(0)}%</td><td>${(x.breakeven * 100).toFixed(0)}%</td></tr>`), "还没有成交");
 }
-// the three cards over the filter: every record, whatever is chosen under them (the line under them says so); a click
-// on one makes its time the filter. On a phone: side by side, the P&L and two figures each.
-const TRIO = [["today", "今天", "today"], ["7d", "近 7 天", "7d"], ["all", "累计", "all"]];
+// the four cards over the filter (today, yesterday, 7 days, all): every record, whatever is chosen under them (the line
+// under them says so); a click on one makes its time the filter. One row on a desktop; on a phone two by two, the P&L
+// and two figures each.
+const TRIO = [["today", "今天", "today"], ["yesterday", "昨天", "yesterday"], ["7d", "近 7 天", "7d"], ["all", "累计", "all"]];
 function renderTrio(T) {
   const F = jFilter();
   $("jTotals").innerHTML = TRIO.map(([k, name, range]) => {

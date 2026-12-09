@@ -229,7 +229,7 @@ class Console:
         return await asyncio.shield(task)   # one asker gone (a page closed) leaves it to the others
 
     async def review(self, query: dict[str, str] | None = None) -> dict[str, Any]:
-        """The review for the page: the whole ledger's today / 7 days / all, the rest for the windows in the filter
+        """The review for the page: the whole ledger's today / yesterday / 7 days / all, the rest for the windows in the filter
         (time and coins); the markets sorted over all of them (sort=time|loss|gain) before the first 500 are sent; the
         settings changes with the windows before and after each."""
         try:

@@ -892,13 +892,16 @@ def summary(j: dict[str, Any]) -> list[dict[str, str]]:
     return out
 
 
+CARDS = ("today", "yesterday", "7d", "all")   # the review's cards: today, yesterday, the 7 days to today, all
+
+
 def card_totals(records: Iterable[dict], now: float) -> dict[str, dict[str, Any]]:
-    """The cards' raw totals (today, the 7 days to today, all; Beijing days by the windows' start), counted as journal()
-    counts them, before _finish: additive, so the days before today can be cached and today's added afresh (a window's
-    records share its start: a window is never split between the two). Records in start order (by_start)."""
-    today = day_of(now)
+    """The cards' raw totals (CARDS; Beijing days by the windows' start), counted as journal() counts them, before
+    _finish: additive, so the days before today can be cached and today's added afresh (a window's records share its
+    start: a window is never split between the two). Records in start order (by_start)."""
+    today, yesterday = day_of(now), day_of(now - 86400)
     week = {day_of(now - 86400 * i) for i in range(7)}
-    out = {"today": _blank(), "7d": _blank(), "all": _blank()}
+    out = {k: _blank() for k in CARDS}
     windows: dict[str, dict[str, Any]] = {}
     at: float | None = None
     prices: dict[str, D] = {}
@@ -918,7 +921,8 @@ def card_totals(records: Iterable[dict], now: float) -> dict[str, dict[str, Any]
             close()
             at = q["start"]
             day = day_of(at)
-            buckets = [out["all"]] + ([out["today"]] if day == today else []) + ([out["7d"]] if day in week else [])
+            buckets = [out["all"]] + ([out["today"]] if day == today else []) + \
+                ([out["yesterday"]] if day == yesterday else []) + ([out["7d"]] if day in week else [])
         w = windows.get(q["slug"])
         if w is None:
             w = windows[q["slug"]] = _window(q, q["start"] <= now, False, buckets)
@@ -934,7 +938,7 @@ def card_totals(records: Iterable[dict], now: float) -> dict[str, dict[str, Any]
 
 def add_cards(*parts: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Raw card totals of disjoint sets of windows, added up."""
-    out = {k: _blank() for k in ("today", "7d", "all")}
+    out = {k: _blank() for k in CARDS}
     for part in parts:
         for k, t in part.items():
             for x, v in t.items():
@@ -946,7 +950,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
             coins: Iterable[str] | None = None, cards: dict[str, dict[str, Any]] | None = None,
             market_limit: int | None = None, market_sort: str = "time", day_type: str = "all",
             cancel_times: dict[str, int] | None = None) -> dict[str, Any]:
-    """The review: totals (today, 7 days, all: always the whole of `records`, unless `cards` brings them made
+    """The review: totals (CARDS: today, yesterday, 7 days, all: always the whole of `records`, unless `cards` brings them made
     elsewhere), and for the windows starting within `span` (all of them for None) of the coins named (all for None):
     their totals ("range"), by day, coin, starting hour, price, side (pairs and one-sided), how fast the first level
     rested after the opening, how long before the start the fills came, every window traded with its P&L (by_market),
@@ -963,9 +967,9 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
     stream = by_start(records)
     if cards is not None:  # the cards come ready: the filter's records alone
         stream = (q for q in stream if lo <= q["start"] < hi and (wanted is None or q["coin"] in wanted))
-    today = day_of(now)
+    today, yesterday = day_of(now), day_of(now - 86400)
     week = {day_of(now - 86400 * i) for i in range(7)}
-    totals = {"today": _blank(), "7d": _blank(), "all": _blank(), "range": _blank()}
+    totals = {**{k: _blank() for k in CARDS}, "range": _blank()}
     by_day: dict[str, dict] = defaultdict(_blank)
     by_coin: dict[str, dict] = defaultdict(_blank)
     by_hour: dict[int, dict] = defaultdict(_blank)
@@ -1018,6 +1022,8 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
                 buckets.append(totals["all"])
                 if day == today:
                     buckets.append(totals["today"])
+                if day == yesterday:
+                    buckets.append(totals["yesterday"])
                 if day in week:
                     buckets.append(totals["7d"])
             if scoped:
@@ -1129,7 +1135,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
                 "both_rate": round(x["both"] / x["filled"] * 100, 1) if x["filled"] else None,
                 "shares": float(x["shares"]), "cost": float(round(x["cost"], 4)), "pnl": float(round(pnl, 4))}
     if cards is not None:
-        totals.update({k: cards[k] for k in ("today", "7d", "all")})
+        totals.update({k: cards[k] for k in CARDS})
     out = {
         "totals": {k: _finish(v) for k, v in totals.items()},
         "span": span_label(span),
@@ -2271,9 +2277,11 @@ def review_text(records: list[dict], now: float, current: int | None = None, sco
         lines.append(f"合计（{scope}）：报价 {t['quoted']} 场，成交 {t['filled']} 场（双边 {t['both']}），成交额 ${t['volume']:.2f}，"
                      f"赢 {t['wins']} 输 {t['losses']}" + (f" 平 {t['evens']}" if t["evens"] else "") + (f"，待结算 {t['open']}" if t["open"] else "") + f"，盈亏 {t['pnl']:+.2f} 美元")
         return "\n".join(lines)
-    for k, name in (("today", "今天"), ("7d", "近 7 天"), ("all", "累计")):
+    for k, name in (("today", "今天"), ("yesterday", "昨天"), ("7d", "近 7 天"), ("all", "累计")):
         t = j["totals"][k]
-        if k != "today" and (t["quoted"], t["pnl"]) == (today["quoted"], today["pnl"]):
+        if k == "yesterday" and not t["quoted"]:
+            continue  # nothing yesterday
+        if k in ("7d", "all") and (t["quoted"], t["pnl"]) == (today["quoted"], today["pnl"]):
             continue  # nothing before today
         lines.append(f"{name}：报价 {t['quoted']} 场，成交 {t['filled']} 场（双边 {t['both']}），成交额 ${t['volume']:.2f}，"
                      f"赢 {t['wins']} 输 {t['losses']}" + (f" 平 {t['evens']}" if t["evens"] else "") + (f"，待结算 {t['open']}" if t["open"] else "") + f"，盈亏 {t['pnl']:+.2f} 美元")
