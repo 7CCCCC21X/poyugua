@@ -81,6 +81,7 @@ class Ledger:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA journal_size_limit=8388608")
         self.conn.execute("CREATE TABLE IF NOT EXISTS quotes (key TEXT PRIMARY KEY, slug TEXT, start INTEGER, phase TEXT, data TEXT NOT NULL)")
         self.conn.execute("CREATE TABLE IF NOT EXISTS archive (key TEXT PRIMARY KEY, start INTEGER, data TEXT NOT NULL)")
         self.conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
@@ -250,6 +251,10 @@ class Ledger:
     def put(self, k: str, v: str) -> None:
         with self.lock, self.conn:
             self.conn.execute("INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
+
+    def drop(self, k: str) -> None:
+        with self.lock, self.conn:
+            self.conn.execute("DELETE FROM kv WHERE k=?", (k,))
 
     def close(self) -> None:
         with self.lock:

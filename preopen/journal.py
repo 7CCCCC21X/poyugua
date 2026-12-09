@@ -20,6 +20,7 @@ from collections import defaultdict
 from decimal import Decimal as D
 from typing import Any, Callable, Iterable, Iterator
 
+from . import config
 from . import markets as mk
 from .redact import redact
 
@@ -435,7 +436,7 @@ def unverified_row(q: dict) -> dict[str, Any]:
     return {"coin": mk.name_of(q["coin"]), "when": mk.hm(q["start"]), "start": q["start"], "slug": q["slug"],
             "level": int(q.get("level") or 0) + 1, "sides": "、".join(mk.SIDES_CN.get(s, s) for s in sides),
             "filled": "、".join(f"{mk.SIDES_CN.get(s, s)} {mk.fmt(num(q['orders'][s].get('filled')))} 份" for s in sides),
-            "note": next((str(q["orders"][s].get("note") or "")[-120:] for s in sides), "")}
+            "note": next((redact(str(q["orders"][s].get("note") or ""))[-120:] for s in sides), "")}
 
 
 def unverified_text(j: dict[str, Any]) -> str:
@@ -546,6 +547,9 @@ class Sides:
 TAKES = ((10, "10 份以内"), (30, "10～30 份"), (60, "30～60 份"), (120, "60～120 份"))
 TAKES_MORE = "120 份以上"
 TAKE_MIN_SHARES = 200     # a row with fewer settled shares is too thin to call (said so, not marked)
+TAKE_MIN_WINDOWS = 30     # nor either end of the verdict with fewer windows (audit 96203d7: five windows of 40 shares
+                          # passed the 200 shares, and a fair coin read "picked off" in half the runs)
+TAKE_SPREAD_CENTS = 50    # a side wins or loses whole: about 50¢ a share either way, over √windows (a fair coin's)
 
 
 class Takes:
@@ -590,14 +594,19 @@ def takes_read(rows: list[dict[str, Any]]) -> dict[str, Any]:
     small = [r for r in rows[:2] if r["shares"]]
     big = [r for r in rows[2:] if r["shares"]]
     sh = lambda rs: sum(r["shares"] for r in rs)  # noqa: E731
-    if not small or not big or sh(small) < TAKE_MIN_SHARES or sh(big) < TAKE_MIN_SHARES:
-        return {"tone": "thin", "text": "样本还少（一边被吃 30 份以上的不到 200 份），先别下结论", "small": None, "big": None}
+    n = lambda rs: sum(r.get("windows") or 0 for r in rs)  # noqa: E731
+    if not small or not big or sh(small) < TAKE_MIN_SHARES or sh(big) < TAKE_MIN_SHARES \
+            or n(small) < TAKE_MIN_WINDOWS or n(big) < TAKE_MIN_WINDOWS:
+        return {"tone": "thin", "text": f"样本还少（一边被吃 30 份以上的不到 {TAKE_MIN_WINDOWS} 场或 {TAKE_MIN_SHARES} 份），先别下结论",
+                "small": None, "big": None}
     per = lambda rs: sum(r["pnl"] for r in rs) / sh(rs) * 100  # noqa: E731
     a, b = per(small), per(big)
-    if b < a - 3 and b < 0:
+    # a gap a coin's toss explains is no verdict: two standard errors of the difference, 3¢ at least
+    gap = max(3.0, 2 * TAKE_SPREAD_CENTS * math.sqrt(1 / n(small) + 1 / n(big)))
+    if b < a - gap and b < 0:
         tone, text = "bad", (f"被吃得多的亏得多：一边 30 份以内每份 {a:+.1f}¢，30 份以上每份 {b:+.1f}¢。大单是知道方向的人在扫：这个市场把份数降下来、"
                              "去掉更深的档位，或者不挂")
-    elif b > a + 3:
+    elif b > a + gap and b > 0:   # both ends losing is not "good" (audit 96203d7)
         tone, text = "good", f"被吃得多的反而赚得多（30 份以内每份 {a:+.1f}¢，30 份以上每份 {b:+.1f}¢）：这个市场的大单不是冲着你来的"
     else:
         tone, text = "", f"被吃多少差别不大（30 份以内每份 {a:+.1f}¢，30 份以上每份 {b:+.1f}¢）"
@@ -860,12 +869,13 @@ def summary(j: dict[str, Any]) -> list[dict[str, str]]:
     elif c.get("state") == "keep" and c.get("current") is not None:
         line("cancel", "good", "撤单时间不用改", f"现在的开场前 {secs_label(c['current'])}已经是这些记录里最好的")
     losing = sorted((p for p in j.get("by_price") or [] if p["win_rate"] is not None and p["pnl"] < 0
-                     and p["win_rate"] < p["breakeven"] and p["filled"] >= SUMMARY_MIN), key=lambda p: p["pnl"])[:SUMMARY_NAMED]
+                     and p["win_rate"] < p["breakeven"] and p.get("settled_filled", p["filled"]) >= SUMMARY_MIN),
+                    key=lambda p: p["pnl"])[:SUMMARY_NAMED]   # on settled windows (audit 96203d7: filled ones waiting counted)
     if losing:
         line("price", "bad", "、".join(f"{p['price']:g}¢" for p in losing) + " 在亏",
              "；".join(f"{p['price']:g}¢ 亏 ${-p['pnl']:.2f}（赢 {p['win_rate']:g}%，保本要 {p['breakeven']:g}%）" for p in losing))
     markets = [x for x in j.get("by_coin") or [] if x["wins"] + x["losses"] + x["evens"]]
-    down = sorted((x for x in markets if x["pnl"] < 0 and x["filled"] >= SUMMARY_MIN), key=lambda x: x["pnl"])
+    down = sorted((x for x in markets if x["pnl"] < 0 and x["wins"] + x["losses"] + x["evens"] >= SUMMARY_MIN), key=lambda x: x["pnl"])
     if down and len(markets) > 1:
         rest = [x for x in markets if x not in down]
         line("coin", "bad", "、".join(x["coin"] for x in down[:SUMMARY_NAMED]) + (" 等" if len(down) > SUMMARY_NAMED else "") + " 在亏",
@@ -934,7 +944,8 @@ def add_cards(*parts: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 def journal(records: Iterable[dict], now: float, current: int | None = None, span: tuple[float, float] | None = None,
             coins: Iterable[str] | None = None, cards: dict[str, dict[str, Any]] | None = None,
-            market_limit: int | None = None, market_sort: str = "time", day_type: str = "all") -> dict[str, Any]:
+            market_limit: int | None = None, market_sort: str = "time", day_type: str = "all",
+            cancel_times: dict[str, int] | None = None) -> dict[str, Any]:
     """The review: totals (today, 7 days, all: always the whole of `records`, unless `cards` brings them made
     elsewhere), and for the windows starting within `span` (all of them for None) of the coins named (all for None):
     their totals ("range"), by day, coin, starting hour, price, side (pairs and one-sided), how fast the first level
@@ -962,7 +973,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
     by_speed = {name: _speed_blank(name) for name in [n for _, n in SPEED] + [SPEED_LATE]}
     takes = Takes()
     by_price: dict[D, dict[str, Any]] = {}
-    sides, replay, model, weekend = Sides(), Replay(now, current), Model(), Weekend(now)
+    sides, replay, model, weekend = Sides(), Replay(now, current, cancel_times), Model(), Weekend(now)
     markets: list[tuple] = []   # compact (market_tuple): months of windows are many
     detail: collections.deque = collections.deque(maxlen=DETAIL_SHOWN)
     detail_n = 0
@@ -1026,7 +1037,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         if inside:
             pb = by_price.setdefault(price, {"quotes": 0, "upcoming": 0, "filled": 0, "filled_started": 0, "both": 0,
                                              "shares": D(0), "volume": D(0), "cost": D(0), "payout": D(0), "won": D(0),
-                                             "settled": D(0), "levels": set()})
+                                             "settled": D(0), "settled_filled": 0, "levels": set()})
             seen = w["priced"].get(price)   # the sides the window bought at this price so far
             if seen is None:  # a window counts once at a price, a quote placed again with it (12-09 review)
                 seen = w["priced"][price] = set()
@@ -1049,6 +1060,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         if not seen:
             pb["filled"] += 1
             pb["filled_started"] += 1 if started else 0
+            pb["settled_filled"] += 1 if settled else 0
         if len(seen) < len(mk.SIDES) <= len(seen | bought):
             pb["both"] += 1
         seen |= bought
@@ -1153,7 +1165,7 @@ def price_row(price: D, b: dict[str, Any]) -> dict[str, Any]:
     share bought at 47¢ pays $1 when its side wins, so it needs to win more than 47% of the time)."""
     pnl = b["payout"] - b["cost"]
     return {"price": float(price * 100), "levels": "、".join(str(x) for x in sorted(b["levels"])), "quotes": b["quotes"],
-            "upcoming": b["upcoming"], "filled": b["filled"],
+            "upcoming": b["upcoming"], "filled": b["filled"], "settled_filled": b.get("settled_filled", 0),
             "fill_rate": round(b["filled_started"] / b["quotes"] * 100, 1) if b["quotes"] else None,
             "both": b["both"], "shares": float(b["shares"]), "volume": float(round(b["volume"], 4)),
             "cost": float(round(b["cost"], 4)), "payout": float(round(b["payout"], 4)), "pnl": float(round(pnl, 4)),
@@ -1290,11 +1302,20 @@ def net_changes(entries: list[dict]) -> tuple[list[list[str]], set[str] | None]:
         elif key == "PREOPEN_MARKETS":
             out.append([key, old, new])
             if scope is not None:
-                scope |= {c.strip().lower() for c in old.split(",") if c.strip()} ^ {c.strip().lower() for c in new.split(",") if c.strip()}
+                scope |= market_set(old) ^ market_set(new)
         else:
             out.append([key, old, new])
             scope = None
     return out, scope
+
+
+def market_set(words: str) -> set[str]:
+    """The markets a PREOPEN_MARKETS value means: all (the seven coins), none, or the list (audit 96203d7: taken word
+    by word, all -> the six coins left out BNB, the one turned off, and counted the six left as they were)."""
+    try:
+        return set(config.parse_coins(words))
+    except config.ConfigError:
+        return {c.strip().lower() for c in words.split(",") if c.strip()}
 
 
 def change_name(key: str, labels: dict[str, str]) -> str:
@@ -1406,6 +1427,13 @@ def ended_by_cancel(q: dict) -> float | None:
 TIE_USD = D("0.01")       # candidates within this of each other tie: no change is recommended for less
 
 
+def base_of(ends: list[float]) -> int:
+    """The earliest cancel time a set of windows replays from: the first choice no earlier than 80% of their own
+    cancels (the windows cancelled earlier than it are left out: they did not rest that long)."""
+    return next((c for c in CANCEL_CHOICES if sum(1 for e in ends if e <= c + END_SLACK_S) >= 0.8 * len(ends)),
+                CANCEL_CHOICES[-1]) if ends else CANCEL_CHOICES[0]
+
+
 class Replay:
     """撤单提前多少秒: every finished window replayed as if the cancel rule had been X seconds before the start (the fills
     after that dropped), one set of windows for every X so the rows compare (11-21 review: windows are taken or left
@@ -1420,8 +1448,10 @@ class Replay:
     Fed one window at a time (add: the window's records, their fills and fill times) and finished once; a window keeps
     only its earliest cancel and its fills (lead, side, shares, price, won), so a long ledger replays in little memory."""
 
-    def __init__(self, now: float, current: int | None) -> None:
+    def __init__(self, now: float, current: int | None, cancel_times: dict[str, int] | None = None) -> None:
         self.now, self.current = now, current
+        # each market's cancel time by its name ("" for any other: the global), for its replay on its own (by_market)
+        self.cancel_times = cancel_times
         # (earliest cancel, fills, records timed by a snapshot, fills so timed, coin, cancel lag, fills of unknown time)
         self.windows: list[tuple[float | None, list[tuple[float, str, D, D, bool]], int, int, str, float | None, bool]] = []
         self.waiting = 0
@@ -1497,25 +1527,40 @@ class Replay:
                 "worst": [{"window": w, "late": round(l, 1)} for l, w in reversed(lates[-3:]) if l > CANCEL_LATE_S],
                 "transit_fills": n, "transit_shares": float(shares), "transit_pnl": float(round(payout - cost, 4))}
 
-    @staticmethod
-    def by_market(common: list[tuple], cands: list[int], typical: float) -> list[dict[str, Any]]:
-        """The replay of each market on its own (several of them only), on the same windows and candidates as the
-        whole's: what each candidate makes there (pnls, the candidates' order), against what happened (actual), the
-        best (the latest cancel of those within a cent: the least change) and what to do. Each market has a cancel time
-        of its own, so its advice is said against what happened there, not against one setting."""
+    def current_of(self, name: str) -> int | None:
+        """A market's cancel time now (its own setting, else the global one); the whole's without the markets' list."""
+        if self.cancel_times is None:
+            return self.current
+        return self.cancel_times.get(name, self.cancel_times.get("", self.current))
+
+    def by_market(self, typical: float) -> list[dict[str, Any]]:
+        """The replay of each market on its own (several of them only): its own windows, from its own base (a market
+        whose cancels are earlier than the others' is replayed from its own time, not left out), against the cancel time
+        it has now (that row when it can be replayed, else what happened: `baseline`), the best (of those within a cent,
+        the one nearest its own time) and what to do. Audit 96203d7: each was compared with what happened and told to
+        change to the time it already had (hiding the page's one-click change), and one cancelling earlier than the
+        whole's base (ETH at 5 分 beside the others' 60 秒) was not replayed at all."""
         groups: dict[str, list[tuple]] = defaultdict(list)
-        for w in common:
+        for w in self.windows:
             groups[w[4]].append(w)
         if len(groups) < 2:
             return []
         out = []
-        k = len(cands)
-        for name, windows in groups.items():
+        for name, every in groups.items():
+            base = base_of([w[0] for w in every if w[0] is not None])
+            windows = [w for w in every if (w[0] is None or w[0] <= base + END_SLACK_S) and not w[6]]
+            if not windows:
+                continue
+            current = self.current_of(name)
+            cands = sorted({c for c in CANCEL_CHOICES if c >= base} | ({int(current)} if current is not None and current >= base else set()))
+            k = len(cands)
+            lags = sorted(w[5] for w in windows if w[5] is not None)
+            own_lag = lags[len(lags) // 2] if lags else typical
             d_cost, d_pay, d_filled = [D(0)] * (k + 1), [D(0)] * (k + 1), [0] * (k + 1)
             cost = pay = D(0)
             filled = events_all = events_approx = 0
             for _, events, _, approx_events, _, lag, _ in windows:
-                lag = typical if lag is None else lag
+                lag = own_lag if lag is None else lag
                 events_all += len(events)
                 events_approx += approx_events
                 latest = None
@@ -1544,9 +1589,13 @@ class Replay:
                 pnls.append(run_pay - run_cost)
                 fills.append(run_filled)
             actual = pay - cost
-            top_pnl = max(pnls) if pnls else actual
-            j = min((i for i in range(k) if top_pnl - pnls[i] <= TIE_USD), default=None)
-            best, gain = (cands[j], pnls[j] - actual) if j is not None else (None, D(0))
+            cur = cands.index(current) if current is not None and current in cands else None
+            base_pnl, base_filled = (pnls[cur], fills[cur]) if cur is not None else (actual, filled)
+            base_name = f"现在的开场前 {secs_label(current)}" if cur is not None else "实际"
+            top_pnl = max(pnls)
+            tied = [i for i in range(k) if top_pnl - pnls[i] <= TIE_USD]
+            j = cur if cur in tied else min(tied, key=lambda i: (abs(cands[i] - current) if current is not None else 0, cands[i]))
+            best, gain = cands[j], pnls[j] - base_pnl
             share = events_approx / events_all if events_all else 0.0
             recommend = None
             if filled < CANCEL_SAMPLE:
@@ -1554,19 +1603,22 @@ class Replay:
             elif share > APPROX_MAX:
                 state, verdict = "approx", "成交时刻多是推算的，先不改"
                 advice = f"{name} 的{verdict}"
-            elif best is None or gain <= TIE_USD:
+            elif j == cur or gain <= TIE_USD:
                 state, verdict = "keep", "不用改"
-                advice = f"{name} 不用改（比当时撤得早都不更好，{len(windows)} 场 {actual:+.2f}）"
+                advice = (f"{name} 不用改（{base_name}已经最好：{len(windows)} 场 {base_pnl:+.2f}）" if cur is not None else
+                          f"{name} 不用改（比当时撤得早都不更好，{len(windows)} 场 {actual:+.2f}）")
             elif fills[j] == 0:
                 state, verdict = "losing", "什么时候撤都不赚"
                 advice = f"{name} 什么时候撤都不赚（最好是一场都不成交）：问题不在撤单时间"
             else:
                 state, recommend, verdict = "change", best, f"改成开场前 {secs_label(best)}"
-                advice = f"{name} {verdict}（{len(windows)} 场多 {gain:.2f}，有成交的从 {filled} 场变成 {fills[j]} 场）"
+                advice = (f"{name} {verdict}（{len(windows)} 场比{base_name}多 {gain:.2f}，"
+                          f"有成交的从 {base_filled} 场变成 {fills[j]} 场）")
             out.append({"market": name, "windows": len(windows), "filled": filled, "actual": float(round(actual, 4)),
+                        "current": current, "current_pnl": float(round(pnls[cur], 4)) if cur is not None else None,
+                        "baseline": base_name, "base": base, "cands": cands,
                         "pnls": [float(round(x, 4)) for x in pnls], "fills": fills, "best": best,
-                        "best_pnl": float(round(pnls[j], 4)) if j is not None else None,
-                        "best_filled": fills[j] if j is not None else None, "gain": float(round(gain, 4)),
+                        "best_pnl": float(round(pnls[j], 4)), "best_filled": fills[j], "gain": float(round(gain, 4)),
                         "state": state, "recommend": recommend, "verdict": verdict, "advice": advice})
         return sorted(out, key=lambda m: (-m["windows"], m["market"]))
 
@@ -1583,8 +1635,7 @@ class Replay:
             out["advice"] = "还没有结束的场次可以复盘"
             return out
         ends = [w[0] for w in self.windows if w[0] is not None]
-        base = next((c for c in CANCEL_CHOICES if sum(1 for e in ends if e <= c + END_SLACK_S) >= 0.8 * len(ends)),
-                    CANCEL_CHOICES[-1]) if ends else CANCEL_CHOICES[0]
+        base = base_of(ends)
         early = sum(1 for w in self.windows if w[0] is not None and w[0] > base + END_SLACK_S)
         lumped = sum(1 for w in self.windows if w[6] and not (w[0] is not None and w[0] > base + END_SLACK_S))
         common = [w for w in self.windows if (w[0] is None or w[0] <= base + END_SLACK_S) and not w[6]]
@@ -1718,7 +1769,7 @@ class Replay:
             state = "none"
             advice = f"没有比实际更好的撤单时间（实际 {actual['pnl']:+.2f} 美元）"
 
-        markets = self.by_market(common, cands, typical)
+        markets = self.by_market(typical)
         split = [m for m in markets if m["filled"] >= CANCEL_SAMPLE and m["recommend"] != recommend]
         market_advice = ""
         if split:  # the markets want different times: the whole's best is no market's (12-09: 2 分 for all of them
@@ -1742,7 +1793,8 @@ class Replay:
         return out
 
 
-def cancel_review(records: Iterable[dict], now: float, current: int | None = None) -> dict[str, Any]:
+def cancel_review(records: Iterable[dict], now: float, current: int | None = None,
+                  cancel_times: dict[str, int] | None = None) -> dict[str, Any]:
     """The cancel-time replay (Replay) of the windows among `records` whose story is over."""
     groups: dict[str, list] = defaultdict(list)
     for q in records:
@@ -1754,7 +1806,7 @@ def cancel_review(records: Iterable[dict], now: float, current: int | None = Non
         if q["start"] + mk.period_of(q["coin"]) > now:
             continue  # its story is not over
         groups[q["slug"]].append((q, f, fill_events(q) if any(f.values()) else ({}, EXACT)))
-    replay = Replay(now, current)
+    replay = Replay(now, current, cancel_times)
     for recs in groups.values():
         replay.add(recs)
     return replay.finish()
@@ -2023,12 +2075,16 @@ def market_replay_table(review: dict) -> list[list[Any]]:
     market, what each cancel time makes there beside what happened ([] for one market)."""
     if not review.get("by_market"):
         return []
-    rows: list[list[Any]] = [["按市场分开回放：每个市场各算一遍（同一批场次），和当时实际的盈亏比；几个市场各有各的撤单时间"],
-                             ["市场", "可比场次", "有成交的场次", "实际盈亏$"]
-                             + [f"开场前 {secs_label(c)}撤$" for c in review.get("cands") or []]
-                             + ["提前撤里最好的", "那样有成交的场次", "比实际$", "建议"]]
+    every = sorted({c for m in review["by_market"] for c in (m.get("cands") or review.get("cands") or [])})
+    rows: list[list[Any]] = [["按市场分开回放：每个市场按它自己的场次各算一遍，和它现在设的撤单时间比（那个时间算不出来时和当时实际比）；"
+                              "空格：那个市场当时撤得更早，这个时间算不出来"],
+                             ["市场", "现在的撤单时间", "可比场次", "有成交的场次", "实际盈亏$"]
+                             + [f"开场前 {secs_label(c)}撤$" for c in every]
+                             + ["最好的", "那样有成交的场次", "比现在的$", "建议"]]
     for m in review["by_market"]:
-        rows.append([m["market"], m["windows"], m["filled"], m["actual"], *m["pnls"],
+        by = dict(zip(m.get("cands") or review.get("cands") or [], m["pnls"]))
+        rows.append([m["market"], secs_label(m["current"]) if m.get("current") is not None else "", m["windows"], m["filled"],
+                     m["actual"], *(by.get(c, "") for c in every),
                      secs_label(m["best"]) if m["best"] is not None else "", m["best_filled"], m["gain"], m["verdict"]])
     return rows
 
@@ -2168,10 +2224,11 @@ def review_text(records: list[dict], now: float, current: int | None = None, sco
         lines.append(f"  可信度：{c['confidence']['level']}（{'；'.join(c['confidence']['notes'])}；"
                      f"比开场前 {secs_label(c['base'])}更晚撤算不出来，那时单子已经撤了）")
         if c.get("by_market"):
-            lines.append("  按市场分开（各有各的撤单时间，和当时实际比）：")
-            lines += [f"    {m['market']}：实际 {m['actual']:+.2f}" + (f"，最好开场前 {secs_label(m['best'])} {m['best_pnl']:+.2f}"
-                                                                    if m["best"] is not None else "") + f"：{m['verdict']}"
-                      for m in c["by_market"]]
+            lines.append("  按市场分开（各有各的撤单时间，和各自现在的比）：")
+            lines += [f"    {m['market']}：实际 {m['actual']:+.2f}"
+                      + (f"，现在的开场前 {secs_label(m['current'])} {m['current_pnl']:+.2f}" if m.get("current_pnl") is not None else "")
+                      + (f"，最好开场前 {secs_label(m['best'])} {m['best_pnl']:+.2f}" if m["best"] is not None else "")
+                      + f"：{m['verdict']}" for m in c["by_market"]]
     if c["by_fill_time"]:
         lines += ["", "【什么时候成交的】买到的那一边最后赢的比例，低于保本（=买价）就亏"]
         for t in c["by_fill_time"]:

@@ -50,6 +50,11 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
                          "判为没发出的单在后台读成交记录，不再拖慢到点撤单；启动时撤单先跑起来，不等第一次读完账户；"
                          "一场超过 15 张单时按档切批，同一档的涨跌一定在同一个请求里；为撤留下的真实挂单按实盘启动时，"
                          "网页和 Telegram 上改设置不再把它当成模拟盘或切到模拟盘"),
+    ("2026-12-09 12:43", "按 96203d7 第三方审计修复：大批撤单分批发，到点的先撤；撤回时还在排队的单不再发出，"
+                         "离到期太近的单不发；同一档一边签不了名，另一边也不发；判为没发出、撤单有答复的单读到成交为止；"
+                         "读不到最终记录的单到期前不放弃；校对交易所时间时跨一秒连读几次；V2 市场按持仓领赢的一边，"
+                         "领奖单独一个循环；「已在别处领取」要连续两次读不到；裁决后才结算；启动时先核对账户再撤单；"
+                         "按实盘启动后恢复会存 LIVE=on"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration
@@ -833,8 +838,16 @@ def cancel_crowd(s: Settings) -> tuple[int, float]:
     for key in s.coins:
         m = s.for_market(key)
         by_time[m.cancel_s] = by_time.get(m.cancel_s, 0) + 2 * len(m.levels)
-    crowd = max(by_time.values(), default=0)
-    return crowd, max(0.0, (crowd - s.cancel_burst) / s.cancel_rate)
+    # the times a second apart drain one bucket (audit 96203d7: 60 s and 61 s were taken apart, 152 orders where 266
+    # were due within the second): each group's orders, less the burst and what the bucket refills over its spread
+    crowd = late = 0.0
+    for t in by_time:
+        group = {c: n for c, n in by_time.items() if t <= c <= t + 1}
+        n = sum(group.values())
+        lag = max(0.0, (n - s.cancel_burst - s.cancel_rate * (max(group) - min(group))) / s.cancel_rate)
+        if (lag, n) > (late, crowd):
+            crowd, late = n, lag
+    return int(crowd), late
 
 
 def current_values(s: Settings) -> dict[str, str]:

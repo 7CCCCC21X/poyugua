@@ -61,7 +61,8 @@ LEADS_KEPT = 5            # a coin's listings are expected by the median lead of
 HOLD_RETRY_S = 5          # a window held back (pause, cooldown, stale snapshot) is tried again this long on
 BUDGET_RETRY_S = 30       # ...held back by the budget
 NOT_REQUOTED = {"设置不同（周末不挂）": "周末不挂", "设置不同（不再挂这个市场）": "不再挂这个市场",   # a settings change's
-                "设置不同（档位减少）": "档位减少", "设置不同（超出提前范围）": "离开场太远，进了范围再挂"}   # withdrawals
+                "设置不同（档位减少）": "档位减少", "设置不同（超出提前范围）": "离开场太远，进了范围再挂",   # withdrawals
+                "设置不同（深档超出范围）": "深档离开场太远，进了范围再挂"}
                                                                                              # not quoted again now
 ARM_RETRY_S = 0.2         # a fresh listing the CLOB does not accept yet is asked again this often from the moment it is
 ARM_FAST_UNTIL_S = 120    # found, to this age. Measured 11-25 over seven listings: V2 markets are opened in batches ten
@@ -108,6 +109,9 @@ SEEN_MARGIN_S = 3         # an order accepted this long before a snapshot began 
 LEDGER_FREE_WARN = 500 * 2**20   # the check warns when the ledger's disk has less than this left
 CLOCK_EVERY_S = 3600      # the clock checked against the CLOB's this often
 CLOCK_BELIEVED_S = 6 * 3600   # a difference larger than this is a bad reading, not a clock
+CLOCK_READINGS = 8        # the CLOB's time read up to this many times a check, CLOCK_SPACING_S apart (its answer is in
+CLOCK_SPACING_S = 0.13    # whole seconds: readings at other points of the second narrow down where in it the CLOB is)...
+CLOCK_NARROW_S = 0.5      # ...until the difference is known to within this
 EXTERNAL_STATES = ("CANCELED", "CANCELLED")   # an order's end that somebody's cancel made (the website, the key elsewhere)
 OFF_BOOK_WORDS = ("already", "not found", "can't be found", "cannot be found", "does not exist", "doesn't exist",
                   "no such order", "expired")   # a cancel refused in these words: the order is off the book (filled,
@@ -115,6 +119,13 @@ OFF_BOOK_WORDS = ("already", "not found", "can't be found", "cannot be found", "
 SWEEP_EVERY_S = 5         # a hash not answered for (an unknown order, a send judged refused) is cancelled again this often
 GHOST_READS_AT_ONCE = 4   # the answered ghosts read side by side, this many at once...
 GHOST_READ_S = 5          # ...each cut off after this (a failed read is tried again later, doubling)
+GHOST_READ_KEEP_S = 86400 # an answered ghost waits for its read this long past its window's start (unanswered: dropped at
+                          # the start, said; audit 96203d7: one being read at the start was dropped, its fills with it)
+READ_CUTOFF_S = 8         # one read of an order's record or of a market's trades is cut off after this, a failure like any
+                          # other (audit 96203d7: a read cut off by the pass's budget was not counted, and the same hung
+                          # reads took every slot again at the next pass)
+GONE_AFRESH = ("retry", "read_at", "read_tries", "trade_tries", "short_reads", "short_at", "off_list")   # off the book again
+                          # reads afresh: an earlier episode's backoff and counts are dropped
 WITHDRAW_PAUSE_S = 1.0    # a withdrawal (the exit, a switch to paper) asks again this often (or after the server's wait)
 PLACING_DRAIN_S = 10      # at the exit a placement in flight is given this long for its answer before the workers stop
 BALANCE_EVERY_S = 30      # the balance is read this often...
@@ -171,6 +182,7 @@ TOKEN_FAST_TRIES_V2 = 10  #  15:26  V2, asked every 0.2 s and sent at once: SOL,
                           # 6-7 s after. So the first order waits out the push with a margin, and a V2 token refused all
                           # the same is tried again after two seconds, ten times, then the slow way (a CTF one: half a
                           # second, forty times, as before).
+BOOK_READS_AT_ONCE = 6    # the watched books read this many at a time (the public pool is shared with the opening checks)
 BOOK_WATCH_S = 1.0        # a window still refused "invalid token id" after its fast tries: its two public books are read
 BOOK_WATCH_MAX_S = 900    # this often, for at most this long, and it is tried at once when one of them, empty until then,
                           # holds orders (someone's order rested: the matching engine knows the token now). 12-06 15:46
@@ -228,6 +240,14 @@ class Hold:
     retry: float | None   # None: not parked; the sweep (every poll) queues the window again when it fits
 
 
+def longer(a: Hold | None, b: Hold) -> Hold:
+    """Of two holds on a window, the one that waits longer (None: until the sweep finds it fits, the longest). Audit
+    96203d7: the first one found was kept, and a level's half-second token retry cut another's 20 s backoff short."""
+    if a is None or (b.retry is None and a.retry is not None) or (a.retry is not None and b.retry is not None and b.retry > a.retry):
+        return b
+    return a
+
+
 class Engine:
     def __init__(self, settings: Settings, exchange: Exchange, public: Any, ledger: Ledger,
                  notify: Callable[[str, str], None] | None = None, clock: Callable[[], float] = time.time):
@@ -237,6 +257,10 @@ class Engine:
         self.ledger = ledger
         self.notify_cb = notify
         self.clock = clock
+        if hasattr(exchange, "now") and exchange.now is None:   # the live adapter's late check (_post) by this clock
+            exchange.now = self.now
+        if hasattr(exchange, "wanted") and exchange.wanted is None:   # and whether a record is still quoted (_post)
+            exchange.wanted = self.still_quoted
         self.skew = 0.0
         self.listings: dict[str, mk.Listing] = {}
         self.skipped: dict[str, tuple[float, str]] = {}
@@ -350,6 +374,7 @@ class Engine:
         self.balance_log: list[dict[str, Any]] = self.read_balance_log()   # 每天自动记余额 (note_balance)
         self.claims: dict[str, Any] | None = None   # the account's claimable winnings as last read (read_claims)
         self.claims_at = 0.0                        # when they were last asked for
+        self.claims_missing: set[str] = set()       # the markets owed that the last read did not show (reconcile_claims)
         for q in ledger.rows.values():
             self._index(q)
 
@@ -506,12 +531,15 @@ class Engine:
     def open_quotes(self) -> list[dict]:
         return [self.ledger.rows[k] for k in list(self.open_keys) if k in self.ledger.rows]
 
-    def current(self, slug: str, level: int) -> dict | None:
-        qs = [q for q in self.quotes_of(slug) if int(q["level"]) == level]
+    def current(self, slug: str, level: int, any_account: bool = False) -> dict | None:
+        """A window level's latest record of this account (`any_account`: of any, for the next attempt's number). The
+        records of the account before a 改绑 (foreign) do not steer this one: its fill, failures or manual withdrawal
+        kept the new account off the window (audit 96203d7)."""
+        qs = [q for q in self.quotes_of(slug) if int(q["level"]) == level and (any_account or not q.get("foreign"))]
         return max(qs, key=lambda q: int(q["attempt"])) if qs else None
 
     def failures(self, slug: str, level: int) -> int:
-        return sum(1 for q in self.quotes_of(slug) if int(q["level"]) == level and q.get("counted"))
+        return sum(1 for q in self.quotes_of(slug) if int(q["level"]) == level and q.get("counted") and not q.get("foreign"))
 
     def ms(self, key: str) -> Settings:
         """The settings a market trades by: its own strategy where it has one (PREOPEN_MARKET_SETTINGS), else the global."""
@@ -639,12 +667,14 @@ class Engine:
             self.risk_note = why
         if not why:
             return 0
-        n = 0
+        closed = []
         for slug in {q["slug"] for q in self.open_quotes() if q["phase"] == "active"}:
             for q in self.risk_withdrawals(slug):
-                self.close(q, "风控：" + why.split("：")[0], free=True)
-                n += 1
-        return n
+                self.close(q, "风控：" + why.split("：")[0], free=True, save=False)
+                closed.append(q)
+        if closed:
+            self.save(*closed)
+        return len(closed)
 
     def risk_withdrawals(self, slug: str) -> list[dict]:
         """The active records of a window that could add to its worst case, its levels together (the fills of records
@@ -1247,8 +1277,16 @@ class Engine:
         watched = [self.listings[slug] for slug in self.stuck if slug in self.listings]   # not one being read afresh
         if not watched:
             return BOOK_WATCH_S
-        tokens = [(listing, asset) for listing in watched for asset in (listing.up, listing.down)]
-        books = await asyncio.gather(*(self.pub.book(asset) for _, asset in tokens), return_exceptions=True)
+        # the token the matching engine already knows (the side that rested) is not watched: its book empties when
+        # that order is withdrawn and fills again, which said nothing of the other (audit 96203d7)
+        tokens = [(listing, asset) for listing in watched for asset in (listing.up, listing.down)
+                  if asset not in (self.stuck[listing.slug].get("known") or ())]
+        gate = asyncio.Semaphore(BOOK_READS_AT_ONCE)
+
+        async def book(asset: str) -> Any:
+            async with gate:
+                return await self.pub.book(asset)
+        books = await asyncio.gather(*(book(asset) for _, asset in tokens), return_exceptions=True)
         wait = BOOK_WATCH_S
         empty: dict[str, dict[str, bool]] = collections.defaultdict(dict)
         for (listing, asset), book in zip(tokens, books):
@@ -1385,7 +1423,7 @@ class Engine:
         quotes, specs = [], []
         for i in levels:
             lv = ms.levels[i]
-            prev = self.current(slug, i)
+            prev = self.current(slug, i, any_account=True)   # numbered past the other account's records: keys stay unique
             attempt = int(prev["attempt"]) + 1 if prev else 0
             q = {
                 "key": quote_key(slug, i, attempt), "slug": slug, "coin": listing.coin, "start": listing.start, "level": i,
@@ -1429,8 +1467,9 @@ class Engine:
             results = await self.x.place(specs, on_signed=on_signed)
         except Exception as error:  # the adapter raised: sent or not is known by whether the hashes were written
             LOG.exception("下单请求异常 %s", slug)
-            status = "unknown" if written else "not_sent"
-            results = [Placed(spec.ref, status, code="exception", message=str(error)) for spec in specs]
+            status = "unknown" if written else "not_sent"   # not written: not a byte sent, nothing to cancel by hash
+            results = [Placed(spec.ref, status, code="exception", message=str(error), sent=written) for spec in specs]
+            # (audit 96203d7: taken for sent, each order was cancelled and read by its hash as a ghost)
         by_ref = {r.ref: r for r in results}
         done = self.now()
         hold: Hold | None = None
@@ -1468,7 +1507,7 @@ class Engine:
                                       r.wait, say=said)
                 if r.code == "market_not_ready":
                     listing.accepting = False
-                    hold = Hold("市场还没开放下单", ARM_RETRY_S)
+                    hold = longer(hold, Hold("市场还没开放下单", ARM_RETRY_S))
                 if r.code == "token_not_ready" and not token_counted:  # once a request: its orders were sent together
                     token_counted = True
                     again, fast = ((TOKEN_RETRY_V2_S, TOKEN_FAST_TRIES_V2) if listing.version == "v2"
@@ -1476,15 +1515,16 @@ class Engine:
                     before = self.token_refusals.get(slug, 0)
                     tries = self.token_refusals[slug] = max(before + 1, fast) if half else before + 1
                     slow = tries >= fast
-                    hold = Hold(("交易所撮合引擎只认这一场的一个代币（另一边 invalid token id），这一场 " if half else
+                    hold = longer(hold, Hold(("交易所撮合引擎只认这一场的一个代币（另一边 invalid token id），这一场 " if half else
                                  "交易所撮合引擎还不认这个代币（刚开放的市场常见），这一场 ")
                                 + (f"{TOKEN_SLOW_RETRY_S:g} 秒后再挂" if slow else f"{again:g} 秒后再挂")
                                 + ("，盘口一有别人的单就马上挂" if before < fast <= tries or slug in self.stuck else ""),
-                                TOKEN_SLOW_RETRY_S if slow else again)
+                                TOKEN_SLOW_RETRY_S if slow else again))
                     if before < fast <= tries:  # its tokens may have changed: the listing read afresh. Kept for /check,
                         # not sent: a window still not resting a minute on is (opening_watch). Its books watched from now
                         # (stuck_pass); the token already known (the side that rested) is not what is waited for
-                        self.stuck[slug] = {"since": done, "empty": {listing.asset(h): False for h in half} or None}
+                        self.stuck[slug] = {"since": done, "empty": {listing.asset(h): False for h in half} or None,
+                                            "known": [listing.asset(h) for h in half]}
                         self.listings.pop(slug, None)
                         self.problem(f"{mk.window_name(listing.coin, listing.start)} " +
                                      (f"只挂上了{'、'.join(mk.SIDES_CN[h] for h in half)}方，另一边 invalid token id：" if half
@@ -1495,12 +1535,23 @@ class Engine:
                     # (11-22: the CTF approvals do not cover V2). Only the V2 markets wait; the others go on
                     self.v2_hold_until = max(self.v2_hold_until, self.now() + V2_HOLD_S)  # the allowances read afresh
                     # at the next account pass (account_once); the balance's age untouched, or every placement waits
-                    hold = Hold("V2 市场还没授权：" + V2_HELP, V2_HOLD_S)
+                    hold = longer(hold, Hold("V2 市场还没授权：" + V2_HELP, V2_HOLD_S))
                     self.v2_warn(f"交易所拒了 V2 市场 {mk.window_name(listing.coin, listing.start)} 的单（余额或授权不足）："
                                  + V2_HELP)
                 elif r.code == "not_enough_balance":
-                    hold = Hold("余额或授权不足（交易所拒单）", None)
+                    hold = longer(hold, Hold("余额或授权不足（交易所拒单）", None))
                     self.hold_balance("交易所拒单：余额或授权不足（到 Polymarket 核对 pUSD 余额和交易授权）")
+            if q["phase"] != "active" and all(o["state"] == "not_sent" and o.get("code") == "withdrawn"
+                                              for o in q["orders"].values()):
+                # withdrawn while its orders waited, and not one of them sent (still_quoted): no refusal, nothing to
+                # cancel. Withdrawn by hand it stays, closing, so the window is not quoted again (its mark); the next
+                # reconcile pass closes it. Withdrawn for any other reason it is dropped as one never placed: the window
+                # is placed afresh if still wanted (new settings: at the new price)
+                if q.get("manual"):
+                    self.save(q)
+                else:
+                    self.forget(q)
+                continue
             states = {o["state"] for o in q["orders"].values()}
             codes = [o.get("code", "") for o in q["orders"].values() if o["state"] != "open"]
             account = [c for c in codes if c in ACCOUNT_REFUSALS or unrecognised(c)]
@@ -1539,9 +1590,12 @@ class Engine:
                     self.refused_at[slug] = done
                     self.recent_refusals.append((done, slug, account[0]))
                     self.refuse(account[0], next((o["error"] for o in q["orders"].values() if o.get("code") == account[0]), ""))
-                    hold = hold or Hold(f"交易所拒单（{account[0]}）", None)
-                hold = hold or Hold(next((o["error"] for o in q["orders"].values() if o["error"]), "没发出"),
-                                    max(waits) + WAIT_MARGIN_S if waits else HOLD_RETRY_S)  # the exchange said how long
+                    hold = longer(hold, Hold(f"交易所拒单（{account[0]}）", None))
+                fallback = Hold(next((o["error"] for o in q["orders"].values() if o["error"]), "没发出"),
+                                max(waits) + WAIT_MARGIN_S if waits else HOLD_RETRY_S)  # the exchange said how long
+                # a wait the exchange named is kept whole; the plain retry does not lengthen a sooner one said above for
+                # this very reason (the market not open yet: again in 0.2 s; a V2 token not known yet: in 2 s)
+                hold = longer(hold, fallback) if waits else (hold or fallback)
                 continue
             if states == {"open"}:
                 self.rested(q, listing, done)
@@ -1556,7 +1610,7 @@ class Engine:
                     self.keep_ghosts()
                 alone = [a for a in answers.values() if a is not None and a.alone and a.wait > 0]
                 if alone:   # its order "timed out" alone: the window (not the account) waits the backoff out
-                    hold = hold or Hold(alone[0].message, max(a.wait for a in alone) + WAIT_MARGIN_S)
+                    hold = longer(hold, Hold(alone[0].message, max(a.wait for a in alone) + WAIT_MARGIN_S))
                 codes = [o.get("code", "") for o in q["orders"].values() if o["state"] != "open"]
                 self.close(q, "单边没挂上：" + "；".join(f"{mk.SIDES_CN[s]} {o['state']} {o.get('code', '')} {clip(o['error'], 80)}".strip()
                                                     for s, o in q["orders"].items() if o["state"] != "open"),
@@ -1571,6 +1625,12 @@ class Engine:
                     self.problem(f"{mk.window_name(q['coin'], q['start'])} {mk.SIDES_CN[side]} {o['state']}：{o.get('code')} {clip(o['error'], 120)}",
                                  key=f"reject-{o.get('code')}")
         return hold
+
+    def still_quoted(self, ref: str) -> bool:
+        """Whether an order waiting to be sent (`ref`: its record's key / side) is still wanted: its record active. One
+        withdrawn meanwhile (by hand, new settings, the risk limits, its cancel time), or gone, is not sent."""
+        q = self.ledger.rows.get(ref.rpartition("/")[0])
+        return q is not None and q["phase"] == "active"
 
     def ghost_sent(self, q: dict) -> bool:
         """Every side of a record judged refused before processing and sent (not a byte of an order a stop or an earlier
@@ -1606,7 +1666,7 @@ class Engine:
     def apply_placed(self, q: dict, side: str, r: Placed, at: float) -> None:
         o = q["orders"][side]
         if o["state"] != "placing":  # judged meanwhile (cannot happen while its window is in `placing`): never revived
-            if r.status == "open" and r.order_id:
+            if r.status == "open" and r.order_id and not (o["state"] == "gone" and o.get("id") == r.order_id):
                 self.strays.add(r.order_id)
                 self.stray_until[r.order_id] = float(q["expiration"]) + EXPIRED_MARGIN_S
                 self.problem(f"{q['key']} {side} 的应答来得太晚，已撤掉它挂上的单 {r.order_id}", key="stray")
@@ -1693,6 +1753,14 @@ class Engine:
                         continue
                     if o["state"] == "open":
                         due.append((q, side))
+                    elif o["state"] == "gone" and o.get("off_list") and at_cancel and o.get("id") \
+                            and not o.get("gone_cancel") and now < float(q["expiration"]) + EXPIRED_MARGIN_S:
+                        # judged off the book by the lists (two without it), its final record not read yet: cancelled
+                        # once at its cancel time all the same. Lists read page by page while orders come and go can
+                        # leave one out that rests (audit 96203d7: its reads failing past the cancel time, it rested on).
+                        # Not one whose cancel was answered: it is off the book
+                        o["gone_cancel"] = now
+                        due.append((q, side))
                     elif o["state"] in UNSURE and q["slug"] not in self.placing and now < float(q["expiration"]) + EXPIRED_MARGIN_S:
                         if o.get("hash") and self.id_is_hash is not False:
                             due.append((q, side))
@@ -1705,7 +1773,7 @@ class Engine:
                 if now >= start:
                     del self.attempted[cid]
                 elif now >= start - self.ms((mk.parse_slug(slug) or ("", 0))[0]).cancel_s \
-                        and not any(p.get("swept") for p in self.quotes_of(slug)):
+                        and not any(p.get("swept") and not p.get("foreign") for p in self.quotes_of(slug)):
                     sweep.setdefault(cid, {"slug": slug, "condition_id": cid})
         else:
             self.attempted.clear()
@@ -1716,7 +1784,17 @@ class Engine:
             # the cancel bucket in several chunks a second or more apart, the nearest price (the likeliest to be taken)
             # in the first (12-08: up to 19 deeper levels)
             due.sort(key=lambda d: (d[0]["start"], int(d[0]["level"])))
-            await self.cancel_orders(due)
+            # the orders at their cancel time alone and first; the ones withdrawn early (a settings change, a risk stop,
+            # a pause) a second of the cancel bucket a pass, the rest at the next pass a second later. Audit 96203d7:
+            # all in one call, 4,900 orders (the 12-05 weekend switch) held every cancel back for about 80 s, a window
+            # falling due meanwhile cancelled a minute late, and none of them marked cancelled till the end
+            urgent = [d for d in due if now >= d[0]["start"] - self.ms(d[0]["coin"]).cancel_s]
+            early = [d for d in due if now < d[0]["start"] - self.ms(d[0]["coin"]).cancel_s]
+            room = len(early) if sweep_all else max(1, int(self.s.cancel_rate))
+            await self.cancel_orders(urgent)
+            await self.cancel_orders(early[:room])
+            if len(early) > room:
+                nxt = min(nxt, now + CANCEL_TICK_S)
             for q, side in due:   # a cancel that failed is asked again at its retry: the loop wakes for it
                 o = q["orders"][side]
                 if o["state"] in ("open", *UNSURE) and float(o.get("retry") or 0) > now:
@@ -1728,6 +1806,7 @@ class Engine:
             # kept in the set while asked: a withdrawal or the exit meanwhile still counts them (audit 12-08: taken out
             # for the request, an exit that stopped this pass dropped them, and a switch to paper saw none)
             ids = list(self.strays)
+            self.stray_at = now + SWEEP_EVERY_S
             try:
                 r = await self.x.cancel(ids)
                 # done when cancelled, refused as off the book (filled, cancelled, gone) or left out of an answered
@@ -1776,13 +1855,19 @@ class Engine:
         The reads run in a task of their own (wait=False: the cancel loop's), GHOST_READS_AT_ONCE at a time, each cut
         off after GHOST_READ_S, a failed one read again later and later (audit 12-09: read one by one inside the cancel
         pass and again every 5 s while they failed, they held the next window's cancels back for seconds)."""
-        expired = [h for h, g in self.ghosts.items() if now >= float(g.get("start") or 0)]
+        # one not answered for is dropped at its window's start; an answered one is kept for its read, which may be in
+        # flight (audit 96203d7: dropped at the start, a read that came back with fills found nothing to restore)
+        expired = [h for h, g in self.ghosts.items()
+                   if now >= float(g.get("start") or 0) + (GHOST_READ_KEEP_S if g.get("answered") else 0)]
+        unread = sum(1 for h in expired if self.ghosts[h].get("answered"))
         for h in expired:
             del self.ghosts[h]
         if expired:
             self.keep_ghosts()
-            self.problem(f"有 {len(expired)} 张判为没发出的单到开场还没确认（撤单一直没得到交易所答复，或成交读不到），"
-                         "请到 Polymarket 核对这几场有没有挂上或成交", key="ghost")
+            said = (f"有 {len(expired) - unread} 张判为没发出的单到开场还没确认（撤单一直没得到交易所答复）" if len(expired) > unread
+                    else "") + ("；" if unread and len(expired) > unread else "") + (
+                    f"有 {unread} 张判为没发出的单开场一天后还读不到最终记录和成交" if unread else "")
+            self.problem(f"{said}，请到 Polymarket 核对这几场有没有挂上或成交", key="ghost")
         if not self.ghosts or now < self.ghost_at:
             return
         self.ghost_at = now + SWEEP_EVERY_S
@@ -1804,9 +1889,9 @@ class Engine:
                 continue                                     # again (11-19)
             said = r.not_canceled.get(h)
             if h in r.canceled:
-                self.ghosts[h]["answered"] = "canceled"
+                self.ghosts[h].update(answered="canceled", answered_at=now)
             elif said is None or off_book(said):
-                self.ghosts[h]["answered"] = "not_canceled"
+                self.ghosts[h].update(answered="not_canceled", answered_at=now)
             # refused in other words: it may rest, asked again (audit 12-07: any refusal was taken for an answer)
         self.keep_ghosts()
         reader = self.ghost_reader
@@ -1818,22 +1903,32 @@ class Engine:
 
     async def read_answered_ghosts(self, todo: list[str]) -> None:
         """Every answered ghost read (audit 11-28: one eaten whole before its cancel was answered "not cancelled",
-        dropped unread, and its fill was in no record): no such order, it never rested; on the book all the same,
-        cancelled again; else what it bought, said and kept."""
+        dropped unread, and its fill was in no record): on the book all the same, cancelled again; else what it bought,
+        said and kept. With no record of it at the CLOB, what it bought is read from its market's trades (audit 96203d7:
+        one cancelled, so it did rest, was dropped unread); none there and not cancelled, it never rested."""
         gate = asyncio.Semaphore(GHOST_READS_AT_ONCE)
 
-        async def read(h: str) -> tuple[str, Row | None, BaseException | None]:
+        async def read(h: str) -> tuple[str, Row | None, D | None, BaseException | None]:
             async with gate:
                 try:
-                    return h, await asyncio.wait_for(self.x.order(h), GHOST_READ_S), None
+                    row = await asyncio.wait_for(self.x.order(h), GHOST_READ_S)
+                    if row is not None:
+                        return h, row, row.matched, None
+                    g = self.ghosts.get(h) or {}
+                    cid = str((g.get("record") or {}).get("condition_id") or "")
+                    if not cid:   # kept by an older version without its record: nothing to read the trades of
+                        return h, None, D(0), None
+                    fills = await asyncio.wait_for(self.trades_of(cid, since=float(g.get("answered_at") or self.now())),
+                                                   GHOST_READ_S)
+                    return h, None, fills.get(h, D(0)), None
                 except Exception as error:
-                    return h, None, error
+                    return h, None, None, error
         told = []
-        for h, row, error in await asyncio.gather(*(read(h) for h in todo)):
+        for h, row, bought, error in await asyncio.gather(*(read(h) for h in todo)):
             g = self.ghosts.get(h)
-            if g is None:   # another pass took it while this read (its start passed; audit 12-08)
+            if g is None:   # another pass took it while this read
                 continue
-            if error is not None:   # read again later, not at every pass (until its window starts)
+            if error is not None or bought is None:   # read again later, not at every pass
                 g["read_tries"] = int(g.get("read_tries") or 0) + 1
                 g["read_at"] = self.now() + min(RETRY_MAX_S, RETRY_S * 2 ** (g["read_tries"] - 1))
                 LOG.debug("读被拒单 %s 失败：%s", h, error)
@@ -1842,36 +1937,41 @@ class Engine:
                 g.pop("answered", None)            # (audit 12-07: dropped once read, it rested unwatched)
                 continue
             del self.ghosts[h]
-            if row is None:
+            if row is None and bought <= 0 and g.get("answered") != "canceled":   # no record, no trade: never rested
                 continue
             coin, start = mk.parse_slug(str(g.get("slug") or "")) or ("", 0)
             name = f"{mk.window_name(coin, start)} {mk.SIDES_CN.get(str(g.get('side')), '')}方" if coin else h[:12]
-            if row.matched > 0:
-                kept = self.restore_ghost(h, g, row)
-                told.append(f"{name}（成交 {mk.fmt(row.matched)} 份，" + ("已补进账本，照常结算和领取）" if kept else
-                                                                       "这部分没记进账本，请到 Polymarket 核对）"))
+            if bought > 0:
+                kept = self.restore_ghost(h, g, (row.id if row is not None else "") or h, bought,
+                                          by_trades=row is None)
+                told.append(f"{name}（成交 {mk.fmt(bought)} 份，" + ("已补进账本，照常结算和领取）" if kept else
+                                                                   "这部分没记进账本，请到 Polymarket 核对）"))
             else:
                 told.append(f"{name}（没有成交）")
         self.keep_ghosts()
         if told:
             self.problem(f"有 {len(told)} 张判为没发出的单其实挂上了，已按哈希撤掉：" + "；".join(told), key="ghost")
 
-    def restore_ghost(self, h: str, g: dict, row: Row) -> bool:
+    def restore_ghost(self, h: str, g: dict, oid: str, bought: D, by_trades: bool = False) -> bool:
         """A send judged refused whose order rested and filled after all: its record (kept with the ghost) back in the
         ledger, under a key of its own (the window may have been placed again since), with what it bought: settled,
-        reviewed and claimed like any other. False for a ghost an older version kept without its record."""
+        reviewed and claimed like any other. Both sides of one send ghosted and restored go back into one record, as
+        they were placed (audit 96203d7: keyed by each side's hash, they were two records, neither a pair). False for
+        a ghost an older version kept without its record."""
         rec = g.get("record")
         side = str(g.get("side") or "")
         if not isinstance(rec, dict) or side not in (rec.get("orders") or {}):
             return False
-        key = f"{rec['key']}~{h[2:10]}"
+        pair = min((str(o.get("hash") or "") for o in rec["orders"].values() if o.get("hash")), default=h)
+        key = f"{rec['key']}~{pair[2:10]}"
         q = self.ledger.rows.get(key) or {**json.loads(json.dumps(rec)), "key": key}   # its other side may be back already
         now = self.now()
         q.update(phase="closed" if q.get("phase") != "settled" else "settled", closed_at=q.get("closed_at") or now,
                  reason="判为没发出的单其实挂上了（按订单哈希找回）", placed=q.get("placed") or float(q.get("created") or now))
         o = q["orders"][side]
-        o.update(state="final", id=row.id or h, hash=h, filled=str(row.matched), first_fill=now, gone=now, final_at=now,
-                 seen=[[round(now, 3), str(row.matched)]], note="判为没发出的单其实挂上了：按订单哈希找回成交")
+        o.update(state="final", id=oid, hash=h, filled=str(bought), first_fill=now, gone=now, final_at=now,
+                 seen=[[round(now, 3), str(bought)]], by_trades=by_trades,
+                 note="判为没发出的单其实挂上了：按" + ("成交记录" if by_trades else "订单哈希") + "找回成交")
         self.by_id[o["id"]] = (key, side)
         self.save(q)
         return True
@@ -1928,12 +2028,14 @@ class Engine:
                 # not cancelled, and not said to be off the book: it may well rest. It stays open: cancelled again soon,
                 # waited for by a withdrawal, its money still counted (audit 11-27: such an answer was read as gone, so
                 # the cancels stopped, and a switch to paper trading or an exit left the order resting unwatched)
-                o.update(retry=now + (SPRINT_S if late else SWEEP_EVERY_S), cancel_note=said[:200])
-                self.problem(f"{mk.window_name(q['coin'], q['start'])} {mk.SIDES_CN[ref[1]]}方撤单没成功（交易所：{said[:100]}），继续撤",
+                o.update(retry=now + (SPRINT_S if late else SWEEP_EVERY_S), cancel_note=clip(said, 200))
+                self.problem(f"{mk.window_name(q['coin'], q['start'])} {mk.SIDES_CN[ref[1]]}方撤单没成功（交易所：{clip(said, 100)}），继续撤",
                              key="not-canceled")
             elif o["state"] == "open":
+                for k in GONE_AFRESH:   # an earlier episode's reads (audit 96203d7)
+                    o.pop(k, None)
                 o.update(state="gone", gone=now, read_at=now + (1 if late and said is not None else FINAL_DELAY_S),
-                         note=said if said is not None else "已撤", read_tries=0)
+                         note=said if said is not None else "已撤")
                 if q["phase"] == "closing" and q["reason"] == "到点撤单" and oid in r.canceled:
                     self.cancel_lags.append(q["start"] - now)
                     q["cancel_lead"] = round(q["start"] - now, 2)
@@ -1949,7 +2051,9 @@ class Engine:
                     cancel_at = q["start"] - self.ms(q["coin"]).cancel_s
                     wait = SWEEP_EVERY_S if late else min(RETRY_MAX_S, SWEEP_EVERY_S * 2 ** (tries - 1))
                     o.update(hash_tries=tries, retry=now + wait if late else min(now + wait, max(cancel_at, now + SWEEP_EVERY_S)),
-                             lookup_at=0, cancel_note=r.not_canceled.get(oid, ""), hash_answered=now)
+                             lookup_at=0, cancel_note=clip(said, 200))
+                    if off_book(said):   # an answer for it: not there, or already off the book. Refused in other words
+                        o["hash_answered"] = now   # (busy, paused) it may rest: a withdrawal keeps asking (audit 96203d7)
             else:
                 continue
             touched[q["key"]] = q
@@ -1984,7 +2088,8 @@ class Engine:
                 continue  # its POST is in flight: its orders are judged by the answer, not looked for
             for side, o in q["orders"].items():
                 read_at = float(o.get("read_at") or float(o.get("gone") or 0) + FINAL_DELAY_S)
-                if o["state"] == "gone" and now >= read_at and now >= float(o.get("retry") or 0):
+                if o["state"] == "gone" and now >= read_at and now >= float(o.get("retry") or 0) \
+                        and now >= float(o.get("reading") or 0):
                     reads.append((q, side))
                 elif o["state"] in UNSURE and now >= float(o.get("sent") or 0) + SEEN_MARGIN_S:
                     if not self.claim(q, side) and now >= float(o.get("lookup_at") or 0):
@@ -2071,7 +2176,7 @@ class Engine:
         h = o.get("hash") or ""
         if h and self.id_is_hash is not False:
             try:
-                row = await self.x.order(h)
+                row = await asyncio.wait_for(self.x.order(h), READ_CUTOFF_S)
             except Exception as error:  # no answer is no evidence: nothing concluded, asked again. Past its signed
                 LOG.debug("按哈希查单失败 %s：%s", h, error)   # expiry it rests nowhere all the same (below; audit 12-08:
             else:                                            # a GET that kept failing kept it unknown for ever)
@@ -2105,8 +2210,9 @@ class Engine:
         at, fills = self.trades.get(condition_id, (0.0, {}))
         if self.now() - at < TRADES_TTL_S and at >= since:
             return fills
-        fills = await self.x.fills(condition_id)
-        self.trades[condition_id] = (self.now(), fills)
+        began = self.now()   # the copy is as of when it was asked for: a fill of an order that left the book while it
+        fills = await asyncio.wait_for(self.x.fills(condition_id), READ_CUTOFF_S)   # was in flight may not be in it
+        self.trades[condition_id] = (began, fills)        # (audit 96203d7: stamped on arrival, it was taken as fresh)
         for cid in [c for c, (t, _) in self.trades.items() if self.now() - t > 600]:
             del self.trades[cid]
         return fills
@@ -2152,16 +2258,25 @@ class Engine:
                          key="unverified")
         self.save(q)
 
+    def read_retry(self, q: dict, tries: int) -> float:
+        """When a failed final read is asked again: backing off, but no later than the cancel time while the record
+        rests (audit 96203d7: a read backing off two minutes ran past it)."""
+        now = self.now()
+        at = now + min(RETRY_MAX_S, RETRY_S * 2 ** (tries - 1))
+        cancel_at = q["start"] - self.ms(q["coin"]).cancel_s
+        return min(at, max(cancel_at, now + 1)) if q["phase"] == "active" and now < cancel_at else at
+
     async def read_final(self, q: dict, side: str) -> None:
         o = q["orders"][side]
         unread = ""
-        try:
-            row = await self.x.order(o["id"])
+        o["reading"] = self.now() + RETRY_S   # cut off by the pass's budget, it is not asked again at once (audit
+        try:                                  # 96203d7: the same hung reads took every slot again at the next pass)
+            row = await asyncio.wait_for(self.x.order(o["id"]), READ_CUTOFF_S)
         except Exception as error:  # a count of its own: a cancel's failures before it (tries) do not lengthen this wait
             o["read_tries"] = int(o.get("read_tries") or 0) + 1
             LOG.debug("读单失败 %s：%s", o["id"], error)
             if o["read_tries"] < FINAL_TRIES or self.now() < float(q["expiration"]) + EXPIRED_MARGIN_S:
-                o["retry"] = self.now() + min(RETRY_MAX_S, RETRY_S * 2 ** (o["read_tries"] - 1))
+                o["retry"] = self.read_retry(q, o["read_tries"])
                 self.save(q)
                 return
             # its record unreadable this long and past its signed expiry, where it rests nowhere: what it bought is
@@ -2175,13 +2290,16 @@ class Engine:
                 fills = await self.trades_of(q["condition_id"], since=max(float(o.get("gone") or 0),
                                                                          float(o.get("short_at") or 0)))
             except Exception as error:
-                o["read_tries"] = int(o.get("read_tries") or 0) + 1
-                if o["read_tries"] < FINAL_TRIES:
-                    o["retry"] = self.now() + min(RETRY_MAX_S, RETRY_S * 2 ** (o["read_tries"] - 1))
+                # a count of its own (audit 96203d7: the record's failures before it left this read no second try).
+                # Given up only past its signed expiry, the record closed by then: before it, what it bought is not
+                # known, so its other side keeps resting to pair it, as for any order off the book, till it is read
+                o["trade_tries"] = int(o.get("trade_tries") or 0) + 1
+                if o["trade_tries"] < FINAL_TRIES or self.now() < float(q["expiration"]) + EXPIRED_MARGIN_S:
+                    o["retry"] = self.read_retry(q, o["trade_tries"])
                     self.save(q)
                     return
                 o.update(state="final", final_at=self.now(), unverified=True,
-                         note=(o.get("note") or "") + f"；最终记录和成交记录都读不到（{error}），按已知成交")
+                         note=(o.get("note") or "") + f"；最终记录和成交记录都读不到（{clip(error, 200)}），按已知成交")
                 self.problem(f"{mk.window_name(q['coin'], q['start'])} {mk.SIDES_CN[side]}方的最终成交读不到，按已知的记，请核对", key="unverified")
                 self.save(q)
                 return
@@ -2429,7 +2547,7 @@ class Engine:
         try:
             markets = await asyncio.wait_for(self.x.claimable(), CLAIMS_READ_S)
         except Exception as error:   # the timeout too
-            self.claims = {"at": now, "error": (str(error) or type(error).__name__)[:200]}
+            self.claims = {"at": now, "error": clip(str(error) or type(error).__name__, 200)}
             LOG.warning("读账户可领取的持仓失败：%s", self.claims["error"])
             return False
         if markets is None:   # on paper: the records' own count stands
@@ -2464,6 +2582,9 @@ class Engine:
         without the key stayed owed for ever, $35,766.95 in the day's record). One still claimable CLAIM_LATE_S after
         it settled is said, once."""
         held = set((self.claims or {}).get("markets") or {})
+        # a market missing from two reads in a row (ten minutes apart) was claimed: one read that left it out (an empty
+        # answer of the data API) is not taken for that (audit 96203d7: every win owed was marked claimed on one)
+        missing, before = set(), self.claims_missing
         done, late = [], []
         for q in self.ledger.rows.values():
             cond = str(q.get("condition_id") or "").lower()
@@ -2474,9 +2595,18 @@ class Engine:
                 if age >= CLAIM_LATE_S and q.get("redeem") == "manual" and q.get("redeem_error") and not q.get("claim_late_said"):
                     late.append(q)
             elif age >= CLAIM_SEEN_S:   # just settled: the account's positions may not show it resolved yet
-                q.update(redeem="done", redeem_tx=CLAIMED_ELSEWHERE, redeemed_at=now, redeem_error="")
-                done.append(q)
-        gone = [q["key"] for q in self.ledger.unclaimed_records() if str(q.get("condition_id") or "").lower() not in held]
+                missing.add(cond)
+                if cond in before:
+                    q.update(redeem="done", redeem_tx=CLAIMED_ELSEWHERE, redeemed_at=now, redeem_error="")
+                    done.append(q)
+        gone = []
+        for q in self.ledger.unclaimed_records():
+            cond = str(q.get("condition_id") or "").lower()
+            if cond not in held:
+                missing.add(cond)
+                if cond in before:
+                    gone.append(q["key"])
+        self.claims_missing = missing
         if gone:
             self.ledger.mark_claimed(gone, CLAIMED_ELSEWHERE, now)
         for q in late:
@@ -2520,7 +2650,9 @@ class Engine:
                         o["missing"] = began
                     else:
                         o.pop("missing", None)
-                        o.update(state="gone", gone=float(first), note="挂单列表里没有了（成交、被撤或到期）")
+                        for k in GONE_AFRESH:   # an earlier episode's reads (audit 96203d7: its read_tries made the
+                            o.pop(k, None)      # first failed read of this one wait the 120 s cap)
+                        o.update(state="gone", gone=float(first), off_list=True, note="挂单列表里没有了（成交、被撤或到期）")
                     changed[q["key"]] = q
         self.unmanaged = [r for r in rows if r.id not in self.by_id and r.id not in self.by_hash]
         self.snapshot_at = self.now()
@@ -2594,8 +2726,14 @@ class Engine:
             self.problem(f"{name}有 {mk.fmt(held - confirmed)} 份成交在链上失败了（FAILED，没拿到份额）：已从成交里去掉，"
                          f"按 {mk.fmt(confirmed)} 份算", key="fills-fixed")
         if o.get("unverified") and o.get("id"):   # its id known (or its hash found as one): the trades are its whole story
-            o["unverified"] = False
-            o["verified"] = f"结算时按成交记录核实：{mk.fmt(dnum(o.get('filled')))} 份"
+            if abs(dnum(o.get("filled")) - confirmed) <= FILLS_TOLERANCE:
+                o["unverified"] = False
+                o["verified"] = f"结算时按成交记录核实：{mk.fmt(dnum(o.get('filled')))} 份"
+            elif not o.get("gap_said"):   # more recorded than the trades show, no failed trade to explain it: still
+                o["gap_said"] = True      # not verified (audit 96203d7: it was marked verified all the same)
+                o["note"] = (o.get("note") or "") + f"；结算时成交记录里只有 {mk.fmt(confirmed)} 份，和记的对不上"
+                self.problem(f"{name}记的成交是 {mk.fmt(dnum(o.get('filled')))} 份，成交记录里只有 {mk.fmt(confirmed)} 份，"
+                             "差额说不清：按记的算，请到 Polymarket 核对", key="unverified")
 
 
     async def settle_pass(self) -> None:
@@ -2603,6 +2741,7 @@ class Engine:
         results: dict[str, str | None] = {}
         prices: dict[str, str] = {}
         logs: dict[str, Any] = {}
+        told: dict[str, list[tuple[dict, dict]]] = {}
         for q in self.open_quotes():
             if q["phase"] != "closed":
                 continue
@@ -2656,8 +2795,14 @@ class Engine:
                 continue
             if win == mk.SPLIT:
                 self.problem(f"{mk.window_name(q['coin'], q['start'])} 按 50/50 结算（没有输赢），两边每份都按 50¢ 算", key="split")
+            told.setdefault(slug, []).append((q, filled))
+        for done in told.values():
+            q, win = done[0][0], done[0][0]["result"]
+            up = sum((f.get("up", D(0)) for _, f in done), D(0))
+            down = sum((f.get("down", D(0)) for _, f in done), D(0))
+            levels = f"{len(done)} 档" if len(done) > 1 else ""
             self.notify(f"结算 {mk.window_name(q['coin'], q['start'])}：结果{mk.RESULT_CN[win]}，"
-                        f"成交 涨 {mk.fmt(filled['up'])} / 跌 {mk.fmt(filled['down'])}，盈亏 {q['pnl']:+.2f} 美元")
+                        f"{levels}成交 涨 {mk.fmt(up)} / 跌 {mk.fmt(down)}，盈亏 {sum(p['pnl'] for p, _ in done):+.2f} 美元")
 
     def redeem_again(self) -> int:
         """At start: a claim given up on (six failures), or left for the website for want of a Relayer key, is tried
@@ -2685,8 +2830,13 @@ class Engine:
                 continue
             self.redeem_at = now
             same = [p for p in self.quotes_of(q["slug"]) if p.get("redeem") in ("pending", "retry")]
+            # a V2 market's claims by its positions (audit 96203d7), the paying ones: the winning side's (both on a 50/50
+            # market); the losing side's would be a transaction of its own that pays nothing
+            positions = sorted({str(o.get("asset") or "") for p in same for side, o in p["orders"].items()
+                                if o.get("asset") and (p.get("result") is None or mk.paid(p.get("result"), side) > 0)}) \
+                if str(q.get("version") or "").lower() == "v2" else None
             try:
-                tx = await self.x.redeem(q["condition_id"])
+                tx = await self.x.redeem(q["condition_id"], positions=positions)
             except Exception as error:
                 tries = int(q.get("redeem_tries") or 0) + 1
                 for p in same:
@@ -2716,6 +2866,8 @@ class Engine:
             return "设置不同（到期时间）"
         if q["start"] > self.now() + ms.ahead_s:
             return "设置不同（超出提前范围）"
+        if level and ms.deep_ahead_s and q["start"] > self.now() + ms.deep_ahead_s:   # (audit 96203d7: lowering it left
+            return "设置不同（深档超出范围）"                                          # the deep levels resting)
         if not ms.quotes_weekend(q["coin"]) and mk.on_weekend(q["start"]):
             return "设置不同（周末不挂）"
         return ""
@@ -2803,8 +2955,10 @@ class Engine:
         of the trading code (what changed). The review's 上次更新起 starts at the first one; the page lists the others to
         start from instead."""
         labels = {k: label for k, label, _ in config.CONTROL_KEYS}
-        points = [{"at": float(e["at"]), "kind": "版本更新", "text": str(e.get("note") or "")} for e in self.version_log]
-        for e in self.settings_log:
+        # copies (made at once, under the interpreter's lock): read from an export's thread while the event loop logs a
+        # change, the deque itself raised "mutated during iteration" (audit 96203d7)
+        points = [{"at": float(e["at"]), "kind": "版本更新", "text": str(e.get("note") or "")} for e in tuple(self.version_log)]
+        for e in tuple(self.settings_log):
             if e.get("changes"):
                 names = "、".join(dict.fromkeys(labels.get(c[0], c[0]) for c in e["changes"]))
                 points.append({"at": float(e["at"]), "kind": "改参数", "text": f"{e.get('via') or ''}：{names}".lstrip("：")})
@@ -2831,14 +2985,18 @@ class Engine:
         changed = 0
         self.hedges_kept = 0
         self.withdrawn = {"requote": set(), "dropped": set(), "reasons": collections.Counter()}
+        closed = []
         for q in self.open_quotes():
             if q["phase"] == "active" and (why := self.settings_withdraw(q)):
-                self.close(q, why, free=True)
+                self.close(q, why, free=True, save=False)
+                closed.append(q)
                 changed += 1
                 gone = NOT_REQUOTED.get(why)   # said by the window, quoted again or not (the count is of levels)
                 self.withdrawn["dropped" if gone else "requote"].add(q["slug"])
                 if gone:
                     self.withdrawn["reasons"][gone] += 1
+        if closed:
+            self.save(*closed)
         self.full_scan_at = self.sweep_at = 0.0  # new coins, a wider range: looked for at the next poll
         self.version += 1
         return changed
@@ -2865,7 +3023,7 @@ class Engine:
     async def _emergency(self) -> str:
         n = self.pause("网页上点了 🛑 紧急停止")
         extra = ""
-        if self.s.key_exclusive:
+        if self.s.key_exclusive and not self.blocked:   # blocked: the key is another account's (audit 96203d7)
             try:
                 r = await self.x.cancel_all()
                 self.mark_cancelled(r)
@@ -2994,6 +3152,9 @@ class Engine:
                 break
             pause = max(WITHDRAW_PAUSE_S, min(self.cancel_wait_until - self.now(), 10.0))
             await asyncio.sleep(max(0.0, min(pause, end - time.monotonic())))
+        reader = self.ghost_reader   # the answered ghosts' reads under way: what they bought is in the ledger before a
+        if reader is not None and not reader.done():   # switch to paper (the live ledger is not read then) or the exit
+            await asyncio.wait({reader}, timeout=max(0.0, end - time.monotonic()))   # (audit 96203d7)
         return self.may_rest()
 
     def stray_done(self, order_id: str) -> None:
@@ -3051,11 +3212,13 @@ class Engine:
         for t in loops:
             t.cancel()
         await asyncio.gather(*loops, return_exceptions=True)
-        await self.let_placements_finish(PLACING_DRAIN_S)
-        self.drop_unsent("程序退出")   # signed and not sent: not sent now (audit 12-07: the sender went on after the
-        stop = getattr(self.x, "stop_sending", None)   # workers, and could send them after the exit's cancels)
+        # signed and not sent: not sent now, before the requests in flight are waited for (audit 12-07: the sender went
+        # on after the workers; audit 96203d7: the queue was sent while the exit waited for the requests in flight)
+        self.drop_unsent("程序退出")
+        stop = getattr(self.x, "stop_sending", None)
         if callable(stop):
             stop()
+        await self.let_placements_finish(PLACING_DRAIN_S)
         for t in workers:
             t.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
@@ -3172,7 +3335,6 @@ class Engine:
                     self.clock_at = self.now()
                     await self.sync_clock()
                 await self.settle_pass()
-                await self.redeem_pass()
                 await self.claims_pass()
                 if self.now() - archive_at > 3600:
                     archive_at = self.now()
@@ -3189,6 +3351,17 @@ class Engine:
                 self.problem(f"结算循环出错：{error}", key="settle-loop")
             await self.sleep(10)
 
+    async def redeem_loop(self) -> None:
+        """The claims of wins, in a loop of their own: one waits up to three minutes for its transaction, and the
+        settlement, the day's loss stop and the clock check are not held up meanwhile (audit 96203d7)."""
+        while not self.stop.is_set():
+            try:
+                await self.redeem_pass()
+            except Exception as error:
+                LOG.exception("领取循环出错")
+                self.problem(f"领取循环出错：{error}", key="redeem-loop")
+            await self.sleep(10)
+
     def rebuild_index(self) -> None:
         self.by_slug.clear()
         self.by_id.clear()
@@ -3199,22 +3372,45 @@ class Engine:
 
     async def sync_clock(self) -> None:
         """This machine's clock against the CLOB's: at the start, every hour, and at once after an order expired before
-        its cancel time (audit 11-27: checked at the start only). More than a second apart, the CLOB's time is used; a
-        reading hours off is not believed."""
-        try:
-            server = await self.pub.server_time()
-        except Exception:
-            server = None
-        if not server:
+        its cancel time (audit 11-27: checked at the start only). Each reading of the CLOB's /time (whole seconds) says
+        the difference lies in [answer - after, answer + 1 - before] (`before`, `after`: this clock around the request,
+        the CLOB having read its time somewhere in between); readings at other points of the second narrow it down, to
+        CLOCK_NARROW_S or CLOCK_READINGS of them. The difference in use is kept when it lies in that range, else the
+        middle of the range is used. Audit 96203d7: read after the answer, its second taken as exact and a second's
+        difference let pass, the clock could be up to two seconds behind, more than a 1 s gap between the cancel and
+        the expiry; one reading's second left up to a second. A reading hours off is not believed."""
+        lo, hi, n, last = float("-inf"), float("inf"), 0, None
+        for i in range(CLOCK_READINGS):
+            if i:
+                await self.sleep(CLOCK_SPACING_S)
+                if self.stop.is_set() or self.clock() == last:   # stopping; or no time passed: nothing new to read
+                    break
+            t0 = last = self.clock()
+            try:
+                server = await self.pub.server_time()
+            except Exception:
+                server = None
+            t1 = self.clock()
+            if not server:
+                break
+            n += 1
+            server = float(server)
+            lo = max(lo, server - t1)
+            hi = min(hi, server + (1.0 if server.is_integer() else 0.0) - t0)
+            if hi - lo <= CLOCK_NARROW_S:
+                break
+        if not n:
             return
-        skew = server - self.clock()
+        if lo > hi:   # readings that disagree (a clock stepped meanwhile): this check is passed over
+            LOG.warning("交易所时间的几次读数对不上（%.2f > %.2f），这次不校对", lo, hi)
+            return
+        skew = self.skew if lo <= self.skew <= hi else (lo + hi) / 2
         if abs(skew) > CLOCK_BELIEVED_S:
             self.problem(f"交易所报的时间和本机差 {skew:+.0f} 秒，不像真的，没有采用", key="clock-odd")
             return
-        new = skew if abs(skew) > 1.0 else 0.0
-        if abs(new - self.skew) > 1.0:
+        if abs(skew - self.skew) > 1.0:
             self.problem(f"本机时钟和 Polymarket 差 {skew:+.1f} 秒，按交易所时间算", key="clock")
-        self.skew = new
+        self.skew = skew
 
     def check_identity(self) -> str:
         """The ledger is bound to the account its orders belong to (the wallet and the signer, whose API key alone can
@@ -3264,6 +3460,17 @@ class Engine:
             self.save(*everything, strict=True)
             self.ledger.put("ghosts", "{}")   # the other account's sends: not cancelled nor restored as this one's
             self.ghosts = {}                  # (audit 12-07)
+            if self.balance_log:
+                # the other account's daily balances: kept aside (for an audit), not this one's: its first day is
+                # recorded, and its next not compared with the other's total (audit 96203d7)
+                try:
+                    aside = json.loads(self.ledger.get("balance_log_other") or "[]")
+                except ValueError:
+                    aside = []
+                aside = (aside if isinstance(aside, list) else []) + self.balance_log
+                self.ledger.put("balance_log_other", json.dumps(aside[-BALANCE_LOG_KEPT:], ensure_ascii=False, separators=(",", ":")))
+                self.ledger.put("balance_log", "[]")
+                self.balance_log = []
             self.ledger.put("identity", self.x.identity())
         except (sqlite3.Error, OSError) as error:
             self.write_failed(error)
@@ -3303,6 +3510,7 @@ class Engine:
                  asyncio.create_task(self.reconcile_loop(), name="reconcile"),
                  asyncio.create_task(self.account_loop(), name="account"),
                  asyncio.create_task(self.settle_loop(), name="settle"),
+                 asyncio.create_task(self.redeem_loop(), name="redeem"),
                  asyncio.create_task(self.stuck_loop(), name="stuck")]
         tasks += [asyncio.create_task(self.worker(), name=f"worker{i}") for i in range(self.s.workers)]
         self.notify(f"预挂机器人启动：{self.s.mode()}，{len(self.s.coins)} 个市场，接管 {kept} 场" + (f"，{changed} 场设置不同将重报" if changed else ""))
@@ -3464,7 +3672,10 @@ class Engine:
         its orders: the loops change them in place). Returned: read(lo, hi, newest_first=False), the records of the
         windows starting from lo to hi in start order, the archived ones read from the database a batch at a time
         (11-21: a 60-day archive read whole took 0.7 GB and 3 s on the event loop; it is never held now)."""
-        working = sorted(({**q, "orders": {side: dict(o) for side, o in (q.get("orders") or {}).items()}}
+        # the fill lists copied too: note_fill adds to them in place (audit 96203d7: a review read a side's fills and
+        # its filled count at two moments)
+        working = sorted(({**q, "orders": {side: {**o, **{k: list(o[k]) for k in ("seen", "fills_at") if isinstance(o.get(k), list)}}
+                                           for side, o in (q.get("orders") or {}).items()}}
                           for q in self.ledger.rows.values()), key=lambda q: q["start"])
         keys = {q["key"] for q in working}
         starts = [q["start"] for q in working]
@@ -3489,7 +3700,9 @@ class Engine:
                 if o["state"] == "unknown":
                     out.append({"what": "状态不明的单", "window": mk.window_name(q["coin"], q["start"]), "side": mk.SIDES_CN[side],
                                 "since": mk.span(now - float(o.get("sent") or now)), "note": o.get("note") or o.get("error") or ""})
-            if q["phase"] == "closing" and now > q["start"] - self.ms(q["coin"]).cancel_s + 60 and now < q["start"]:
+            ms = self.ms(q["coin"])
+            if q["phase"] == "closing" and now > q["start"] - ms.cancel_s + min(60, CANCEL_LATE_WARN_S, max(0.5, (ms.cancel_s - ms.expiry_s) / 2)) \
+                    and now < q["start"] - ms.expiry_s and any(o["state"] in MAY_REST for o in q["orders"].values()):
                 out.append({"what": "撤单还没确认", "window": mk.window_name(q["coin"], q["start"]), "side": "",
                             "since": mk.span(now - float(q.get("closing_at") or now)), "note": q.get("reason") or ""})
         return out[:30]
@@ -3586,7 +3799,8 @@ class Engine:
         lates = sorted(self.cancel_lates)
         stuck = [now - float(q["cancel_due"]) for q in self.open_quotes()
                  if q["phase"] == "closing" and q.get("reason") == "到点撤单" and q.get("cancel_due") is not None
-                 and now - float(q["cancel_due"]) >= CANCEL_LATE_WARN_S and now < float(q["expiration"]) - GTD_THRESHOLD_S
+                 and now - float(q["cancel_due"]) >= min(CANCEL_LATE_WARN_S, max(0.5, (float(q["expiration"]) - GTD_THRESHOLD_S - float(q["cancel_due"])) / 2))
+                 and now < float(q["expiration"]) - GTD_THRESHOLD_S
                  for o in q["orders"].values() if o["state"] == "open" or (o["state"] in UNSURE and o.get("hash"))]
         expiries = {self.ms(k).expiry_s for k in self.s.coins} or {self.s.expiry_s}
         return {"n": len(lates), "median": round(lates[len(lates) // 2], 2) if lates else None,
@@ -3608,6 +3822,11 @@ class Engine:
         when they share one, None when they differ (no single setting to compare with, or to change)."""
         times = {self.ms(k).cancel_s for k in (keys or self.s.coins)}
         return times.pop() if len(times) == 1 else (self.s.cancel_s if not times else None)
+
+    def cancel_times(self) -> dict[str, int]:
+        """Each market's cancel time by its name (BTC, BTC 15分钟; "": any market without settings of its own, the
+        global one): the review replays each market against its own (journal.Replay.by_market; audit 96203d7)."""
+        return {**{mk.name_of(k): s.cancel_s for k, s in self.s.per_market.items()}, "": self.s.cancel_s}
 
     def own_text(self, key: str) -> str:
         """A market's own strategy, as the operator reads it (what differs from the global settings shown above)."""

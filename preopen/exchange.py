@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from decimal import ROUND_UP, Decimal as D
 from typing import Any, Callable, Protocol
 
+from .config import GTD_MIN_AHEAD_S
 from .redact import register
 
 LOG = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ TIER_LIMITS = {"standard": (40, 60), "copper": (60, 90), "bronze": (80, 120), "s
 RATE_MARGIN = 0.9         # the local order bucket never above this share of the tier's rate (nor its burst less 5)
 MIN_ORDER_RATE = 5.0      # a 429 halves the local order rate down to this...
 RATE_RECOVER_S = 30       # ...and every this long without one it grows half again, back to the cap
+LATE_MARGIN_S = 5          # an order is not sent this close to the CLOB's minimum time before its expiry (GTD_MIN_AHEAD_S)
 CANCEL_CHUNK = 200              # DELETE /orders takes up to 1000 ids; a chunk is also kept within the local cancel bucket's burst
 # The CLOB's refusal messages (docs: resources/error-codes, "Order Processing Errors"). They come per order in a 200, or
 # for the whole request as a 400 (`not enough balance / allowance` among them): the words decide the code, not the status.
@@ -242,7 +244,7 @@ class Exchange(Protocol):
     def failed_fills(self, condition_id: str) -> dict[str, D]: ...     # order id -> shares of the trades the chain failed,
                                                                         # as the last trade_log of the market saw them
     async def balance(self) -> D: ...
-    async def redeem(self, condition_id: str) -> str: ...
+    async def redeem(self, condition_id: str, positions: list[str] | None = None) -> str: ...
     def redeem_problem(self) -> str: ...                                  # why winnings cannot be claimed from here ("")
     async def claimable(self) -> dict[str, D] | None: ...                 # condition id -> what the account can claim there
                                                                         # (None: nothing to tell, on paper)
@@ -433,6 +435,12 @@ class LiveExchange:
     def __init__(self, settings: Any, *, order_bucket: Bucket | None = None, cancel_bucket: Bucket | None = None):
         self.settings = settings
         self.client: Any = None
+        # the trading clock (the engine's, set to the CLOB's time): an order whose expiry came too near while it waited
+        # is not sent by it (_post). None: not checked (the adapter on its own, as in a one-off check)
+        self.now: Callable[[], float] | None = None
+        # the engine's answer, right before each POST, whether an order's record is still quoted (by its ref): one
+        # withdrawn while its orders waited (by hand, new settings, the risk limits, its cancel time) is not sent
+        self.wanted: Callable[[str], bool] | None = None
         self.wallet = ""
         self.wallet_type = ""
         self.v2_allowance: D | None = None   # what ExchangeV3 may spend (None: the CLOB does not say), read with the balance
@@ -614,6 +622,12 @@ class LiveExchange:
                 out[spec.ref] = Placed(spec.ref, "not_sent", code="sign_failed", message=str(error) or type(error).__name__)
                 continue
             signed.append((spec, order, order_hash(order, neg_risk=spec.neg_risk)))
+        lone = {s.ref.rpartition("/")[0] for s in specs if s.ref in out}   # a record with a side not signed: its other
+        if lone:                                                             # side is not sent alone (audit 96203d7)
+            for spec, _, _ in [item for item in signed if item[0].ref.rpartition("/")[0] in lone]:
+                out[spec.ref] = Placed(spec.ref, "not_sent", code="pair_unsigned", message="同一档的另一边没签上名，这一边也不发",
+                                       sent=False)
+            signed = [item for item in signed if item[0].ref.rpartition("/")[0] not in lone]
         if signed and (self._stopped or epoch != self._epoch):   # a pause, a stop or a switch while signing: not sent
             for spec, _, _ in signed:
                 out[spec.ref] = Placed(spec.ref, "not_sent", code="stopped", message="签名时已暂停或停止，没发", sent=False)
@@ -747,6 +761,29 @@ class LiveExchange:
                     out[spec.ref] = Placed(spec.ref, "not_sent", code="stopped", message=stopped.message, hash=h, salt=int(o.salt),
                                            sent=False)
                 continue
+            # a record withdrawn while its orders waited is not sent for (audit 96203d7: they reached the book at the
+            # old price, past the risk limits or the cancel time, and rested until the next cancel pass). A record's two
+            # sides are never in different requests (batches): they are kept back together
+            withdrawn = [(spec, o, h) for spec, o, h in batch if self.wanted is not None and not self.wanted(spec.ref)]
+            if withdrawn:
+                for spec, o, h in withdrawn:
+                    out[spec.ref] = Placed(spec.ref, "not_sent", code="withdrawn", message="等发的时候这一档已撤回，没发",
+                                           hash=h, salt=int(o.salt), sent=False)
+                batch = [item for item in batch if item not in withdrawn]
+                if not batch:
+                    continue
+            # an order whose expiry came too near while it waited (a long queue, a slow bucket) is not sent: the CLOB
+            # would refuse it (invalid expiration), a refusal of the whole account's (audit 96203d7)
+            now = self.now() if self.now is not None else None
+            late = [(spec, o, h) for spec, o, h in batch
+                    if now is not None and int(spec.expiration) - now < GTD_MIN_AHEAD_S + LATE_MARGIN_S]
+            if late:
+                for spec, o, h in late:
+                    out[spec.ref] = Placed(spec.ref, "not_sent", code="too_late", message="等发的时候离订单到期太近，没发",
+                                           hash=h, salt=int(o.salt), sent=False)
+                batch = [item for item in batch if item not in late]
+                if not batch:
+                    continue
             self.sent.append([time.monotonic(), len(batch), True])
             try:
                 responses = await self.client.post_orders([o for _, o, _ in batch])
@@ -770,7 +807,7 @@ class LiveExchange:
                 code = refusal_code(str(error), f"http_{error.status}")
                 if code == "timed_out":  # 500 "order timed out": rejected before reaching the book, safe to send again
                     self._timeouts += 1
-                    wait = min(TIMED_OUT_MAX_S, TIMED_OUT_WAIT_S * 2 ** (self._timeouts - 1))
+                    wait = min(TIMED_OUT_MAX_S, TIMED_OUT_WAIT_S * 2 ** min(self._timeouts - 1, 8))
                     stopped = Placed("", "not_sent", code=code, message=f"下单超时被拒（{error.status}，连续第 {self._timeouts} 次）：{error}",
                                      wait=wait)
                     for spec, o, h in batch:
@@ -824,7 +861,7 @@ class LiveExchange:
                                            batch=len(batch))
             if timed_out:
                 self._timeouts += 1
-                wait = min(TIMED_OUT_MAX_S, TIMED_OUT_WAIT_S * 2 ** (self._timeouts - 1))
+                wait = min(TIMED_OUT_MAX_S, TIMED_OUT_WAIT_S * 2 ** min(self._timeouts - 1, 8))
                 for r in timed_out:
                     r.wait = wait
                     r.message = f"下单超时被拒（连续第 {self._timeouts} 次）：{r.message}"
@@ -960,12 +997,13 @@ class LiveExchange:
         the exchange's side of an audit, to match against the ledger's records by order id."""
         kw = {k: str(int(v)) for k, v in (("after", after), ("before", before)) if v is not None and math.isfinite(v)}
         items: list[Any] = []
+        from polymarket import RequestRejectedError
         try:
             async for page in self.client.list_account_trades(**kw):
                 items.extend(page.items)
-        except Exception:
-            if not kw:
-                raise
+        except RequestRejectedError as error:
+            if not kw or not 400 <= int(getattr(error, "status", 0) or 0) < 500 or getattr(error, "status", 0) == 429:
+                raise   # a failure, not the bounds refused: said, not answered with the whole history (audit 96203d7)
             items = []   # the bounds refused: everything, bounded here
             async for page in self.client.list_account_trades():
                 items.extend(page.items)
@@ -1052,18 +1090,24 @@ class LiveExchange:
                     out[cond] = out.get(cond, D(0)) + value
         return out
 
-    async def redeem(self, condition_id: str) -> str:
+    async def redeem(self, condition_id: str, positions: list[str] | None = None) -> str:
+        """A resolved market's winnings claimed. A Polymarket Protocol V2 market by its positions (its outcome ids), one
+        claim each held: by its condition the SDK looks the market up among the CTF (v1) markets only, finds none, and
+        every V2 claim failed (audit 96203d7, polymarket-client 0.18.0)."""
         if why := self.redeem_problem():
             raise RuntimeError(why)
         from polymarket import UserInputError
-        try:
-            handle = await self.client.redeem_positions(condition_id=condition_id)
-        except UserInputError as error:  # a V2 market whose positions hold nothing: redeemed already (the auto-redeem)
-            if "no balance to redeem" in str(error):
-                return "已领取（账户里这一场已经没有持仓）"
-            raise
-        result = await asyncio.wait_for(handle.wait(), timeout=180)
-        return str(getattr(result, "transaction_hash", "") or getattr(result, "state", "") or "ok")
+        done: list[str] = []
+        for kw in ([{"position_id": p} for p in positions] if positions else [{"condition_id": condition_id}]):
+            try:
+                handle = await self.client.redeem_positions(**kw)
+            except UserInputError as error:  # nothing held there: claimed already (the auto-redeem), or the losing side
+                if "no balance to redeem" in str(error):
+                    continue
+                raise
+            result = await asyncio.wait_for(handle.wait(), timeout=180)
+            done.append(str(getattr(result, "transaction_hash", "") or getattr(result, "state", "") or "ok"))
+        return "；".join(done) or "已领取（账户里这一场已经没有持仓）"
 
 
 class PaperExchange:
@@ -1199,7 +1243,7 @@ class PaperExchange:
             raise self.fail_balance
         return self.cash
 
-    async def redeem(self, condition_id: str) -> str:
+    async def redeem(self, condition_id: str, positions: list[str] | None = None) -> str:
         return "paper"
 
     def market_open(self, market: str) -> D:

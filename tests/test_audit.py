@@ -237,7 +237,8 @@ class ExchangeAnswersTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_clock_is_checked_again_and_odd_readings_are_not_believed(self):
         e, clock, pub, x = make_engine()
-        for server, skew in ((clock.t + 5, 5.0), (clock.t + 0.4, 0.0), (clock.t + 9 * 3600, 0.0)):
+        # whole seconds: the CLOB's time somewhere in that second (the middle taken); a fraction: exact (96203d7)
+        for server, skew in ((clock.t + 5, 5.5), (clock.t + 0.4, 0.4), (clock.t + 9 * 3600, 0.4)):
             async def server_time(value=server):
                 return value
             pub.server_time = server_time

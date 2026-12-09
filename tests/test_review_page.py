@@ -45,11 +45,12 @@ class SummaryTest(unittest.TestCase):
         j = journal.journal(picked_off(), NOW, 60)
         self.assertEqual([x["key"] for x in j["summary"]], ["day", "model", "cancel", "price", "take"])   # one market: no 币种 line
         s = lines(j)
-        self.assertEqual((s["day"]["tone"], s["day"]["head"]), ("bad", "亏了 $162.80"))
-        self.assertEqual(s["day"]["text"], "收益率 -35.2%，52 场有成交，成交率 100.0%")
+        self.assertEqual((s["day"]["tone"], s["day"]["head"]), ("bad", "亏了 $512.40"))
+        self.assertEqual(s["day"]["text"], "收益率 -50.6%，76 场有成交，成交率 100.0%")
         self.assertEqual((s["model"]["tone"], s["model"]["head"]), ("bad", "被知道方向的人吃单"))
-        self.assertIn("实际比模型少 $200.00（-2.2σ）", s["model"]["text"])
-        self.assertEqual((s["price"]["head"], s["price"]["text"]), ("47¢ 在亏", "47¢ 亏 $97.20（赢 34.2%，保本要 47%）"))
+        self.assertIn("实际比模型少 $600.00（-3.9σ）", s["model"]["text"])
+        self.assertEqual((s["price"]["head"], s["price"]["text"]),
+                         ("47¢、44¢ 在亏", "47¢ 亏 $315.60（赢 25.7%，保本要 47%）；44¢ 亏 $196.80（赢 16.7%，保本要 44%）"))
         self.assertEqual((s["take"]["tone"], s["take"]["head"]), ("bad", "大单在针对：被吃得多的亏得多"))
         self.assertIn("30 份以内每份 +3.0¢，30 份以上每份 -29.1¢", s["take"]["text"])
         self.assertEqual(j["summary"], journal.summary(j))                  # the review carries it: the same on any device
@@ -154,8 +155,8 @@ class TakesTest(unittest.TestCase):
         def read(records):
             return journal.takes_read(journal.journal(records, NOW, 60)["by_take"])
         even = [rec("btc", T0 + 300 * i, 0, "up" if i % 2 else "down", {"up": [(100, 10)]}) for i in range(30)]
-        same = even + [rec("btc", T0 + 300 * (40 + i), 0, "up" if i % 2 else "down", {"up": [(100, 50)]}, shares=50) for i in range(10)]
-        more = even + [rec("btc", T0 + 300 * (40 + i), 0, "up" if i % 5 else "down", {"up": [(100, 50)]}, shares=50) for i in range(10)]
+        same = even + [rec("btc", T0 + 300 * (40 + i), 0, "up" if i % 2 else "down", {"up": [(100, 50)]}, shares=50) for i in range(30)]
+        more = even + [rec("btc", T0 + 300 * (40 + i), 0, "up" if i % 5 else "down", {"up": [(100, 50)]}, shares=50) for i in range(30)]
         bad = read(picked_off())
         self.assertEqual((bad["tone"], bad["small"], round(bad["big"], 1)), ("bad", 3.0, -29.1))
         self.assertEqual((read(same)["tone"], read(more)["tone"], read(even[:5])["tone"]), ("", "good", "thin"))

@@ -262,22 +262,33 @@ def level_problem(listing: Listing, price: D, shares: D) -> str:
     return ""
 
 
+def resolved(m: dict) -> bool:
+    """A closed market whose result is final: where Gamma gives a resolution status (umaResolutionStatus on a CTF
+    market, resolutionStatus on a V2 one) it says "resolved" ("proposed", "active" while it is not). Closed at the end
+    of its window, a market shows its last trades' prices until it is resolved (audit 96203d7: a last trade at 0.50 /
+    0.50 could have been settled 50/50)."""
+    if not m.get("closed"):
+        return False
+    return all(str(m.get(k)).strip().lower() == "resolved" for k in ("umaResolutionStatus", "resolutionStatus") if m.get(k))
+
+
 def split(m: dict) -> bool:
     """A resolved market that paid each side half (outcomePrices 0.5 / 0.5): resolved 50/50, no winner. 11-27 audit:
     such a market was never settled, its fills counted as unsettled risk for good."""
-    if not m.get("closed"):
+    if not resolved(m):
         return False
     prices = json_list(m.get("outcomePrices")) or []
     return len(prices) == 2 and all(dec(x) == D("0.5") for x in prices)
 
 
 def winner(m: dict) -> str | None:
-    """The winning side of a resolved market from its Gamma record ('up' / 'down'), None while unresolved."""
-    if not m.get("closed"):
+    """The winning side of a resolved market from its Gamma record ('up' / 'down'), None while unresolved: one side at
+    1 and the other at 0 (audit 96203d7: one at 1 was enough)."""
+    if not resolved(m):
         return None
     outcomes = json_list(m.get("outcomes")) or []
     prices = json_list(m.get("outcomePrices")) or []
-    if len(outcomes) != 2 or len(prices) != 2:
+    if len(outcomes) != 2 or len(prices) != 2 or sorted(dec(p) for p in prices) != [0, 1]:
         return None
     for outcome, price in zip(outcomes, prices):
         if dec(price) == 1:

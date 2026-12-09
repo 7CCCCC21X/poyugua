@@ -91,8 +91,9 @@ class Pages:
 
     def __call__(self, **kw):
         self.asked.append(kw)
-        if self.fail and kw:
-            raise RuntimeError("400 bad after")
+        if self.fail and kw:   # the bounds refused (a 400): the whole history read instead, bounded here
+            from polymarket import RequestRejectedError
+            raise RequestRejectedError("bad after", status=400)
         items = self.items
 
         async def gen():

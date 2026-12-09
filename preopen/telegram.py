@@ -72,6 +72,14 @@ def mime_of(name: str) -> str:
     return next((t for ext, t in MIME.items() if name.lower().endswith(ext)), "application/octet-stream")
 
 
+class RetryAfter(RuntimeError):
+    """Telegram's 429: try again after `seconds` (parameters.retry_after)."""
+
+    def __init__(self, text: str, seconds: float):
+        super().__init__(text)
+        self.seconds = seconds
+
+
 @dataclass
 class Reply:
     text: str
@@ -134,7 +142,7 @@ class Telegram:
                                  files={"document": (name, data, mime_of(name))}, timeout=120)
         result = r.json()
         if not result.get("ok"):
-            raise RuntimeError(f"Telegram sendDocument: {result.get('description')}")
+            self.refused("sendDocument", result)
 
     def scrub(self, error: Any) -> str:
         """An error's words without the bot token (it is in every request's URL, which an error may quote)."""
@@ -148,8 +156,17 @@ class Telegram:
         r = await self.http.post(f"{API}/bot{self.token}/{method}", json=payload)
         data = r.json()
         if not data.get("ok"):
-            raise RuntimeError(f"Telegram {method}: {data.get('description')}")
+            self.refused(method, data)
         return data.get("result")
+
+    @staticmethod
+    def refused(method: str, data: dict) -> None:
+        """Telegram's refusal raised: its flood control (429 with parameters.retry_after) as RetryAfter, so the sender
+        waits what it says; a file's too (audit 96203d7: sendDocument's 429 was retried after 3 s, 6 s, then dropped)."""
+        wait = (data.get("parameters") or {}).get("retry_after")
+        if data.get("error_code") == 429 and wait:
+            raise RetryAfter(f"Telegram {method}: {data.get('description')}", float(wait))
+        raise RuntimeError(f"Telegram {method}: {data.get('description')}")
 
     def chat(self) -> int | str:
         return int(self.chat_id) if self.chat_id.lstrip("-").isdigit() else self.chat_id
@@ -170,16 +187,28 @@ class Telegram:
             payload: dict[str, Any] = {"chat_id": self.chat(), "text": text, "disable_web_page_preview": True}
             if markup:
                 payload["reply_markup"] = markup
-            for attempt in range(3):
+            attempt, waits, sent = 0, 0, False
+            while attempt < 3:
                 try:
                     if document is not None:
                         await self._send_document(document[0], document[1], text)
                     else:
                         await self._post("sendMessage", **payload)
+                    sent = True
                     break
+                except RetryAfter as error:   # flood control: wait what it says (a few times at most)
+                    waits += 1
+                    if waits > 5:
+                        break
+                    await asyncio.sleep(min(error.seconds, 120.0) + 0.5)
                 except Exception as error:
-                    LOG.warning("Telegram 发送失败（第 %d 次）：%s", attempt + 1, self.scrub(error))
-                    await asyncio.sleep(3 * (attempt + 1))
+                    attempt += 1
+                    LOG.warning("Telegram 发送失败（第 %d 次）：%s", attempt, self.scrub(error))
+                    if attempt < 3:
+                        await asyncio.sleep(3 * attempt)
+            if not sent:   # said where it can be read (audit 96203d7: one dropped after the flood waits went unsaid)
+                LOG.warning("Telegram 没发出去，丢弃%s：%s", f"文件 {document[0]}" if document is not None else "消息",
+                            clip(text, 80))
             await asyncio.sleep(1.0)
 
     def allowed(self, chat: dict | None, user: dict | None) -> bool:
@@ -262,15 +291,22 @@ class Telegram:
                 result = why
             else:
                 task = asyncio.ensure_future(handle("/" + data, []))
-                done, _ = await asyncio.wait({task}, timeout=CALLBACK_WAIT_S)
+                try:
+                    done, _ = await asyncio.wait({task}, timeout=CALLBACK_WAIT_S)
+                except asyncio.CancelledError:   # the reader stopped (the exit): the command stops with it (audit
+                    task.cancel()                # 96203d7: a task of its own, it ran on, a settings button writing the
+                    raise                        # saved settings after the ledger closed)
                 if not done:  # a slow one: the tap answered now, its result after (audit 12-07: answered only when
                     answered = True   # done, a slow one's answer came too late for Telegram and was lost)
                     try:
                         await self._post("answerCallbackQuery", callback_query_id=cb.get("id"), text="处理中…")
+                    except asyncio.CancelledError:
+                        task.cancel()
+                        raise
                     except Exception as error:
                         LOG.warning("Telegram 按钮应答失败：%s", self.scrub(error))
                 try:
-                    reply = await task
+                    reply = await task   # a cancel of this one cancels the task it waits for
                     result = reply.text if isinstance(reply, Reply) else str(reply)
                     if isinstance(reply, Reply):
                         markup, files = reply.markup, reply.files
@@ -278,9 +314,12 @@ class Telegram:
                     LOG.exception("按钮 %s 出错", data)
                     result = f"操作出错：{error}"
         result = redact(result)   # before it is cut: a secret cut in two is not blotted out (audit 12-09)
-        try:
-            if not answered:
+        if not answered:
+            try:
                 await self._post("answerCallbackQuery", callback_query_id=cb.get("id"), text=result[:190])
+            except Exception as error:
+                LOG.warning("Telegram 按钮应答失败：%s", self.scrub(error))
+        try:
             if report:
                 # a button under a report (the review, the export's choice): the report stays, its buttons gone, the
                 # result comes as a message of its own (with its own buttons and files)
@@ -313,32 +352,42 @@ class Telegram:
                 start(waiting.popleft(), True)
             else:
                 busy -= 1
-        while True:
-            try:
-                updates = await self._post("getUpdates", offset=self.offset, timeout=30,
-                                           allowed_updates=["message", "callback_query"])
-            except Exception as error:
-                LOG.warning("Telegram 收消息失败：%s", self.scrub(error))
-                await asyncio.sleep(10)
-                continue
-            for u in updates or []:
-                self.offset = max(self.offset, int(u.get("update_id", 0)) + 1)
-                msg = u.get("message")
-                if not (u.get("callback_query") or msg):
+        try:
+            while True:
+                try:
+                    updates = await self._post("getUpdates", offset=self.offset, timeout=30,
+                                               allowed_updates=["message", "callback_query"])
+                except Exception as error:
+                    LOG.warning("Telegram 收消息失败：%s", self.scrub(error))
+                    await asyncio.sleep(10)
                     continue
-                if msg and not self.allowed(msg.get("chat"), msg.get("from")):
-                    continue   # not the admin's: nothing to do, no turn taken
-                if self.urgent(u):
-                    start(u, False)
-                elif busy < UPDATES_AT_ONCE:
-                    busy += 1
-                    start(u, True)
-                elif len(waiting) < UPDATES_WAITING:
-                    waiting.append(u)
-                else:
-                    task = asyncio.create_task(self.too_busy(u))
-                    running.add(task)
-                    task.add_done_callback(running.discard)
+                for u in updates or []:
+                    try:
+                        self.offset = max(self.offset, int(u.get("update_id", 0)) + 1)
+                        msg, cb = u.get("message"), u.get("callback_query")
+                        if not (cb or msg):
+                            continue
+                        if msg and not self.allowed(msg.get("chat"), msg.get("from")):
+                            continue   # not the admin's: nothing to do, no turn taken
+                        if cb and not self.allowed((cb.get("message") or {}).get("chat"), cb.get("from")):
+                            continue   # a tap that is not the admin's: no turn either
+                        if self.urgent(u):
+                            start(u, False)
+                        elif busy < UPDATES_AT_ONCE:
+                            busy += 1
+                            start(u, True)
+                        elif len(waiting) < UPDATES_WAITING:
+                            waiting.append(u)
+                        else:
+                            task = asyncio.create_task(self.too_busy(u))
+                            running.add(task)
+                            task.add_done_callback(running.discard)
+                    except Exception:
+                        LOG.exception("Telegram 消息读不懂，跳过")
+        finally:   # the reader stopped (the process ends): nothing waiting starts, nothing running goes on
+            waiting.clear()
+            for task in list(running):
+                task.cancel()
 
     async def too_busy(self, u: dict) -> None:
         """An update past UPDATES_WAITING: said busy, not handled."""

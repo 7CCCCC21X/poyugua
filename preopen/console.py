@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import logging
 import time
 from decimal import Decimal as D
@@ -23,6 +24,7 @@ from .config import ConfigError
 
 LOG = logging.getLogger(__name__)
 REVIEW_CACHE_S = 60       # one review (one filter) is worked out at most this often: the page refreshes it every minute
+CHANGES_CACHE_S = 120     # the settings changes' before-and-after (the same for every time filter): worked out this often
 CARDS_CACHE_S = 600       # the cards' days before today: worked out again after this, a new day or a grown archive
 MARKETS_CACHE_S = 600     # the markets with records (for the filters): asked of the ledger this often
 SEND_GAP_S = 5.0          # between two files the page has the bot send: a tap each, never a stream of megabytes waiting
@@ -46,11 +48,11 @@ def settings_diff(old: config.Settings, new: config.Settings) -> list[str]:
 
 def crowd_text(old: config.Settings, new: config.Settings) -> str:
     """Said with a change that leaves the deepest levels' cancels a second or more behind the cancel time (many
-    levels in many markets due at one instant; config.cancel_crowd), and later than before it (12-08)."""
+    levels in many markets due within a second; config.cancel_crowd), and later than before it (12-08)."""
     crowd, late = config.cancel_crowd(new)
     if late < 1 or late <= config.cancel_crowd(old)[1]:
         return ""
-    return (f"；注意：整点各市场同时开场时同一时刻要撤 {crowd} 张单，本地撤单限速每秒 {config.fmt_num(D(str(new.cancel_rate)))} 张、"
+    return (f"；注意：整点各市场同时开场时一秒内要撤 {crowd} 张单，本地撤单限速每秒 {config.fmt_num(D(str(new.cancel_rate)))} 张、"
             f"一次最多 {new.cancel_burst} 张：第一档先撤，最深的档约晚 {late:.0f} 秒撤（订单自己的到期时间兜底）。"
             "想撤得更齐：少挂几档，或者调高「本地撤单限速」（Standard 档位每秒 80 张）")
 
@@ -67,6 +69,9 @@ class Console:
         self.send_file_cb = send_file   # a file into the Telegram chat (the review's export, from the page)
         self._sent_at = float("-inf")   # when the page last had a file sent (SEND_GAP_S)
         self._reviews: dict[tuple, tuple[float, Any]] = {}
+        self._flights: dict[tuple, asyncio.Task] = {}   # a review being worked out: the same asked meanwhile waits for it
+        self._writes_done = 0   # settings writes so far: a review begun before one is not kept after it (forget)
+        self._changes: tuple[tuple, float, list] | None = None   # the last change_effects: its key, when, the table
         self._older: tuple[tuple, float, dict] | None = None   # (today, archive size), when, the raw cards before today
         self._markets: tuple[float, list[str]] | None = None   # when, the markets with records
         self._writes = asyncio.Lock()   # the settings writes, one at a time: a mode switch waits ~45 s for its cancels,
@@ -176,26 +181,52 @@ class Console:
                 return journal.card_totals(read(float("-inf"), today), now)
         if self._older is None or self._older[0] != key or time.monotonic() - self._older[1] > CARDS_CACHE_S:
             self._older = (key, time.monotonic(), await asyncio.to_thread(older))
+        # this call's days before today, held here: another call across midnight may put its own in their place while
+        # today's are added up, and they hold this call's today (audit 96203d7: that day counted twice)
+        before = self._older[2]
         fresh = await asyncio.to_thread(journal.card_totals, read(today, float("inf")), now)
-        return journal.add_cards(self._older[2], fresh)
+        return journal.add_cards(before, fresh)
 
-    async def computed(self, key: tuple, work: Callable[[Callable[..., Any]], Any]) -> Any:
+    def forget(self) -> None:
+        """A settings write: the reviews kept are of the settings before it, and so are those being worked out."""
+        self._writes_done += 1
+        self._reviews.clear()
+
+    async def computed(self, key: tuple, work: Callable[[Callable[..., Any]], Any], read: Any = None, keep: bool = True) -> Any:
         """`work(read)` in a thread on the engine's reader (made here, on the event loop: the working records copied),
-        the collector quiet meanwhile; its result kept REVIEW_CACHE_S for the same key. The trading loops never wait
-        for a review, nor does the process hold the archive in memory."""
+        the collector quiet meanwhile; its result kept REVIEW_CACHE_S for the same key (`keep`: a file is not kept,
+        megabytes each). The same asked while it is worked out waits for it (audit 96203d7: a page and a button asked
+        side by side worked out two). One begun before a settings write is not kept after it (forget). The trading
+        loops never wait for a review, nor does the process hold the archive in memory."""
         hit = self._reviews.get(key)
         if hit and time.monotonic() - hit[0] < REVIEW_CACHE_S:
             return hit[1]
-        read = self.engine.review_reader()
+        flight = (key, self._writes_done)
+        task = self._flights.get(flight)
+        if task is None:
+            written = self._writes_done
+            read = read or self.engine.review_reader()
 
-        def run() -> Any:
-            with journal.quiet_gc():
-                return work(read)
-        result = await asyncio.to_thread(run)
-        if len(self._reviews) > 32:
-            self._reviews.clear()
-        self._reviews[key] = (time.monotonic(), result)
-        return result
+            def run() -> Any:
+                with journal.quiet_gc():
+                    return work(read)
+
+            async def make() -> Any:
+                result = await asyncio.to_thread(run)
+                if keep and written == self._writes_done:   # no settings write since it began
+                    if len(self._reviews) > 32:
+                        self._reviews.clear()
+                    self._reviews[key] = (time.monotonic(), result)
+                return result
+
+            def done(t: asyncio.Task) -> None:
+                if self._flights.get(flight) is t:
+                    del self._flights[flight]
+                if not t.cancelled():
+                    t.exception()   # retrieved: a failure is the askers' (each got it), not an unread one
+            task = self._flights[flight] = asyncio.ensure_future(make())
+            task.add_done_callback(done)
+        return await asyncio.shield(task)   # one asker gone (a page closed) leaves it to the others
 
     async def review(self, query: dict[str, str] | None = None) -> dict[str, Any]:
         """The review for the page: the whole ledger's today / 7 days / all, the rest for the windows in the filter
@@ -213,17 +244,23 @@ class Console:
         hit = self._reviews.get(key)
         if hit and time.monotonic() - hit[0] < REVIEW_CACHE_S:
             return hit[1]
-        now, cancel_s = self.engine.now(), self.engine.current_cancel(coins)
+        now, cancel_s, times = self.engine.now(), self.engine.current_cancel(coins), self.engine.cancel_times()
         target = self.cancel_target(coins)
         log = list(self.engine.settings_log)
+        # the settings changes' before-and-after do not depend on the time filter: worked out once for its markets and
+        # days, kept CHANGES_CACHE_S (audit 96203d7: every review read the ledger once more per change, 3 s on 30 days)
+        changes_key = (tuple(coins), day, len(log), float(log[-1]["at"]) if log else 0.0, self._writes_done)
+        kept = self._changes[2] if self._changes and self._changes[0] == changes_key \
+            and time.monotonic() - self._changes[1] < CHANGES_CACHE_S else None
         lo, hi = span or (float("-inf"), float("inf"))
-        cards = await self.cards(self.engine.review_reader())
+        reader = self.engine.review_reader()
+        cards = await self.cards(reader)
         markets = self.known_markets()
 
         def work(read: Callable[..., Any]) -> dict[str, Any]:
             out = journal.journal(read(lo, hi), now, cancel_s, span, coins or None, cards=cards,
-                                  market_limit=journal.MARKETS_SHOWN, market_sort=how, day_type=day)
-            changes = journal.change_effects(read, now, log, coins or None, day_type=day)
+                                  market_limit=journal.MARKETS_SHOWN, market_sort=how, day_type=day, cancel_times=times)
+            changes = kept if kept is not None else journal.change_effects(read, now, log, coins or None, day_type=day)
             changed = {c[0] for entry in changes for c in entry["changes"]}
             names = {k: label for k, label, _ in config.CONTROL_KEYS}
             out.update(span=info, sort=how, market_more=max(0, out["market_count"] - journal.MARKETS_SHOWN), changes=changes,
@@ -232,7 +269,10 @@ class Console:
                        apply_to=target, apply_name=mk.name_of(target) if target else "", markets=markets,
                        telegram=self.send_file_cb is not None)
             return out
-        return await self.computed(key, work)
+        out = await self.computed(key, work, reader)
+        if kept is None and isinstance(out, dict) and "changes" in out:
+            self._changes = (changes_key, time.monotonic(), out["changes"])
+        return out
 
     async def price_detail(self, query: dict[str, str] | None = None) -> dict[str, Any]:
         """One price opened up (the page's 按挂价 row): its quotes that filled, in the filter, the biggest loss first."""
@@ -241,6 +281,8 @@ class Console:
             price = float(str((query or {}).get("price") or ""))
         except ValueError as error:
             return {"error": str(error) or "价格不对"}
+        if not math.isfinite(price):   # nan: an answer of NaN (not JSON), and a cache key never found again (nan != nan)
+            return {"error": "价格不对"}
         coins = self.coins(query)
         day = self.day_type(query)
         now = self.engine.now()
@@ -265,7 +307,7 @@ class Console:
         def work(read: Callable[..., Any]) -> tuple[str, bytes]:
             name, data, _ = export.from_engine(self.engine, span, label, read, coins or None, day_type=day)
             return name, data
-        return await self.computed(("xlsx", label, span, tuple(coins)), work)
+        return await self.computed(("xlsx", label, span, tuple(coins), day), work, keep=False)
 
     async def send_export(self, query: dict[str, str] | None = None) -> str:
         """The review's Excel file for the filter, sent into the Telegram chat (the page's 发到 Telegram: inside
@@ -282,7 +324,8 @@ class Console:
             if self.send_file_cb(name, data, f"📤 网页复盘导出的 {label.replace('_', ' · ')}：第一张「总览」写着每张表看什么") is False:
                 raise ValueError("Telegram 的发件队列满了，过一会儿再点")
         except BaseException:
-            self._sent_at = last   # nothing went: no wait for the next try (a filter put right, a queue with room)
+            if self._sent_at == now:   # nothing went: no wait for the next try (a filter put right, a queue with room);
+                self._sent_at = last   # unless a later send took its time meanwhile (audit 96203d7)
             raise
         return f"已交给机器人，几秒后在 Telegram 聊天里收到：{name}"
 
@@ -290,7 +333,7 @@ class Console:
         """A CSV of the windows in the filter, named after it (the quotes and the fills: all of them, the latest first)."""
         span, label, coins = self.label(query)
         day = self.day_type(query)
-        now, cancel_s = self.engine.now(), self.engine.current_cancel(coins)
+        now, cancel_s, times = self.engine.now(), self.engine.current_cancel(coins), self.engine.cancel_times()
         tag = "".join(ch for ch in label if ch.isalnum() or ch in "-_")
         lo, hi = span or (float("-inf"), float("inf"))
 
@@ -302,13 +345,13 @@ class Console:
                 return f"preopen-quotes-{tag}.csv", journal.quotes_csv(stream(True))
             if kind == "detail":
                 return f"preopen-fills-{tag}.csv", journal.detail_csv(stream(True))
-            review = journal.journal(stream(days=False), now, cancel_s, span, day_type=day)
+            review = journal.journal(stream(days=False), now, cancel_s, span, day_type=day, cancel_times=times)
             if kind == "daily":
                 return f"preopen-daily-{tag}.csv", journal.daily_csv(review)
             if kind == "markets":
                 return f"preopen-markets-{tag}.csv", journal.markets_csv(review)
             return f"preopen-cancel-review-{tag}.csv", journal.cancel_csv(review["cancel"])
-        return await self.computed(("csv", kind, label, span, tuple(coins)), work)
+        return await self.computed(("csv", kind, label, span, tuple(coins), day), work, keep=False)
 
     async def set_cancel(self, seconds: int, via: str = "网页", market: str = "") -> tuple[bool, str]:
         async with self._writes:
@@ -319,6 +362,8 @@ class Console:
         it, checked and saved together: no new order within 60 s more than it, and the orders' own expiry close behind
         it (as far behind as it is now, 1 to 5 s, where the rules allow), so an order whose cancel fails still dies soon
         after. A changed expiry re-places the resting orders (about a minute)."""
+        if self.restarting():
+            return False, self.restarting()
         if market:   # as written (btc15m, BTC 15分): its key, the times it trades by read under it (audit 12-09: the
             key = mk.parse_market(market)   # global ones were read for a spelling, and saved over the market's own)
             if not key:
@@ -333,6 +378,7 @@ class Console:
             return True, f"{whose}已经是开场前 {journal.secs_label(seconds)}撤单了"
         values = {"PREOPEN_CANCEL_SECONDS": str(seconds), "PREOPEN_ENTRY_SECONDS": str(entry), "PREOPEN_EXPIRY_SECONDS": str(expiry)}
         what = f"{whose}开场前 {journal.secs_label(seconds)}撤单"
+        before = self.engine.s
         ok, text = await (self.change_market(market, values, what, via) if market else self.change_many(values, what, via))
         if not ok:
             return False, text
@@ -341,8 +387,9 @@ class Console:
             notes.append(f"订单自己在开场前 {journal.secs_label(expiry)}到期（撤单万一失败也会失效），挂着的单按新到期时间重挂一遍，约 1 分钟")
         if self.engine.hedges_kept:
             notes.append(f"{self.engine.hedges_kept} 场有成交，另一边留着配对（到撤单时间照常撤）")
-        self._reviews.clear()
-        return True, f"✅ {whose}已改成开场前 {journal.secs_label(seconds)}撤单" + (f"；{'；'.join(notes)}" if notes else "") + "。立即生效"
+        self.forget()
+        return True, (f"✅ {whose}已改成开场前 {journal.secs_label(seconds)}撤单" + (f"；{'；'.join(notes)}" if notes else "") + "。立即生效"
+                      + crowd_text(before, self.engine.s))   # (audit 96203d7: the warning was only in the notice)
 
     # ------------------------------------------------------------------ writes
     def trial_settings(self, values: dict[str, str], mode_changed: bool = False) -> config.Settings:
@@ -353,6 +400,34 @@ class Console:
         paper unasked, withdrawing every order and restarting."""
         pin = {} if mode_changed else {"LIVE": "on" if self.engine.s.live else "off"}
         return config.from_env({**self.env, **values, **pin})
+
+    def restarting(self) -> str:
+        """Why no setting is written now ("" when one may be): the process is about to start again in another mode, and
+        a write queued behind the switch would be saved over it (audit 96203d7: a queued 全部恢复 or LIVE=on saved
+        LIVE=on after the switch to paper, and the restart came back live)."""
+        e = self.engine
+        return "没保存：程序正在重启（切换了交易模式），重启后再改" if e.restart or e.stop.is_set() else ""
+
+    async def keep_mode(self) -> str:
+        """A resume of a start held live for the live ledger's orders (the mode saved is paper): LIVE=on is saved, so
+        the next start is live too (audit 96203d7: not saved, every deploy held the bot again and cancelled its orders,
+        or, with none resting then, brought it back as paper without a word). Its note for the reply ("" if none)."""
+        e = self.engine
+        async with self._writes:
+            if not e.s.live or self.restarting():
+                return ""
+            try:
+                if config.effective(self.env, self.overrides)[0].live:
+                    return ""
+            except ConfigError:   # the saved values do not hold together even alone: the mode saved stays as it is
+                return ""
+            trial = {**self.overrides, "LIVE": "on"}
+            try:
+                config.save_overrides(self.path, trial)
+            except OSError as error:
+                return f"；但网页设置没存上 LIVE=on（{error}），下次启动会再按实盘暂停"
+            self.overrides = trial
+            return "；网页设置已存为 LIVE=on（这次启动是因为实盘还有挂单才按实盘的，以后启动也按实盘）"
 
     def notify(self, text: str) -> None:
         LOG.info(text)
@@ -370,6 +445,8 @@ class Console:
             return await self._change(body)
 
     async def _change(self, body: dict[str, Any]) -> tuple[bool, str]:
+        if self.restarting():
+            return False, self.restarting()
         if body.get("market"):
             market, name = str(body["market"]), str(body.get("name") or body.get("reset") or "")
             label = next((lb for n, lb, _ in config.CONTROL_KEYS if n == name), name)
@@ -423,6 +500,7 @@ class Console:
                 self.overrides = previous
             return ok, text
         self.engine.apply_settings(new)
+        self.forget()
         text = f"已保存：{what}" + (f"（{'；'.join(diff)}）" if diff else "（数值没变）") + self.withdrawn_text()
         if self.engine.hedges_kept:
             text += f"；{self.engine.hedges_kept} 场有成交，另一边留着配对（不按新设置重挂，到撤单时间照常撤）"
@@ -469,6 +547,8 @@ class Console:
     async def change_many(self, values: dict[str, str], what: str, via: str = "Telegram") -> tuple[bool, str]:
         """Several settings at once, checked together (the rules tie the cancel, expiry and no-new-order times: one at
         a time could pass through a combination they refuse), saved and applied in one step."""
+        if self.restarting():
+            return False, self.restarting()
         if not values or any(name not in config.CONTROL_KEY_SET or name == "LIVE" for name in values):
             return False, "这些设置不能这样改"
         trial = {**self.overrides, **{k: str(v) for k, v in values.items()}}
@@ -481,6 +561,7 @@ class Console:
         config.save_overrides(self.path, trial)
         self.overrides = trial
         self.engine.apply_settings(new, via=f"{via}：{what}")
+        self.forget()
         text = f"已保存：{what}" + (f"（{'；'.join(diff)}）" if diff else "（数值没变）") + self.withdrawn_text()
         if self.engine.hedges_kept:
             text += f"；{self.engine.hedges_kept} 场有成交，另一边留着配对（到撤单时间照常撤）"
@@ -544,8 +625,8 @@ class Console:
         key is the bot's own, then every order withdrawn; how many may still rest."""
         e = self.engine
         await e.let_placements_finish(15)
-        if e.s.key_exclusive:
-            try:
+        if e.s.key_exclusive and not e.blocked:   # blocked: the key is another account's, its orders not the bot's
+            try:                                   # (audit 96203d7)
                 r = await e.x.cancel_all()
                 e.mark_cancelled(r)
             except Exception as error:
@@ -564,12 +645,15 @@ class Console:
             async with e.ops:   # after a 🛑 in progress, never in its middle (audit 12-08)
                 if not e.paused:
                     return "现在没暂停，不用恢复"
+                if e.stopping:   # a switch to paper or the exit under way: its pause stays (audit 96203d7: lifted
+                    raise ValueError(f"没恢复：正在{e.stopping}")   # mid-switch, a restart then came back live, unpaused)
                 if mark != e.pause_mark():
                     raise ValueError(f"没恢复：点了之后又暂停过（{e.pause_text()}），刷新后再决定" if mark
                                      else "没恢复：页面是旧的，刷新后再点 ▶️")
                 e.resume()
-            self.notify("▶️ 网页上恢复了挂单")
-            return "已恢复挂单"
+            note = await self.keep_mode()
+            self.notify("▶️ 网页上恢复了挂单" + note)
+            return "已恢复挂单" + note
         if name == "emergency":
             return await e.emergency()
         if name == "withdraw":

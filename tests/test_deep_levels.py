@@ -94,7 +94,7 @@ class GapTest(unittest.IsolatedAsyncioTestCase):
         c = Console(e, env, Path(tempfile.mkdtemp()) / "c.json", {})
         ok, text = await c.change({"name": "PREOPEN_LEVELS", "value": "48-30x10"})   # 7 markets x 40 orders at one instant
         self.assertTrue(ok, text)
-        self.assertIn("同一时刻要撤 280 张单", text)
+        self.assertIn("一秒内要撤 280 张单", text)
         self.assertIn("最深的档约晚 3 秒撤", text)
         self.assertEqual(config.cancel_crowd(e.s), (280, 3.0))
         ok, text = await c.change({"name": "PREOPEN_SHARES", "value": "20"})          # no later than it was: not said again

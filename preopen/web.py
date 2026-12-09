@@ -334,7 +334,6 @@ class WebServer:
                 return self._json(429, {"error": "too many attempts"}), ""
             if not (self.web_key and same(bearer[7:].strip(), self.web_key)):
                 self.failed(source, now)
-                await asyncio.sleep(1.0)
                 return self._json(401, {"error": "sign in", "web_key": bool(self.web_key)}), ""
         how = self.signed_in(headers)
         if not how:
@@ -353,9 +352,10 @@ class WebServer:
                 key = str(data.get("key", "")) if isinstance(data, dict) else ""
             except (ValueError, RecursionError):   # a body that is not JSON (or nested past the parser) is a wrong key
                 key = ""
+            if self.locked(source, now):   # locked while its body was on the way
+                return self._json(429, {"error": "too many attempts"})
             if not self.web_key or not same(key, self.web_key):
                 self.failed(source, now)
-                await asyncio.sleep(1.0)
                 return self._json(401, {"error": "wrong key"})
             cookie = (f"{COOKIE}={session_token(self.web_key, self.secret, int(now))}; Path=/; Max-Age={SESSION_S}; HttpOnly; "
                       "Secure; SameSite=Lax")
@@ -778,7 +778,7 @@ p.more { margin:6px 0 0; }
 
       <div class="grp sec" id="g-tune" role="heading" aria-level="2">调参<span>撤单时间、排队、改完有没有变好</span></div>
       <section class="sec" id="s-cancel"><h2>撤单时间回放：开场前几秒撤单最好</h2><p id="cAdvice"></p><p class="small" id="cConf"></p><div class="scroll"><table id="cRows"></table></div>
-        <div id="cByMarket" hidden><p class="small"><b>按市场分开回放</b>：每个市场各算一遍，和当时实际的盈亏比（几个市场各有各的撤单时间）</p><div class="scroll"><table id="cMarkets"></table></div></div>
+        <div id="cByMarket" hidden><p class="small"><b>按市场分开回放</b>：每个市场按它自己的场次各算一遍，和它现在设的撤单时间比（那个时间算不出来时，和当时实际比）</p><div class="scroll"><table id="cMarkets"></table></div></div>
         <details class="how"><summary>怎么看</summary><p class="muted small" id="cNote"></p></details></section>
       <section class="sec" id="s-times"><h2>什么时候成交的（按成交时刻）</h2><div class="scroll"><table id="cTimes"></table></div>
         <details class="how"><summary>怎么看</summary><p class="muted small">买的那一边最后赢的比例低于保本线（=买价），这个时段的成交就是亏的：撤单时间应该提前到它之前。</p></details></section>
@@ -1110,7 +1110,7 @@ function renderSettings() {
   for (const el of document.querySelectorAll("[data-koff]")) el.onclick = () => toggleKind(el.dataset.koff, false);
   for (const el of document.querySelectorAll("[data-mkt]")) el.onclick = () => { state.mkt = el.dataset.mkt; renderSettings(); };
   for (const el of document.querySelectorAll("[data-mset]")) el.onclick = () => change({market: state.mkt, name: el.dataset.mset, value: el.dataset.value});
-  for (const el of document.querySelectorAll("[data-msave]")) el.onclick = () => change({market: state.mkt, name: el.dataset.msave, value: $("min-" + el.dataset.msave).value});
+  for (const el of document.querySelectorAll("[data-msave]")) el.onclick = () => change({market: state.mkt, name: el.dataset.msave, value: $("min-" + state.mkt + "-" + el.dataset.msave).value});
   for (const el of document.querySelectorAll("[data-mreset]")) el.onclick = () => change({market: state.mkt, reset: el.dataset.mreset});
   for (const el of document.querySelectorAll("[data-mresetall]")) el.onclick = () => change({market: state.mkt, reset_market: true}, "这个市场的单独设置全部改回跟随全局？");
 }
@@ -1134,7 +1134,7 @@ function marketsCard(it) {
     const picks = f.kind === "choice" ? f.options.filter(([k]) => name !== "PREOPEN_WEEKEND" || k === "on" || k === "off")   // which coins on the weekend: global
       .map(([k, label]) => `<button type="button" class="chip ${k === v ? "on" : ""}" aria-pressed="${k === v}" aria-label="${esc(m.label)} 的${esc(g.label)}：${esc(label)}" data-mset="${name}" data-value="${esc(k)}">${esc(label)}</button>`).join("")
       : (f.presets || []).map((p) => `<button type="button" class="chip ${String(p) === String(v) ? "on" : ""}" aria-pressed="${String(p) === String(v)}" aria-label="${esc(m.label)} 的${esc(g.label)}：${esc(optionLabel(f, p))}" data-mset="${name}" data-value="${esc(p)}">${esc(optionLabel(f, p))}</button>`).join("");
-    const input = f.kind === "choice" ? "" : `<div class="custom"><input id="min-${name}" value="${esc(v)}" aria-label="${esc(m.label)} 的${esc(g.label)}：自定义值" placeholder="${esc(f.placeholder || (f.kind === "text" ? "如 48x20,47x40" : "自定义"))}"><button class="small" data-msave="${name}" aria-label="保存 ${esc(m.label)} 的${esc(g.label)}">保存</button></div>`;
+    const input = f.kind === "choice" ? "" : `<div class="custom"><input id="min-${esc(m.key)}-${name}" value="${esc(v)}" aria-label="${esc(m.label)} 的${esc(g.label)}：自定义值" placeholder="${esc(f.placeholder || (f.kind === "text" ? "如 48x20,47x40" : "自定义"))}"><button class="small" data-msave="${name}" aria-label="保存 ${esc(m.label)} 的${esc(g.label)}">保存</button></div>`;
     return `<div class="mrow"><div class="head"><span class="name">${esc(g.label)}</span><span><span class="val">${esc(optionLabel(f, v))}</span> ` +
       (own ? `<span class="own">单独设置</span> <span class="muted small">（全局是 ${esc(optionLabel(f, g.value))}）</span> · <button type="button" class="link" data-mreset="${name}">改回跟随全局</button>`
         : '<span class="muted small">跟随全局</span>') +
@@ -1221,10 +1221,12 @@ async function sendChange(body) {
     return a.ok;
   } catch (e) { if (String(e.message) !== "sign in") toast(LOST, true); return false; }
 }
-// A reset that would switch the mode (the page's LIVE back to Railway's) says so before it is sent.
+// A reset that would switch the mode (the mode running back to Railway's LIVE) says so before it is sent. Not only
+// when the page saved LIVE: a start held live for the live orders left runs live with Railway's LIVE=off, and its
+// 全部恢复 was refused for want of the confirmation (audit 96203d7).
 function liveSwitch(names) {
   const it = settingsData.items.find((x) => x.name === "LIVE");
-  if (!it || it.source !== "网页" || !names.includes("LIVE") || String(it.env_value) === String(it.value)) return "";
+  if (!it || !names.includes("LIVE") || String(it.env_value) === String(it.value)) return "";
   return `\n\n⚠️ 这会把模式从「${optionLabel(it.form, it.value)}」切到「${optionLabel(it.form, it.env_value)}」（Railway 变量 LIVE=${it.env_value || "off"}）：` +
     (it.env_value === "on" ? "程序会自动重启，之后用真钱挂单。" : "会先撤掉本程序的全部真实挂单，然后程序自动重启。");
 }
@@ -1685,10 +1687,11 @@ function renderReplay(C) {
   const M = C.by_market || [];
   $("cByMarket").hidden = !M.length;
   // the advice next to the market's name: on a phone the columns past the first two are a swipe away
-  table("cMarkets", ["市场", "建议", "实际（当时的撤单）", "提前撤里最好的", "那样的盈亏", "比实际", "有成交（那样 / 实际）"], M.map((m) =>
+  table("cMarkets", ["市场", "建议", "现在的撤单（回放）", "实际（当时的撤单）", "最好的", "那样的盈亏", "比现在", "有成交（那样 / 实际）"], M.map((m) =>
     `<tr><td>${esc(m.market)}</td><td class="${m.state === "change" ? "warn" : m.state === "losing" ? "bad" : m.state === "keep" ? "good" : "muted"}">${esc(m.verdict)}</td>` +
+    `<td>${m.current != null ? m.current + " 秒" + (m.current_pnl != null ? " " + signed(m.current_pnl) : '<span class="muted small">（算不出）</span>') : "—"}</td>` +
     `<td>${signed(m.actual)}</td><td>${m.best != null ? m.best + " 秒" : "—"}</td><td>${m.best_pnl != null ? signed(m.best_pnl) : "—"}</td>` +
-    `<td>${plus(m.gain)}</td><td>${m.best_filled != null ? m.best_filled : "—"} / ${m.filled}</td></tr>`), "");
+    `<td>${plus(m.gain)}${m.current_pnl == null ? '<span class="muted small">（比实际）</span>' : ""}</td><td>${m.best_filled != null ? m.best_filled : "—"} / ${m.filled}</td></tr>`), "");
   how("cNote", C.groups && C.groups.length ? `同一批 ${C.windows} 场按「如果开场前 X 秒撤单」重算（X 秒之后的成交当作没发生），结果相同的相邻秒数合成一行，★ 是最好的一行；` +
     `「比…」一列是和${base ? base.name : "实际"}在这批场次上的差。比开场前 ${C.base} 秒更晚撤算不出来：那时单子已经撤了。` +
     (C.current != null && C.base != null && C.current < C.base ? `现在设的 ${C.current} 秒比这些场次当时撤得晚，算不出来，所以和实际比。` : "") : "");
@@ -1879,7 +1882,8 @@ function download(kind, b) {
     const r = await api("/api/journal.csv?kind=" + kind + "&" + shownQuery(), {timeout: 60000});
     if (r.status !== 200 || typeof r.data !== "string") return xNote(refused(r), true);
     const name = r.name || `${kind}-${scopeTag()}.csv`;   // the server's name for it
-    saveFile(new Blob([r.data], {type: "text/csv;charset=utf-8"}), name);
+    // the BOM Excel needs to read UTF-8 (Chinese): r.text() takes it off (audit 96203d7: the saved file had none)
+    saveFile(new Blob([r.data.charCodeAt(0) === 0xFEFF ? "" : "\ufeff", r.data], {type: "text/csv;charset=utf-8"}), name);
     xNote("已导出：" + name + (initData ? "。Telegram 里可能存不下来：发 /export csv 让机器人把文件发给你" : ""));
   });
 }

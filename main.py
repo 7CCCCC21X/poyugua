@@ -85,13 +85,52 @@ def web_secret_path(db_path: str) -> Path:
     return p.with_name(p.stem + ".web.key")
 
 
-def web_secret(db_path: str, ledger: Ledger | None = None) -> bytes:
+OLD_SECRET_KEY = "web_session_secret"   # where 12-07 kept the web secret: in each mode's ledger
+
+
+def web_secret(db_path: str, ledger: Ledger | None = None, others: tuple[str, ...] = ()) -> bytes:
+    """The web sessions' signing secret (_web_secret), blotted out of whatever is shown or exported should it ever be
+    in it, as the keys are (audit 96203d7: it was not registered). Once the file holds it, the copies 12-07 kept in the
+    ledgers go: this mode's (`ledger`) and the other mode's (`others`, its path) (audit 96203d7: they stayed there; the
+    first fix dropped them only when it wrote the file, which every start since 12-08 finds there already)."""
+    secret, kept = _web_secret(db_path, ledger)
+    register(secret.hex())
+    if kept:
+        forget_old_secret(ledger, others)
+    return secret
+
+
+def forget_old_secret(ledger: Ledger | None, others: tuple[str, ...] = ()) -> None:
+    """The ledgers' copies of the web secret (12-07's) dropped: `ledger`'s, and those of the ledgers at `others` that
+    are there (none is made for this). One that cannot be dropped is said and left."""
+    if ledger is not None:
+        try:
+            if ledger.get(OLD_SECRET_KEY):
+                ledger.drop(OLD_SECRET_KEY)
+        except sqlite3.Error as error:
+            LOG.warning("账本里旧的网页签名密钥没删掉：%s", error)
+    for path in others:
+        if path == ":memory:" or (ledger is not None and path == ledger.path) or not Path(path).is_file():
+            continue
+        try:
+            conn = sqlite3.connect(path, timeout=5)
+            try:
+                with conn:
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv'").fetchone():
+                        conn.execute("DELETE FROM kv WHERE k=?", (OLD_SECRET_KEY,))
+            finally:
+                conn.close()
+        except sqlite3.Error as error:
+            LOG.warning("另一个模式的账本 %s 里旧的网页签名密钥没删掉：%s", Path(path).name, error)
+
+
+def _web_secret(db_path: str, ledger: Ledger | None = None) -> tuple[bytes, bool]:
     """The web sessions' signing secret (web.session_token): made once and kept beside the ledger in <PREOPEN_DB
     stem>.web.key (this user's alone), one for the live and the paper mode, so a restart (every deploy) or a switch
     keeps a browser signed in; never shown or exported. Changing WEB_KEY still ends every session. One that 12-07 kept
     in a ledger is taken over. One that cannot be written is used for this run alone, the start going on (audit 12-08:
     kept in each mode's ledger, a switch signed everyone out; a full disk or a damaged row ended the start before the
-    engine ran)."""
+    engine ran). With it whether the file holds it."""
     path = web_secret_path(db_path) if db_path != ":memory:" else None
     secret = b""
     if path is not None:
@@ -105,16 +144,16 @@ def web_secret(db_path: str, ledger: Ledger | None = None) -> bytes:
         except (OSError, ValueError):
             secret = b""
     if len(secret) >= 32:
-        return secret
+        return secret, True
     if ledger is not None:
         try:
-            secret = bytes.fromhex(str(ledger.get("web_session_secret") or ""))
+            secret = bytes.fromhex(str(ledger.get(OLD_SECRET_KEY) or ""))
         except (ValueError, TypeError, sqlite3.Error):
             secret = b""
     if len(secret) < 32:
         secret = os.urandom(32)
     if path is None:
-        return secret
+        return secret, False
     tmp = path.with_name(path.name + ".tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -128,7 +167,27 @@ def web_secret(db_path: str, ledger: Ledger | None = None) -> bytes:
         os.replace(tmp, path)
     except OSError as error:
         LOG.warning("网页登录的签名密钥写不进 %s（%s）：这次先用临时的，重启后要重新登录", path.name, error)
-    return secret
+        return secret, False
+    return secret, True
+
+
+def tighten(base: config.Settings) -> None:
+    """The files of the ledgers, the saved settings and the web secret made this user's alone (0600). The umask makes
+    new ones so since 12-08; those made before kept the shell's mode, readable by every user of the machine (audit
+    96203d7). Regular files only; one that cannot be changed is left as it is."""
+    paths = [config.control_path(base.db_path), web_secret_path(base.db_path)]
+    paths.append(paths[0].with_name(paths[0].name + ".bad"))
+    for db in {base.db_path, replace(base, live=False).ledger_path}:
+        if db != ":memory:":
+            p = Path(db)
+            paths += [p, *(p.with_name(p.name + end) for end in ("-wal", "-shm", "-journal"))]
+    for p in paths:
+        try:
+            st = os.lstat(p)
+            if stat.S_ISREG(st.st_mode) and st.st_mode & 0o077:
+                os.chmod(p, stat.S_IMODE(st.st_mode) & 0o700)
+        except OSError:
+            continue
 
 
 WEB_HOWTO = ("网页控制台还没开：在 Railway 打开这个服务 → Settings → Networking → Generate Domain 生成一个域名，"
@@ -256,7 +315,7 @@ def days(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
     lo, hi = span or (float("-inf"), float("inf"))
     with journal.quiet_gc():
         j = journal.journal((q for q in read(lo, hi) if not coins or q["coin"] in coins), now, engine.current_cancel(sorted(coins)),
-                            market_limit=0, day_type=day_type)
+                            market_limit=0, day_type=day_type, cancel_times=engine.cancel_times())
     scope = "、".join(x for x in (" ".join(mk.name_of(c) for c in sorted(coins)), label, DAY_NAMES.get(day_type, "")) if x) or "全部"
     shown = [d for d in j["by_day"] if d["quoted"] or d["upcoming"] or d["filled"]]
     if not shown:
@@ -299,7 +358,7 @@ def review(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
     with journal.quiet_gc():
         current = engine.current_cancel(sorted(coins))   # the markets' own cancel time (None: they differ)
         j = journal.journal((q for q in read(lo, hi) if not coins or q["coin"] in coins), now, current, market_limit=0,
-                            day_type=day_type)
+                            day_type=day_type, cancel_times=engine.cancel_times())
     text = journal.review_text([], now, current, scope, float(engine.s.max_daily_loss_usd), j)
     rec = j["cancel"]["recommend"]   # the same recommendation as the page's (none on a tie, a thin sample, a cent)
     key = scope_key(raw_args)
@@ -358,7 +417,8 @@ def export(engine: Engine, args: list[str], read: Any = None) -> Reply:
                      "Excel 文件马上发过来，第一张「总览」写着每张表看什么。", files=[(name, data)])
     stamp = time.strftime("%Y%m%d-%H%M", time.gmtime(now + 8 * 3600))
     with journal.quiet_gc():
-        review = journal.journal(read(lo, hi), now, engine.current_cancel(sorted(coins)), day_type=day_type)
+        review = journal.journal(read(lo, hi), now, engine.current_cancel(sorted(coins)), day_type=day_type,
+                                 cancel_times=engine.cancel_times())
         tag = f"{names}_{stamp}" if names else stamp
         files = [(f"市场盈亏_{tag}.csv", journal.markets_csv(review)), (f"每日汇总_{tag}.csv", journal.daily_csv(review)),
                  (f"成交明细_{tag}.csv", journal.detail_csv(q for q in read(lo, hi, True) if journal.day_ok(q["start"], day_type))),
@@ -543,26 +603,33 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
                          + (f"（现在挂着 {c['resting']} 张）" if c["resting"] else "") + f"。{CONFIRM_TTL_S} 秒内有效。",
                          confirm_markup(CONFIRM_RESUME + engine.pause_mark(), "确认恢复挂单"))
         if cmd.startswith("/" + CONFIRM_RESUME):   # the button names the pause it was offered under; /resume! typed, none
-            mark = cmd[len("/" + CONFIRM_RESUME):]
+            mark = cmd[len("/" + CONFIRM_RESUME):] or (args[0] if args else "")   # typed with a space: the same mark
             async with engine.ops:   # after a 🛑 in progress, never in its middle
+                if not engine.paused:   # nothing to lift (audit 96203d7: the resume ran all the same, and every window
+                    return "现在没暂停，不用恢复"   # waiting out a refusal or a timeout was queued again at once)
+                if engine.stopping:     # a switch to paper or the exit under way: its pause stays
+                    return f"没恢复：正在{engine.stopping}"
                 if mark and mark != engine.pause_mark():   # paused again since it was offered (audit 12-08)
-                    return (f"没恢复：这个确认之后又暂停过（{engine.pause_text() if engine.paused else '现在没暂停'}）。"
-                            "要恢复请重新发 /resume")
+                    return (f"没恢复：这个确认之后又暂停过（{engine.pause_text()}）。要恢复请重新发 /resume")
                 engine.resume()
-            return "▶️ 已恢复挂单"
+            note = await console.keep_mode() if console is not None else ""
+            return "▶️ 已恢复挂单" + note
         return Reply(HELP)
     return handle
 
 
 HOLD_WHY = "网页保存的设置文件坏了"
+HELD_LIVE_WHY = "实盘账本里还有挂单"
 
 
-def hold_elsewhere(settings: config.Settings, note: dict[str, Any]) -> None:
+def hold_elsewhere(settings: config.Settings, note: dict[str, Any]) -> bool:
     """The start's pause kept in the other mode's ledger too, made for it when it has none yet: a start in that mode
     (the page's LIVE restored first, a mode the next deploy brings) starts paused as well (audit 12-08: the hold was in
     the paper ledger, and the live process the page's LIVE switch restarted traded at once, without the limits not yet
     set again; audit 12-09: a live ledger not made yet, a paper bot's first switch to live, was passed over). A ledger
-    that cannot be written is said and passed over."""
+    that cannot be written is said; False then (audit 96203d7: the damaged settings file was set aside all the same,
+    and a start in the other mode traded without the pause)."""
+    written = True
     for path in {settings.db_path, replace(settings, live=False).ledger_path}:   # the live mode's, the paper mode's
         if path == settings.ledger_path or path == ":memory:":
             continue
@@ -575,6 +642,8 @@ def hold_elsewhere(settings: config.Settings, note: dict[str, Any]) -> None:
                 other.close()
         except (sqlite3.Error, OSError, ValueError) as error:
             LOG.warning("另一个模式的账本 %s 没能记下暂停：%s", Path(path).name, error)
+            written = False
+    return written
 
 
 def live_orders_left(db_path: str, now: float) -> tuple[int, str]:
@@ -628,9 +697,14 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
     for note in dropped or []:   # on the page's 最近的问题 too; the hold below says them
         engine.problem(note)
     if hold:
-        engine.pause(why, hold)
-        hold_elsewhere(settings, engine.pause_note)
-        if aside is not None and "paused" not in engine.unsaved_kv:   # the pause written: the file may go
+        # not closed here: the records are closed by the cancel pass, once the account is known to be the ledger's
+        # (audit 96203d7: closed before the check, another account's key marked them all 暂停)
+        engine.pause(why, hold, close=False)
+        # the other mode's ledger paused too, unless the hold is only about this start's live orders (audit 96203d7:
+        # the paper ledger was paused for them, and the paper bot started paused for good later)
+        elsewhere = hold_elsewhere(settings, engine.pause_note) if why != HELD_LIVE_WHY or aside is not None or dropped \
+            else True
+        if aside is not None and "paused" not in engine.unsaved_kv and elsewhere:   # the pause written: the file may go
             hold += config.set_aside(aside)
         engine.notify(f"⚠️ {hold}。已暂停新挂（不按不确定的设置下单）：到网页上核对市场、价格、风控，再点「恢复挂单」或发 /resume")
     loop = asyncio.get_running_loop()
@@ -644,8 +718,10 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
                       send_file=tg.send_file if tg else None)
     web = None
     if settings.web_port:
+        secret = web_secret(settings.db_path, ledger,   # the other mode's ledger cleaned of the old copy too
+                            others=(settings.db_path, replace(settings, live=False).ledger_path))
         web = WebServer(settings.web_port, console, web_key=settings.web_key, bot_token=settings.telegram_token,
-                        admin_id=settings.telegram_admins, session_secret=web_secret(settings.db_path, ledger),
+                        admin_id=settings.telegram_admins, session_secret=secret,
                         alert=(lambda text: tg.send(text)) if tg else None)   # wrong keys told (audit 12-08)
         try:
             await web.start()
@@ -713,6 +789,7 @@ def main(argv: list[str]) -> int:
         print(f"设置有误：{error}", file=sys.stderr)
         return 2
     setup_logging(base.log_level, secrets_of(base))   # keys are the environment's alone: the page sets none
+    tighten(base)
     lock = None
     if cmd == "run":
         try:
@@ -794,11 +871,11 @@ def start(cmd: str, argv: list[str], env: dict[str, str], base: config.Settings)
                 live = config.from_env({**env, **kept, "LIVE": "on"})
             except config.ConfigError:
                 live = None
-            why = "实盘账本里还有挂单"
-            if live is not None:   # this start live, paused: they are cancelled. The mode saved is not changed
-                settings = live
+            why = HELD_LIVE_WHY
+            if live is not None:   # this start live, paused: they are cancelled. The mode saved is changed only by a
+                settings = live    # resume (Console.keep_mode) or the page's LIVE
                 holds.append(f"这次启动的设置是模拟盘，但实盘账本里还有 {left} 张真实挂单可能挂着：先按实盘启动并暂停，把它们撤掉。"
-                             "要继续实盘：核对设置后恢复挂单；要模拟盘：撤完后在网页上把 LIVE 改成 off")
+                             "要继续实盘：核对设置后恢复挂单（会把网页设置存为 LIVE=on）；要模拟盘：撤完后在网页上把 LIVE 改成 off")
             else:
                 holds.append(f"⛔ 实盘账本里还有 {left} 张真实挂单可能挂着，但没有私钥撤不了（这次按模拟盘启动）：请马上到 Polymarket "
                              "网页上撤掉，或者把 POLY_PRIVATE_KEY 填回 Railway Variables 重新部署")

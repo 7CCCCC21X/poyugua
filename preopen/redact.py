@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import urllib.parse
 from typing import Any
 
 MIN_LEN = 8   # a shorter word is not blotted out: it would blot out ordinary text
@@ -21,6 +22,18 @@ _words: set[str] = set()
 _state: tuple[re.Pattern[str], tuple[str, ...] | None] | None = None
 
 
+URL_KEPT = ("", "/", "/:@!$&'()*+,;=")   # what a URL may leave as it is: nothing (a query's value), a path's slashes
+                                        # (quote()'s default), a path's other delimiters too (RFC 3986)
+
+
+def forms(word: str) -> set[str]:
+    """A secret as it may be written: itself; in a JSON string (the page's answers), with or without its non-ASCII
+    letters escaped (\\uXXXX); in a URL (percent-encoded, its / and other delimiters escaped or not); in a repr()
+    (audit 96203d7: only the first two were; then a / kept as quote() keeps it by default was missed)."""
+    return {word, json.dumps(word, ensure_ascii=False)[1:-1], json.dumps(word)[1:-1], repr(word)[1:-1],
+            *(urllib.parse.quote(word, safe=kept) for kept in URL_KEPT), urllib.parse.quote_plus(word, safe="")}
+
+
 def register(*secrets: str | None) -> None:
     """Secrets blotted out from now on (a key with and without its 0x), whatever their letters' case."""
     global _state
@@ -29,8 +42,7 @@ def register(*secrets: str | None) -> None:
             s = str(secret or "").strip()
             for word in (s, s[2:] if s[:2].lower() == "0x" else ""):
                 if len(word) >= MIN_LEN:
-                    _words.add(word)
-                    _words.add(json.dumps(word, ensure_ascii=False)[1:-1])   # as written in a JSON string (the page's answers)
+                    _words.update(f for f in forms(word) if len(f) >= MIN_LEN)
         if _words:
             pattern = re.compile("|".join(re.escape(w) for w in sorted(_words, key=len, reverse=True)), re.IGNORECASE)
             quick = tuple(sorted({w.lower() for w in _words})) if all(w.isascii() for w in _words) else None

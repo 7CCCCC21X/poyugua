@@ -95,6 +95,13 @@ class ReconcileTest(unittest.IsolatedAsyncioTestCase):
         e.save(claimed, fresh, late, mine, other)
         self.assertTrue(await e.read_claims())
         status = {q["coin"]: e.ledger.rows[q["key"]]["redeem"] for q in (claimed, fresh, late, mine, other)}
+        # one read that leaves a market out is not taken for its claim (audit 96203d7: an empty answer marked every
+        # win owed as claimed): the next read, ten minutes on, that leaves it out again is
+        self.assertEqual(status, {"btc": "manual", "eth": "manual", "sol": "manual", "xrp": "pending", "doge": "manual"})
+        self.assertEqual(e.ledger.unclaimed_count(), 2)
+        clock.advance(eng.CLAIMS_EVERY_S)
+        self.assertTrue(await e.read_claims())
+        status = {q["coin"]: e.ledger.rows[q["key"]]["redeem"] for q in (claimed, fresh, late, mine, other)}
         self.assertEqual(status, {"btc": "done", "eth": "manual", "sol": "manual", "xrp": "pending", "doge": "manual"})
         self.assertEqual(e.ledger.rows[claimed["key"]]["redeem_tx"], eng.CLAIMED_ELSEWHERE)
         self.assertEqual(e.ledger.unclaimed_count(), 1)                                  # 0xddd claimed, 0xeee held
@@ -114,7 +121,7 @@ class ReconcileTest(unittest.IsolatedAsyncioTestCase):
         clock.advance(eng.CLAIMS_EVERY_S)
         await e.claims_pass()                                                            # read again: said once
         self.assertEqual(len([n for n in e.notes if "还没被自动领取" in n]), 1)
-        self.assertEqual(len(e.asked), 2)
+        self.assertEqual(len(e.asked), 3)
 
     async def test_nothing_owed_reads_as_all_well(self):
         now = T0 + 5 * 86400

@@ -171,13 +171,16 @@ BALANCE_HEAD = ["日期", "记下的时刻（北京时间）", "模式", "现金
                 "待领取怎么算的"]
 
 
-def balance_table(balances: list[dict], review: dict[str, Any], span: tuple[float, float] | None) -> list[list[Any]]:
+def balance_table(balances: list[dict], review: dict[str, Any], span: tuple[float, float] | None,
+                  whole: bool = True) -> list[list[Any]]:
     """The daily records (Engine.note_balance) in the span and the one just after it (the span's end): each beside the
     one before it, and the day before's settled P&L (the review's, else as known at the time): the difference is money
     the ledger does not hold. Beside a record of an older version, whose 待领取 counted the winnings claimed elsewhere
-    (12-06), the change leaves 待领取 out (ledger.balance_change), and the last column says how each counted it."""
+    (12-06), the change leaves 待领取 out (ledger.balance_change), and the last column says how each counted it. The
+    review's P&L only when it is the whole account's (`whole`: no market or day filter); else the day's as recorded
+    then (audit 96203d7: a BTC export set BTC's P&L beside the account's change, ETH's in the difference)."""
     lo, hi = span or (float("-inf"), float("inf"))
-    by_day = {d["day"]: d["pnl"] for d in review.get("by_day") or []}
+    by_day = {d["day"]: d["pnl"] for d in review.get("by_day") or []} if whole else {}
     rows: list[list[Any]] = [BALANCE_HEAD]
     prev = None
     for b in balances:
@@ -201,7 +204,7 @@ def balance_table(balances: list[dict], review: dict[str, Any], span: tuple[floa
 def build(records: Any, now: float, current: int | None, span: tuple[float, float] | None, label: str, *,
           refusal_log: list[dict], settings: dict[str, str], settings_log: list[dict], mode: str,
           coins: list[str] | None = None, versions: list[dict] | None = None, day_type: str = "all",
-          balances: list[dict] | None = None) -> tuple[bytes, dict[str, Any]]:
+          balances: list[dict] | None = None, cancel_times: dict[str, int] | None = None) -> tuple[bytes, dict[str, Any]]:
     """The workbook of the windows starting within `span` (all of them for None) of the coins named, and their totals.
     `records`: a list, or the engine's reader read(lo, hi, newest_first) (each part reads what it needs: the review in
     start order, the latest quotes and fills the newest first; the ledger never sits in memory whole)."""
@@ -215,7 +218,7 @@ def build(records: Any, now: float, current: int | None, span: tuple[float, floa
         keep = (lambda q: (not wanted or q["coin"] in wanted) and (not days or journal.day_ok(q["start"], day_type)))
         return [q for q in source if keep(q)] if isinstance(source, list) else (q for q in source if keep(q))
     with journal.quiet_gc():
-        review = journal.journal(stream(), now, current, span, day_type=day_type)
+        review = journal.journal(stream(), now, current, span, day_type=day_type, cancel_times=cancel_times)
         cancel = review["cancel"]
         changes = changes_for(records, now, settings_log, coins, day_type)
         quotes, quotes_all = journal.quotes_rows(stream(True, days=True), QUOTES_KEPT)
@@ -223,10 +226,10 @@ def build(records: Any, now: float, current: int | None, span: tuple[float, floa
         model_rows, model_bold = journal.model_table(review)
         weekend_rows, weekend_bold = journal.weekend_table(review)
         replay_rows, replay_bold = journal.replay_sheet(cancel)
-    return workbook([
+        data = workbook([
         overview(review, label, now, mode, len(quotes) - 1, quotes_all, len(fills) - 1),
         Sheet("每日", journal.daily_table(review)),
-        Sheet("余额", balance_table(list(balances or []), review, span)),
+        Sheet("余额", balance_table(list(balances or []), review, span, whole=not coins and day_type == "all")),
         Sheet("模型EV", model_rows, header=False, bold=model_bold),
         Sheet("周末", weekend_rows, header=False, bold=weekend_bold),
         Sheet("市场盈亏", journal.markets_table(review)),
@@ -242,7 +245,8 @@ def build(records: Any, now: float, current: int | None, span: tuple[float, floa
         Sheet("全部报价", quotes),
         Sheet("拒单", refusals.table(refusal_log, span)),
         settings_sheet(settings, settings_log, versions),
-    ]), review["totals"]["range"]
+        ])   # (audit 96203d7: the workbook's tens of megabytes of strings were made with the collector on)
+    return data, review["totals"]["range"]
 
 
 def from_engine(engine: Any, span: tuple[float, float] | None, label: str, read: Any,
@@ -250,8 +254,10 @@ def from_engine(engine: Any, span: tuple[float, float] | None, label: str, read:
     """The file name, the workbook and the span's totals, from the engine's reader (engine.review_reader(), made on the
     event loop), refusal log and settings. Meant for a thread of its own."""
     now = engine.now()
-    data, totals = build(read, now, engine.current_cancel(), span, label, refusal_log=list(engine.refusal_log),
+    # the markets asked's cancel time (audit 96203d7: the quoted markets', None when they differ, and a one-market
+    # export was told to change to the time it had)
+    data, totals = build(read, now, engine.current_cancel(coins), span, label, refusal_log=list(engine.refusal_log),
                          settings=config.current_values(engine.s), settings_log=list(engine.settings_log), mode=engine.s.mode(),
                          coins=coins, versions=list(getattr(engine, "version_log", [])), day_type=day_type,
-                         balances=list(getattr(engine, "balance_log", [])))
+                         balances=list(getattr(engine, "balance_log", [])), cancel_times=engine.cancel_times())
     return file_name(label, now), data, totals
