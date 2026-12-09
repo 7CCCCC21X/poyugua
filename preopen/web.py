@@ -778,6 +778,7 @@ p.more { margin:6px 0 0; }
 
       <div class="grp sec" id="g-tune" role="heading" aria-level="2">调参<span>撤单时间、排队、改完有没有变好</span></div>
       <section class="sec" id="s-cancel"><h2>撤单时间回放：开场前几秒撤单最好</h2><p id="cAdvice"></p><p class="small" id="cConf"></p><div class="scroll"><table id="cRows"></table></div>
+        <div id="cByMarket" hidden><p class="small"><b>按市场分开回放</b>：每个市场各算一遍，和当时实际的盈亏比（几个市场各有各的撤单时间）</p><div class="scroll"><table id="cMarkets"></table></div></div>
         <details class="how"><summary>怎么看</summary><p class="muted small" id="cNote"></p></details></section>
       <section class="sec" id="s-times"><h2>什么时候成交的（按成交时刻）</h2><div class="scroll"><table id="cTimes"></table></div>
         <details class="how"><summary>怎么看</summary><p class="muted small">买的那一边最后赢的比例低于保本线（=买价），这个时段的成交就是亏的：撤单时间应该提前到它之前。</p></details></section>
@@ -1636,13 +1637,14 @@ function renderChanges(list, labels) {
   // a setting by the name the 参数 tab gives it (the page showed PREOPEN_CANCEL_SECONDS)
   box.innerHTML = (long && !open ? list.slice(0, CHANGES_SHOWN) : list).map((c, i) => `<div class="change"><div class="frow"><b>${esc(c.when)}</b><span class="muted">${esc(c.via)}</span>` +
     `<button type="button" class="link" data-since="${i}">从这次改参开始看 →</button></div>` +
-    `<div class="muted">${c.changes.map((x) => esc((L[x[0]] || x[0]) + "：" + (x[1] || "（空）") + " → " + (x[2] || "（空）"))).join("；")}</div>` +
+    `<div class="muted">${c.changes.map((x) => esc((L[x[0]] || x[0]) + "：" + (x[1] || "（空）") + " → " + (x[2] || "（空）"))).join("；")}` +
+    (c.count > 1 ? `<br>这是相隔不到 1 小时的 ${c.count} 次改动，合起来比：改之后从最后一次算起` : "") + (c.scope ? `<br>只算改到的市场：${esc(c.scope)}` : "") + `</div>` +
     `<div class="scroll"><table><tr><th></th><th>时长</th><th>报价场次</th><th>成交率</th><th>双边率</th><th>成交额</th><th>已结算盈亏</th><th>单场均盈亏</th></tr>` +
     stat("改之前", c.before_hours, c.before) + stat("改之后", c.after_hours, c.after) + "</table></div></div>").join("") +
     (long ? `<p class="more"><button type="button" class="link" id="jChangesMore" aria-expanded="${open}">${open ? `收起，只看最近 ${CHANGES_SHOWN} 次` : `展开全部 ${list.length} 次改参`}</button></p>` : "");
   for (const el of box.querySelectorAll("[data-since]")) el.onclick = () => {
     const c = list[Number(el.dataset.since)];
-    const from = new Date((c.at + 8 * 3600) * 1000).toISOString().slice(0, 16);   // Beijing, as the picker writes it
+    const from = new Date(((c.end || c.at) + 8 * 3600) * 1000).toISOString().slice(0, 16);   // Beijing, as the picker writes it
     loadJournal({range: "since", from});   // from this change on, with no end: tomorrow's windows are in it too
   };
   if (long) $("jChangesMore").onclick = () => { if (open) opened.delete("jChanges"); else opened.add("jChanges"); renderChanges(list, labels); edges(); };
@@ -1661,11 +1663,12 @@ const replayPart = (d) => state.jDay !== "all" || d.apply_to == null;
 function renderReplay(C) {
   const d = state.journal || {}, target = d.apply_to;
   const part = replayPart(d);
-  const rec = part ? null : C.recommend;
+  const rec = part || C.split ? null : C.recommend;   // markets that want different times are changed one by one
   const whose = target ? `${d.apply_name} 的` : "";
   $("cAdvice").innerHTML = "<b>结论：" + esc(C.advice || "—") + "</b>" +
     (rec ? ` <button class="small" id="cApply">${esc(whose)}改成开场前 ${esc(String(rec))} 秒撤单</button>` : "") +
-    (part && C.recommend ? '<br><span class="muted">' + (state.jDay !== "all" ? "只筛了周末/工作日" : "选了几个市场（或有市场单独设了撤单时间）") +
+    (C.split ? '<br><span class="muted">各市场最好的撤单时间不一样（见下面「按市场分开回放」），不在这里一起改：在上面只选一个市场，再按它的按钮</span>' :
+      part && C.recommend ? '<br><span class="muted">' + (state.jDay !== "all" ? "只筛了周末/工作日" : "选了几个市场（或有市场单独设了撤单时间）") +
       "，不在这里改撤单时间：只选一个市场，或回到「全部」再看</span>" : "") +
     ((C.losses || []).length ? `<br>亏在哪：${esc(C.losses.map((t) => `${t.bucket} ${t.pnl >= 0 ? "+" : ""}${t.pnl.toFixed(2)}（赢 ${(t.win_rate * 100).toFixed(0)}%，保本 ${(t.breakeven * 100).toFixed(0)}%）`).join("；"))}` : "") +
     (C.after_start || C.after_cancel ? `<br><span class="warn">⚠️ ${C.after_start} 笔开场后成交、${C.after_cancel} 笔撤单确认后成交：撤单或到期没及时生效</span>` : "") +
@@ -1679,6 +1682,13 @@ function renderReplay(C) {
     (A ? [`<tr><td><b>实际发生的</b><br><span class="muted small">当时的撤单</span></td><td>${signed(A.pnl)}</td><td>${base ? plus(A.pnl - base.pnl) : ""}</td><td>${A.filled}</td><td>${A.both}</td><td>${shares(A.shares)}</td><td>${A.windows}</td></tr>`] : [])
       .concat((C.groups || []).map((g) => `<tr${g.current ? ' class="cur"' : ""}><td>${span(g)}${g.best ? " ★" : ""}</td><td>${signed(g.pnl)}</td>` +
         `<td>${g.current ? '<span class="muted">基准</span>' : plus(g.delta)}</td><td>${g.filled}</td><td>${g.both}</td><td>${shares(g.shares)}</td><td>${C.windows}</td></tr>`)), "还没有结束的场次");
+  const M = C.by_market || [];
+  $("cByMarket").hidden = !M.length;
+  // the advice next to the market's name: on a phone the columns past the first two are a swipe away
+  table("cMarkets", ["市场", "建议", "实际（当时的撤单）", "提前撤里最好的", "那样的盈亏", "比实际", "有成交（那样 / 实际）"], M.map((m) =>
+    `<tr><td>${esc(m.market)}</td><td class="${m.state === "change" ? "warn" : m.state === "losing" ? "bad" : m.state === "keep" ? "good" : "muted"}">${esc(m.verdict)}</td>` +
+    `<td>${signed(m.actual)}</td><td>${m.best != null ? m.best + " 秒" : "—"}</td><td>${m.best_pnl != null ? signed(m.best_pnl) : "—"}</td>` +
+    `<td>${plus(m.gain)}</td><td>${m.best_filled != null ? m.best_filled : "—"} / ${m.filled}</td></tr>`), "");
   how("cNote", C.groups && C.groups.length ? `同一批 ${C.windows} 场按「如果开场前 X 秒撤单」重算（X 秒之后的成交当作没发生），结果相同的相邻秒数合成一行，★ 是最好的一行；` +
     `「比…」一列是和${base ? base.name : "实际"}在这批场次上的差。比开场前 ${C.base} 秒更晚撤算不出来：那时单子已经撤了。` +
     (C.current != null && C.base != null && C.current < C.base ? `现在设的 ${C.current} 秒比这些场次当时撤得晚，算不出来，所以和实际比。` : "") : "");
@@ -1704,7 +1714,7 @@ function renderSummary(d, scope) {
   $("jScope").textContent = scope;
   const items = d.summary || [];
   $("jSummary").innerHTML = items.map((x, i) => {
-    const note = x.key === "cancel" && x.tone === "warn" && replayPart(d) ? "；这是筛出来的一部分场次，改之前只选一个市场或回到「全部」再看" : "";
+    const note = x.key === "cancel" && x.tone === "warn" && replayPart(d) && !(d.cancel || {}).split ? "；这是筛出来的一部分场次，改之前只选一个市场或回到「全部」再看" : "";
     return `<button type="button" class="sline ${esc(x.tone)}" data-sum="${i}"><span class="st"><b>${esc(x.head)}</b>${x.text || note ? `<span>${esc(x.text + note)}</span>` : ""}</span><span class="go" aria-hidden="true">›</span></button>`;
   }).join("") || '<p class="muted">这段时间没有记录</p>';
   for (const el of document.querySelectorAll("[data-sum]")) el.onclick = () => jump(SUMMARY_AT[items[Number(el.dataset.sum)].key] || "g-result");

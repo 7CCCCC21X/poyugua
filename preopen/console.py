@@ -225,9 +225,10 @@ class Console:
                                   market_limit=journal.MARKETS_SHOWN, market_sort=how, day_type=day)
             changes = journal.change_effects(read, now, log, coins or None, day_type=day)
             changed = {c[0] for entry in changes for c in entry["changes"]}
+            names = {k: label for k, label, _ in config.CONTROL_KEYS}
             out.update(span=info, sort=how, market_more=max(0, out["market_count"] - journal.MARKETS_SHOWN), changes=changes,
                        # the changed settings by the names the settings page gives them (the page showed PREOPEN_…)
-                       labels={k: label for k, label, _ in config.CONTROL_KEYS if k in changed},
+                       labels={k: journal.change_name(k, names) for k in changed if k in names or "|" in k},
                        apply_to=target, apply_name=mk.name_of(target) if target else "", markets=markets,
                        telegram=self.send_file_cb is not None)
             return out

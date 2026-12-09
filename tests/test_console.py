@@ -252,7 +252,9 @@ class CancelReviewTest(unittest.TestCase):
         c = journal.cancel_review(noise + late + self.records, T0 + 300 * 300, current=15)
         self.assertEqual(c["base"], 15)                           # the cancel rule's records ended 5-14.5 s ahead
         self.assertEqual(c["excluded"], 0)
-        self.assertEqual(c["windows"], 200 + 24 + 4)
+        # withdrawn 20000 s ahead, nothing bought: never in their pre-open, not quotes (12-09 review: they were 200 of
+        # the 228 windows compared)
+        self.assertEqual(c["windows"], 24 + 4)
         rows = {r["cancel_s"]: r for r in c["rows"]}
         self.assertAlmostEqual(c["actual"]["pnl"], 1.20 - 24 * 4.70, places=2)
         self.assertAlmostEqual(rows[60]["pnl"], 5.30, places=2)  # cancelling 60 s ahead drops every late fill

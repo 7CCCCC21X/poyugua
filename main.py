@@ -307,7 +307,8 @@ def review(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
                                                                                             # the same, day by day
     own = [k for k in engine.s.coins if "PREOPEN_CANCEL_SECONDS" in engine.s.market_settings.get(k, {})]
     target = sorted(coins)[0] if len(coins) == 1 else "" if not coins and not own else None
-    if rec and target is not None and day_type == "all":  # the weekend's sample, or several markets', changes nothing
+    if rec and target is not None and day_type == "all" and not j["cancel"].get("split"):
+        # the weekend's sample, or several markets' (or markets that want different times), changes nothing
         rows = [[{"text": f"{mk.name_of(target) + ' ' if target else ''}改成开场前 {journal.secs_label(rec)}撤单",
                   "callback_data": f"set_cancel_{rec}" + (f"_{target}" if target else "")}]] + rows
     return Reply(text, {"inline_keyboard": rows})

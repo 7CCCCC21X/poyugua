@@ -23,7 +23,7 @@ FILLS_KEPT = 50_000       # the 成交明细 sheet: the latest this many filled 
 
 GUIDE: tuple[tuple[str, str], ...] = (
     ("每日", "每天的成交量（份数、成交额）和盈亏：变好还是变坏；改参数前后对比（改的时间在「参数」表）"),
-    ("余额", "每天北京时间 0 点自动记的账户：现金、挂单占用、未结算持仓（按成本）、待领取、合计。「比上一次」和前一天的已结算盈亏放在一起，"
+    ("余额", "每天北京时间 0 点自动记的账户：现金、挂单合计（各场挂单共用同一笔现金，不另外占钱）、未结算持仓（按成本）、待领取、合计。「比上一次」和前一天的已结算盈亏放在一起，"
              "差额是机器人账本以外的钱（充值提现、奖励返佣、手续费、跨零点结算的场次）：对账时的期初、期末"),
     ("模型EV", "实际盈亏和模型预期（每边按 50% 胜率）的差，够不够得上「不是运气」：z 值低于 −2 说明买到的那一边赢得比五五开少；"
                "下面是曲线的每个点（累计实际、累计模型、运气范围）"),
@@ -166,7 +166,7 @@ def settings_sheet(values: dict[str, str], log: list[dict], versions: list[dict]
     return Sheet("参数", rows, bold=bold)
 
 
-BALANCE_HEAD = ["日期", "记下的时刻（北京时间）", "模式", "现金 pUSD$", "挂单占用$（含在现金里）", "挂单张数", "未结算持仓$（按成本）", "待领取$",
+BALANCE_HEAD = ["日期", "记下的时刻（北京时间）", "模式", "现金 pUSD$", "挂单合计$（各场共用现金，合计可远超现金）", "挂单张数", "未结算持仓$（按成本）", "待领取$",
                 "合计$（现金+未结算+待领取）", "比上一次$", "前一天已结算盈亏$", "差额$（充值提现、奖励、费用、跨零点结算）",
                 "待领取怎么算的"]
 
@@ -222,6 +222,7 @@ def build(records: Any, now: float, current: int | None, span: tuple[float, floa
         fills = journal.detail_table(stream(True, days=True), FILLS_KEPT)
         model_rows, model_bold = journal.model_table(review)
         weekend_rows, weekend_bold = journal.weekend_table(review)
+        replay_rows, replay_bold = journal.replay_sheet(cancel)
     return workbook([
         overview(review, label, now, mode, len(quotes) - 1, quotes_all, len(fills) - 1),
         Sheet("每日", journal.daily_table(review)),
@@ -231,10 +232,10 @@ def build(records: Any, now: float, current: int | None, span: tuple[float, floa
         Sheet("市场盈亏", journal.markets_table(review)),
         Sheet("档位", journal.price_table(review)),
         Sheet("成交时刻", journal.fill_time_table(cancel)),
-        Sheet("撤单时间", journal.replay_table(cancel) + [[]] + journal.cancel_notes(cancel)),
+        Sheet("撤单时间", replay_rows, bold=replay_bold),
         Sheet("方向", journal.side_table(review)),
         Sheet("速度", journal.speed_table(review)),
-        Sheet("改参对比", journal.changes_table(changes)),
+        Sheet("改参对比", journal.changes_table(changes, {k: label for k, label, _ in config.CONTROL_KEYS})),
         Sheet("币种", journal.coin_table(review)),
         Sheet("时段", journal.hour_table(review)),
         Sheet("成交明细", fills),
