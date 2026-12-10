@@ -172,7 +172,7 @@ class PlacementTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(x.placed, [])
         await tick(e, 5)  # the next sweep says why
         self.assertEqual(x.placed, [])
-        self.assertIn("4 场余额不够", e.budget_note)
+        self.assertIn("4 场一档也挂不上：余额 $9.00，一档就要 $9.80", e.budget_note)
 
     async def test_the_cap_takes_the_levels_that_fit_the_nearest_first(self):
         # 49x10 is $9.80 a window, 48x20 another $19.20
@@ -220,7 +220,7 @@ class PlacementTest(unittest.IsolatedAsyncioTestCase):
         await tick(e)
         await tick(e, 5)
         self.assertEqual([q["start"] for q in quotes(e)], [b])  # a has $5 left: not enough; b has all $15
-        self.assertIn("1 场余额不够", e.budget_note)
+        self.assertIn("1 场被同一场里别的挂单占了余额", e.budget_note)
 
     async def test_fills_that_drain_the_balance_lose_a_markets_orders_until_it_is_back(self):
         e, clock, pub, x = make_engine(balance="15")
@@ -241,7 +241,7 @@ class PlacementTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(e.hold(), "")  # no blanket pause: the others keep going
         await tick(e, 10)
         self.assertEqual(len(quotes(e, c["slug"])), 1)  # $5.20 cannot take $9.80: c waits
-        self.assertIn("余额不够", e.budget_note)
+        self.assertIn("1 场一档也挂不上：余额 $5.20", e.budget_note)
         x.cash += D("10")  # the winnings redeemed
         await tick(e, 31)
         await tick(e, 5)
@@ -1025,7 +1025,7 @@ class OperatorTest(unittest.IsolatedAsyncioTestCase):
         await tick(e, 5)
         self.assertTrue(verdict(e).startswith("⚠️") and "3 场没挂" in verdict(e))
         self.assertIn("资金不够 3", e.check_text())
-        self.assertIn("⚠️ 余额：$9.00，不够一场", e.check_text())
+        self.assertIn("⚠️ 余额：$9.00，不够挂满一场", e.check_text())
 
         e, clock, pub, x = make_engine()  # the exchange refuses for the account's sake
         m = pub.list_window("btc", mk.window_starts(clock.t, e.s)[0])

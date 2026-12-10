@@ -1087,14 +1087,40 @@ class Engine:
         return sum((dnum(q["price"]) * max(D(0), dnum(q["shares"]) - dnum(o.get("filled")))
                     for q in self.quotes_of(slug) for o in q["orders"].values() if o["state"] in MAY_REST), D(0))
 
+    def market_withdrawing(self, slug: str) -> D:
+        """Of market_rests(): the orders of this window's records being withdrawn (a settings change's old orders, a
+        pause), on the book till their cancel is confirmed."""
+        return sum((dnum(q["price"]) * max(D(0), dnum(q["shares"]) - dnum(o.get("filled")))
+                    for q in self.quotes_of(slug) if q["phase"] == "closing"
+                    for o in q["orders"].values() if o["state"] in MAY_REST), D(0))
+
     def market_room(self, listing: mk.Listing) -> D:
         """What more one market (window) may take. Polymarket checks each market's BUY orders against the balance on its
         own: a market's open BUYs, the new one included, may add up to the balance, and other markets' orders do not
-        count (11-13: three $49 orders in three markets rest together on a $75.10 balance). Funds are not shared, so
-        every window can be quoted with the balance one window needs."""
+        count (11-13: three $49 orders in three markets rest together on a $75.10 balance). The same balance backs every
+        window (the windows' orders in all can be many times it): a window is quoted in full with the balance one
+        window needs."""
         if self.balance is None:
             return D(0)
         return self.balance - self.market_rests(listing.slug) - self.unmanaged_usd(listing.condition_id)
+
+    def why_short(self, listing: mk.Listing, levels: list[int]) -> str:
+        """Why the first of these levels does not fit in its window's room (short_of said "balance"), the first that
+        holds: "swap", the window's own orders being withdrawn are in the way (a settings change: the old orders go
+        within seconds, the new ones follow; 12-10, BTC from 8 levels to 9: the 9th wanted at once, the old $968.80 still
+        resting, the window read "余额不够" on a $1178.80 balance); "others", orders in that market that are not the
+        bot's; "partial", the window's own resting levels and this one add up to more than the balance (the deeper
+        levels wait for money, a fill's or a claim's); "balance", the balance alone is less than this level."""
+        need = 2 * self.ms(listing.coin).levels[levels[0]].usd
+        balance = self.balance or D(0)
+        going = self.market_withdrawing(listing.slug)
+        resting = self.market_rests(listing.slug) - going
+        others = self.unmanaged_usd(listing.condition_id)
+        if going > 0 and balance - resting - others >= need:
+            return "swap"
+        if others > 0 and balance - resting >= need:
+            return "others"
+        return "partial" if resting > 0 else "balance"
 
     def cap_room(self) -> D:
         """PREOPEN_MAX_OPEN_USD: the bot's own resting orders in all at most this (the exchange does not limit the sum,
@@ -1190,8 +1216,8 @@ class Engine:
         if now - said >= FUNDS_SAY_S:
             self.funds["said"] = now
             self.problem(f"交易所现在按整个账户核对余额（新交易所 NEX）：所有挂单加起来不能超过余额。这次拒单时它算的需要是余额的 "
-                         f"{seen:.1f} 倍（本程序挂单合计 ${self.reserved():.2f}，余额 ${self.balance:.2f}）。机器人改成所有场次共用余额："
-                         "开场最近的先挂，挂不下的等前面的场次撤单后再挂。想多挂场次：充值，或在网页「参数」里减少市场、档位或"
+                         f"{seen:.1f} 倍（本程序挂单合计 ${self.reserved():.2f}，余额 ${self.balance:.2f}）。机器人改成各场分着用余额："
+                         "所有挂单合计不超过余额，开场最近的先挂，挂不下的等前面的场次撤单后再挂。想多挂场次：充值，或在网页「参数」里减少市场、档位或"
                          "提前挂单的时间", key="funds-shared")
         self.put("funds_shared", json.dumps(self.funds))
         return True
@@ -1235,9 +1261,13 @@ class Engine:
             others = self.unmanaged_usd()
             return (f"余额都被挂单占了：交易所按整个账户核对余额（余额 ${self.balance:.2f}，本程序已挂 ${self.reserved():.2f}"
                     + (f"，别的挂单 ${others:.2f}" if others else "") + f"，再挂一场要 ${need:.2f}）；前面的场次撤单后再挂")
-        mine, others = self.market_rests(listing.slug), self.unmanaged_usd(listing.condition_id)
-        return (f"余额不够这一场：余额 ${self.balance:.2f}" + (f"，这一场已挂 ${mine:.2f}" if mine else "")
-                + (f"，这一场别的挂单 ${others:.2f}" if others else "") + f"，要 ${need:.2f}（各场分别核对余额，不共用）")
+        going = self.market_withdrawing(listing.slug)
+        mine, others = self.market_rests(listing.slug) - going, self.unmanaged_usd(listing.condition_id)
+        head = {"swap": "在换单，这一场的旧单撤完就挂新单", "others": "这一场里别的挂单占了余额",
+                "partial": "余额只够这一场的前几档", "balance": "余额不够这一场的一档"}[self.why_short(listing, levels)]
+        return (f"{head}：余额 ${self.balance:.2f}" + (f"，这一场挂着 ${mine:.2f}" if mine else "")
+                + (f"，正在撤 ${going:.2f}" if going else "") + (f"，别的挂单 ${others:.2f}" if others else "")
+                + f"，再挂一档要 ${need:.2f}（同一笔余额每场都能用，只是同一场的挂单合计不能超过余额）")
 
     # ------------------------------------------------------------------ discovery
     def windows_in_range(self, now: float) -> list[tuple[int, str]]:
@@ -1381,9 +1411,10 @@ class Engine:
     def sweep(self) -> None:
         """Every listed window in range with a level to quote and not queued is queued (a hold that cleared, a level
         withdrawn, a deeper level now near, money back), the soonest first. Each market is checked against the balance
-        on its own (funds are not shared between markets) unless the exchange is seen checking the account's orders
-        together (funds_shared: the balance is shared, the soonest windows taking it first); PREOPEN_MAX_OPEN_USD, when
-        set, caps the bot's orders in all, the soonest windows taking it first."""
+        on its own (the same balance backs every window) unless the exchange is seen checking the account's orders
+        together (funds_shared: the orders in all within the balance, the soonest windows taking it first);
+        PREOPEN_MAX_OPEN_USD, when set, caps the bot's orders in all, the soonest windows taking it first. The windows
+        short of their room are told by why (why_short): a window changing its orders is not short of money."""
         if self.hold():
             self.budget_note = ""  # a hold is reported on its own
             return
@@ -1397,7 +1428,8 @@ class Engine:
                 if slots is not None and slug not in self.placing:   # a placing window's orders are counted already
                     slots -= 2 * len(levels)
         short: collections.Counter = collections.Counter()
-        least: D | None = None   # the least a window short of money needs: its market's first level, both sides
+        least: D | None = None   # of the windows short of money: the least the level they want first needs, both sides
+        full = D(0)              # of the windows quoted in part: the most a window of their markets needs in full
         for t, coin in self.windows_in_range(self.now()):
             slug = mk.slug_of(coin, t)
             if slug not in self.listings or slug in self.queued or slug in self.placing or slug in self.timers:
@@ -1413,10 +1445,14 @@ class Engine:
             levels = self.within_slots(levels, slots)
             if not levels:
                 why = self.short_of(listing, wanted, cap) or "balance"
-                short[why] += 1
                 if why == "balance":
-                    need = 2 * self.ms(coin).first.usd
-                    least = need if least is None else min(least, need)
+                    why = self.why_short(listing, wanted)
+                    if why == "balance":
+                        need = 2 * self.ms(coin).levels[wanted[0]].usd
+                        least = need if least is None else min(least, need)
+                    elif why == "partial":
+                        full = max(full, self.ms(coin).window_usd)
+                short[why] += 1
                 continue
             cap -= self.need_of(levels, coin)
             if slots is not None:
@@ -1430,9 +1466,17 @@ class Engine:
         if short["shared"]:
             parts.append(f"{short['shared']} 场等余额（交易所按整个账户核对余额：所有挂单合计不超过余额 ${self.balance or 0:.2f}，"
                          "开场最近的先挂）")
+        balance = self.balance or D(0)
+        if short["swap"]:   # not short of money: changing its orders (the old ones go, then the new ones rest)
+            parts.append(f"{short['swap']} 场在换单：这一场的旧单撤完就挂新单（同一场新旧单加起来会超过余额，所以先撤后挂）")
+        if short["others"]:
+            parts.append(f"{short['others']} 场被同一场里别的挂单占了余额（账户里不是本程序挂的买单共 ${self.unmanaged_usd():.2f}，"
+                         f"同一场的挂单合计不能超过余额 ${balance:.2f}）")
+        if short["partial"]:
+            parts.append(f"{short['partial']} 场只挂了前几档（一场挂满要 ${full:.2f}，余额 ${balance:.2f} 不够）：余额够了自动补挂深档，"
+                         "想一直挂满就充值或减少深档份数")
         if short["balance"]:
-            parts.append(f"{short['balance']} 场余额不够（余额 ${self.balance or 0:.2f}，一场的第一档要 ${least or 2 * self.s.first.usd:.2f} 起；"
-                         f"各场分别核对余额，不共用）")
+            parts.append(f"{short['balance']} 场一档也挂不上：余额 ${balance:.2f}，一档就要 ${least or 0:.2f}")
         self.budget_note = "；".join(parts)
 
     def priority(self, slug: str) -> tuple[int, int, int]:
@@ -4120,7 +4164,7 @@ class Engine:
         lines = [
             f"📌 Polymarket 涨跌预挂 · {self.s.mode()}" + (f" · ⏸ 已暂停（{self.pause_text()}）" if self.paused else ""),
             f"市场：{' '.join(mk.name_of(x) for x in self.s.coins) or '无'}",
-            f"每边：{self.s.levels_text()}（post-only GTD）；每场占用 ${self.s.window_usd:.2f}（各场分别核对余额，不共用）",
+            f"每边：{self.s.levels_text()}（post-only GTD）；每场占用 ${self.s.window_usd:.2f}（同一笔余额每场都能用，一场的挂单合计不超过余额就能挂）",
             f"时间：开场前 {self.s.ahead_s // 60} 分钟内的场次；开场前 {self.s.cancel_s} 秒撤单，{self.s.expiry_s} 秒到期，"
             f"{self.s.entry_s} 秒内不新挂" + self.s.weekend_text(),
             *(f"单独设置：{mk.name_of(k)} {self.own_text(k)}" for k in self.s.coins if k in self.s.per_market),
@@ -4255,12 +4299,13 @@ class Engine:
             lines.append(f"⚠️ 余额：${self.balance:.2f}，但 {now - self.balance_at:.0f} 秒没读到新的（读余额一直失败）")
         elif self.balance < high:
             short = [mk.name_of(k) for k, need in needs.items() if self.balance < need]
-            lines.append(f"⚠️ 余额：${self.balance:.2f}，" + ("不够一场" if self.balance < low else
-                         f"不够 {'、'.join(short[:3])}{f' 等 {len(short)} 个市场' if len(short) > 3 else ''} 挂一场")
-                         + f"（每场 {each}{'，看市场' if low != high else ''}）")
+            lines.append(f"⚠️ 余额：${self.balance:.2f}，" + ("不够挂满一场" if self.balance < low else
+                         f"不够 {'、'.join(short[:3])}{f' 等 {len(short)} 个市场' if len(short) > 3 else ''} 挂满一场")
+                         + f"（每场 {each}{'，看市场' if low != high else ''}）：每场放得下几档挂几档，其余的等余额够了再挂")
         else:
             lines.append(f"✅ 余额：${self.balance:.2f}（{now - self.balance_at:.0f} 秒前读到），每场 {each}"
-                         f"{'（看市场）' if low != high else ''}，成交缓冲 ${self.balance - high:.2f}")
+                         f"{'（看市场）' if low != high else ''}，同一笔余额每场都能用；成交缓冲 ${self.balance - high:.2f}"
+                         "（成交花掉的钱超过它，新挂的场次先挂前几档）")
         if self.balance_log:
             b = self.balance_log[-1]
             lines.append(f"ℹ️ 记账：{b['day'][5:]} {mk.hm(float(b['at']))[6:]} 记的合计 ${float(b['total']):.2f}（现金 ${float(b['cash']):.2f}"
@@ -4272,7 +4317,7 @@ class Engine:
                      + (f"；账户里另有 {len(self.unmanaged)} 张别的挂单 ${self.unmanaged_usd():.2f}" if self.unmanaged else ""))
         if self.funds_shared():
             lines.append(f"ℹ️ 资金：交易所按整个账户核对余额（{mk.hm(float(self.funds.get('since') or now))} 起看到），"
-                         "所有挂单共用余额，开场最近的先挂；每天重新确认一次")
+                         "各场分着用余额（所有挂单合计不超过余额），开场最近的先挂；每天重新确认一次")
         if self.slots() is not None:
             lines.append(f"ℹ️ 挂单数：交易所的上限按 {self.order_limit.get('limit')} 张算（{mk.hm(float(self.order_limit.get('at') or now))} "
                          f"被拒时记下），现在 {self.open_count()} 张，留 {ORDER_LIMIT_MARGIN} 张余量；"

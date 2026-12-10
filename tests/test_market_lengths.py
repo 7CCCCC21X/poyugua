@@ -214,23 +214,23 @@ class LeftoversTest(unittest.IsolatedAsyncioTestCase):
         clock.t = T0 + 400
         await tick(e)
         await tick(e, 5)                                                                  # the next sweep says why
-        self.assertIn("2 场余额不够", e.budget_note)
-        self.assertIn("一场的第一档要 $6.00 起", e.budget_note)                            # 30¢ × 10 × 2, not 49¢'s $9.80
+        self.assertIn("2 场一档也挂不上", e.budget_note)
+        self.assertIn("一档就要 $6.00", e.budget_note)                                    # 30¢ × 10 × 2, not 49¢'s $9.80
 
     async def test_the_check_and_the_page_say_each_markets_need(self):
         own = {"btc:15m": {"PREOPEN_SHARES": "30"}}                                       # 49¢ × 30 × 2 = $29.40
         s = settings(PREOPEN_MARKETS="btc,btc:15m", PREOPEN_MARKET_SETTINGS=json.dumps(own))
         e, *_ = make_engine(s, balance="20")
         await e.account_once()
-        self.assertIn("⚠️ 余额：$20.00，不够 BTC 15分钟 挂一场（每场 $9.80～$29.40，看市场）", e.check_text())
+        self.assertIn("⚠️ 余额：$20.00，不够 BTC 15分钟 挂满一场（每场 $9.80～$29.40，看市场）：每场放得下几档挂几档", e.check_text())
         r = e.report()
         self.assertEqual((r["window_usd"], r["window_low"], r["window_high"], r["buffer"]), (9.8, 9.8, 29.4, -9.4))
         rich, *_ = make_engine(s, balance="100")
         await rich.account_once()
-        self.assertIn("每场 $9.80～$29.40（看市场），成交缓冲 $70.60", rich.check_text())
+        self.assertIn("每场 $9.80～$29.40（看市场），同一笔余额每场都能用；成交缓冲 $70.60", rich.check_text())
         alone, *_ = make_engine(settings(), balance="100")
         await alone.account_once()
-        self.assertIn("每场 $9.80，成交缓冲 $90.20", alone.check_text())                   # one figure, as before
+        self.assertIn("每场 $9.80，同一笔余额每场都能用；成交缓冲 $90.20", alone.check_text())    # one figure, as before
 
     def test_the_exports_replay_against_the_markets_own_cancel_time(self):
         from unittest import mock

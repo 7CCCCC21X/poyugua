@@ -956,7 +956,7 @@ function renderTop(d) {
   const t = d.today || {};
   const going = d.withdrawing || 0;   // of the resting orders, those being withdrawn (on the book till the cancel is confirmed)
   $("bar").innerHTML = [`挂着 <b>${d.windows}</b> 场 <b>${d.resting - going}</b> 张` + (going ? ` <span class="muted">另有 ${going} 张正在撤</span>` : ""), `余额 <b>${money(d.balance)}</b>`,
-    `每场占用 ${perWindow(d)}` + (d.buffer != null && d.buffer < 0 ? ` <span class="warn">${someShort(d) ? "有的市场余额不够一场" : "余额不够一场"}</span>` : ""), `今日盈亏 ${signed(t.pnl || 0)}`, d.unknown ? `<span class="warn">状态不明 ${d.unknown}</span>` : "", `更新 ${esc(d.now_text)}`]
+    `每场占用 ${perWindow(d)}` + (d.buffer != null && d.buffer < 0 ? ` <span class="warn">${someShort(d) ? "有的市场余额不够挂满一场" : "余额不够挂满一场"}</span>` : ""), `今日盈亏 ${signed(t.pnl || 0)}`, d.unknown ? `<span class="warn">状态不明 ${d.unknown}</span>` : "", `更新 ${esc(d.now_text)}`]
     .filter(Boolean).map((x) => `<span>${x}</span>`).join("");
   $("pauseBtn").disabled = d.paused; $("resumeBtn").disabled = !d.paused;
   $("stamp").textContent = "北京时间 " + d.now_text;
@@ -981,8 +981,8 @@ function renderOverview(d) {
   $("cards").innerHTML = [
     card("挂着", `${d.windows} 场`, `${d.resting - (d.withdrawing || 0)} 张单，合计 ${money(d.reserved - (d.withdrawing_usd || 0))}` + (d.unknown ? `，<span class="warn">${d.unknown} 张状态不明</span>` : "") +
       (d.withdrawing ? `<br><span class="muted">另有 ${d.withdrawing} 张正在撤（${money(d.withdrawing_usd)}），撤完就不算了</span>` : "")),
-    card("余额", money(d.balance), `每场占用 ${perWindow(d)}，各场不共用` + (d.buffer == null ? "" :
-      d.buffer < 0 ? `<br><span class="warn">${someShort(d) ? "有的市场不够一场，那些挂不了" : "不够一场，挂不了"}</span>` : `<br>成交缓冲 ${money(d.buffer)}`) +
+    card("余额", money(d.balance), `每场占用 ${perWindow(d)}，同一笔余额每场都能用` + (d.buffer == null ? "" :
+      d.buffer < 0 ? `<br><span class="warn">${someShort(d) ? "有的市场不够挂满一场，放得下几档挂几档" : "不够挂满一场，放得下几档挂几档"}</span>` : `<br>成交缓冲 ${money(d.buffer)}`) +
       (d.settings.max_open ? `<br>挂单合计上限 ${money(d.settings.max_open)}` : "")),
     card("今天成交", `${t.fills || 0} 场`, `双边 ${t.both || 0}，已结算 ${t.settled || 0}`),
     card("今天盈亏", signed(t.pnl || 0), "已结算部分"),
@@ -994,7 +994,7 @@ function renderOverview(d) {
   const s = d.settings;
   const nxt = d.next_listing ? `${d.next_listing.start}（预计 ${d.next_listing.expected} 发布）` : "范围内都已发布";
   $("info").innerHTML = [
-    ["市场", d.coins.join(" ") || "无"], ["每边", d.levels + `（每场占用 ${money(d.window_usd)}，各场分别核对余额、不共用）`],
+    ["市场", d.coins.join(" ") || "无"], ["每边", d.levels + `（每场占用 ${money(d.window_usd)}；同一笔余额每场都能用，一场的挂单合计不超过余额就能挂）`],
     ["范围内", d.coverage ? d.coverage.text : "—"],
     ["时间", `开场前 ${s.ahead_min} 分钟内的场次；开场前 ${s.cancel_s} 秒撤单、${s.expiry_s} 秒到期、${s.entry_s} 秒内不新挂` + (s.weekend_text ?? (s.weekend ? "" : "；周末不挂"))],
     ...(d.own || []).map((o) => ["单独设置", `${o.market}：${o.text}`]),

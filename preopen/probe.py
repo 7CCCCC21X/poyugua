@@ -115,7 +115,7 @@ async def probe(settings: Settings, pub: PublicApi, hours: float = 1.0, now: flo
     full = capital_note(plans)
     needs = sorted({p.s.window_usd for p in plans.values()})
     each = f"${needs[0]:.2f}" if len(needs) == 1 else f"${needs[0]:.2f}～${needs[-1]:.2f}（看市场）"
-    lines.append(f"资金：范围内 {windows} 场，每场挂满要 {each}。Polymarket 按市场分别核对余额、各场不共用，"
+    lines.append(f"资金：范围内 {windows} 场，每场挂满要 {each}。Polymarket 按市场分别核对余额、同一笔余额每场都能用，"
                  f"余额 ≥ ${needs[-1]:.2f} 就能把这 {windows} 场全挂上（挂单合计 ${full:,.2f}）；"
                  f"多出来的余额是成交的缓冲（成交花掉余额，余额低于一场的挂单合计时，交易所会撤掉那些场次的单）")
     if settings.max_open_usd:
