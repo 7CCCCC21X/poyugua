@@ -114,6 +114,9 @@ async def probe(settings: Settings, pub: PublicApi, hours: float = 1.0, now: flo
     windows = sum(len(p.starts) for p in plans.values())
     full = capital_note(plans)
     needs = sorted({p.s.window_usd for p in plans.values()})
+    if not needs:   # PREOPEN_MARKETS=none: no market is quoted, so there is no window's need to speak of
+        lines.append("资金：现在一个市场都不挂（PREOPEN_MARKETS=none），没有要挂的场次")
+        return "\n".join(lines)
     each = f"${needs[0]:.2f}" if len(needs) == 1 else f"${needs[0]:.2f}～${needs[-1]:.2f}（看市场）"
     lines.append(f"资金：范围内 {windows} 场，每场挂满要 {each}。Polymarket 按市场分别核对余额、同一笔余额每场都能用，"
                  f"余额 ≥ ${needs[-1]:.2f} 就能把这 {windows} 场全挂上（挂单合计 ${full:,.2f}）；"

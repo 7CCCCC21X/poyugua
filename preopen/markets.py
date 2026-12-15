@@ -288,7 +288,8 @@ def winner(m: dict) -> str | None:
         return None
     outcomes = json_list(m.get("outcomes")) or []
     prices = json_list(m.get("outcomePrices")) or []
-    if len(outcomes) != 2 or len(prices) != 2 or sorted(dec(p) for p in prices) != [0, 1]:
+    if len(outcomes) != 2 or len(prices) != 2 or any(dec(p) is None for p in prices) \
+            or sorted(dec(p) for p in prices) != [0, 1]:   # a price that is no number: not a result (sorting it raised)
         return None
     for outcome, price in zip(outcomes, prices):
         if dec(price) == 1:

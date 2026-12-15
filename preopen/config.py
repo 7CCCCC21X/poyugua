@@ -12,6 +12,7 @@ import stat
 from dataclasses import dataclass, field, replace
 from decimal import Decimal as D, InvalidOperation
 from pathlib import Path
+from typing import Any
 
 # The 5-minute up/down series quoted by default: the markets btc/eth/sol/xrp/doge/hype/bnb-updown-5m-<start>.
 COINS = ("btc", "eth", "sol", "xrp", "doge", "hype", "bnb")
@@ -59,6 +60,8 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
                          "查不到记录、也没成交的单计入别处成批撤单；FAILED 成交结束后等 30 分钟再去掉；成交按编号加订单号去重；"
                          "认得 NEX 的拒单原话；交易所按整个账户核对余额时各场分着用余额；记下挂单数上限；"
                          "授权不是最大时每天提醒，因授权被拒时 V2 的只停 V2 市场"),
+    ("2026-12-15 23:52", "网页上手动撤的那一档，撤的时候下单请求已经发出、又被交易所拒回（比如 429 限流）的，不再重挂；"
+                         "判为没发出的单在这一场结算之后才找回成交的，这一场重新结算（盈亏补上这笔成交，没领的赢单照常领）"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration

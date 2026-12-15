@@ -1845,7 +1845,12 @@ class Engine:
                 # ever left on the book unmanaged.
                 if self.ghost_sent(q):
                     self.keep_ghosts()
-                self.forget(q)
+                if q.get("manual"):
+                    # withdrawn by hand while its request was out (the answer a 429, say): the record stays, closing,
+                    # with its mark, as when its orders were never sent (above); forgotten, the window was quoted again
+                    self.save(q)
+                else:
+                    self.forget(q)
                 if account:  # the account's refusal: everything waits (escalating), nothing is struck off
                     self.refused_at[slug] = done
                     self.recent_refusals.append((done, slug, account[0]))
@@ -2228,10 +2233,23 @@ class Engine:
         key = f"{rec['key']}~{pair[2:10]}"
         q = self.ledger.rows.get(key) or {**json.loads(json.dumps(rec)), "key": key}   # its other side may be back already
         now = self.now()
-        q.update(phase="closed" if q.get("phase") != "settled" else "settled", closed_at=q.get("closed_at") or now,
-                 reason="判为没发出的单其实挂上了（按订单哈希找回）", placed=q.get("placed") or float(q.get("created") or now))
         o = q["orders"][side]
-        o.update(state="final", id=oid, hash=h, filled=str(bought), first_fill=now, gone=now, final_at=now,
+        settled = q.get("phase") == "settled"
+        if settled and abs(bought - dnum(o.get("filled"))) > FILLS_TOLERANCE:
+            # the window settled with its other side, back first, and without this fill (its trades could not be read
+            # then, or the settlement's check of them would have found it): settled again with it, so that its cost and
+            # what it was paid are in the P&L, its fills' times are read and its win is claimed. It stayed settled as it
+            # was: a loss on record for a window that won, the win never claimed. What was owed or claimed then
+            # stands (settle_pass); a result not readable now is said RESULT_LATE_S from now, not at once
+            settled = False
+            q["resettle"] = q.get("redeem") or "none"
+            q["late_said"] = now
+            for k in ("fills_logged", "fill_log_tries", "result_retry"):
+                q.pop(k, None)
+        q.update(phase="settled" if settled else "closed", closed_at=q.get("closed_at") or now,
+                 reason="判为没发出的单其实挂上了（按订单哈希找回）", placed=q.get("placed") or float(q.get("created") or now))
+        # the moment of its first fill as the settlement's trades told it, when they did: not replaced by this read's
+        o.update(state="final", id=oid, hash=h, filled=str(bought), first_fill=o.get("first_fill") or now, gone=now, final_at=now,
                  seen=[[round(now, 3), str(bought)]], by_trades=by_trades,
                  note="判为没发出的单其实挂上了：按" + ("成交记录" if by_trades else "订单哈希") + "找回成交")
         self.by_id[o["id"]] = (key, side)
@@ -3064,6 +3082,7 @@ class Engine:
         prices: dict[str, str] = {}
         logs: dict[str, Any] = {}
         told: dict[str, list[tuple[dict, dict]]] = {}
+        redone: set[str] = set()
         for q in self.open_quotes():
             if q["phase"] != "closed":
                 continue
@@ -3107,8 +3126,13 @@ class Engine:
             foreign = bool(q.get("foreign"))   # another account's (改绑): its result for the record; not claimed from here
             auto = self.s.auto_redeem and self.x.live and not foreign
             why = self.x.redeem_problem() if auto and payout > 0 else ""
-            q.update(phase="settled", result=win, pnl=float(payout - cost), settled_at=now,
-                     redeem="none" if foreign or payout <= 0 else "pending" if auto and not why else "manual")
+            redeem = "none" if foreign or payout <= 0 else "pending" if auto and not why else "manual"
+            again = str(q.pop("resettle", None) or "")   # settled before, without a fill found since (restore_ghost)
+            if again:
+                redone.add(slug)
+                if again != "none":   # owed or claimed then: that claim is the market's whole position, this fill's too
+                    redeem, why = again, ""
+            q.update(phase="settled", result=win, pnl=float(payout - cost), settled_at=now, redeem=redeem)
             if why:  # claimed after a restart that brings the key. Not said now: Polymarket claims most wallets' wins
                 q["redeem_error"] = why   # itself half a minute after the end; one the account still holds CLAIM_LATE_S
                                           # on is said then (reconcile_claims; 12-06: said for every win, needlessly)
@@ -3118,13 +3142,15 @@ class Engine:
             if win == mk.SPLIT:
                 self.problem(f"{mk.window_name(q['coin'], q['start'])} 按 50/50 结算（没有输赢），两边每份都按 50¢ 算", key="split")
             told.setdefault(slug, []).append((q, filled))
-        for done in told.values():
+        for slug, done in told.items():
             q, win = done[0][0], done[0][0]["result"]
             up = sum((f.get("up", D(0)) for _, f in done), D(0))
             down = sum((f.get("down", D(0)) for _, f in done), D(0))
             levels = f"{len(done)} 档" if len(done) > 1 else ""
-            self.notify(f"结算 {mk.window_name(q['coin'], q['start'])}：结果{mk.RESULT_CN[win]}，"
-                        f"{levels}成交 涨 {mk.fmt(up)} / 跌 {mk.fmt(down)}，盈亏 {sum(p['pnl'] for p, _ in done):+.2f} 美元")
+            again = slug in redone   # settled before without a fill found since: said as that, or it reads as a second window
+            self.notify(f"{'重新结算' if again else '结算'} {mk.window_name(q['coin'], q['start'])}：结果{mk.RESULT_CN[win]}，"
+                        f"{levels}成交 涨 {mk.fmt(up)} / 跌 {mk.fmt(down)}，盈亏 {sum(p['pnl'] for p, _ in done):+.2f} 美元"
+                        + ("（补上了后来找回的成交，这一场以这次为准）" if again else ""))
 
     def redeem_again(self) -> int:
         """At start: a claim given up on (six failures), or left for the website for want of a Relayer key, is tried
@@ -4022,8 +4048,10 @@ class Engine:
                 if o["state"] == "unknown":
                     out.append({"what": "状态不明的单", "window": mk.window_name(q["coin"], q["start"]), "side": mk.SIDES_CN[side],
                                 "since": mk.span(now - float(o.get("sent") or now)), "note": o.get("note") or o.get("error") or ""})
+            if q["phase"] != "closing":   # the market's settings looked up only for a record being withdrawn (12-15: for
+                continue                   # every open record, half of the report's time with thousands resting)
             ms = self.ms(q["coin"])
-            if q["phase"] == "closing" and now > q["start"] - ms.cancel_s + min(60, CANCEL_LATE_WARN_S, max(0.5, (ms.cancel_s - ms.expiry_s) / 2)) \
+            if now > q["start"] - ms.cancel_s + min(60, CANCEL_LATE_WARN_S, max(0.5, (ms.cancel_s - ms.expiry_s) / 2)) \
                     and now < q["start"] - ms.expiry_s and any(o["state"] in MAY_REST for o in q["orders"].values()):
                 out.append({"what": "撤单还没确认", "window": mk.window_name(q["coin"], q["start"]), "side": "",
                             "since": mk.span(now - float(q.get("closing_at") or now)), "note": q.get("reason") or ""})

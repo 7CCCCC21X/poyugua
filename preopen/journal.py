@@ -136,6 +136,14 @@ def custom_span(frm: str, to: str, now: float) -> tuple[float, float]:
     hi, timed = parse_when(to, now)
     if not timed:
         hi += 86400
+    this_year = dt.datetime.fromtimestamp(now, mk.BEIJING).year
+    if hi <= lo and dt.datetime.fromtimestamp(lo, mk.BEIJING).year == this_year \
+            and not WHEN.match(to.strip().replace("/", "-").replace("：", ":")).group(1):
+        # an end without a year, later than tomorrow, was read as last year's and so before a start in this year
+        # (12-01 12-31 typed on 12-15: this month so far, refused as ending before it starts): this year's
+        hi, timed = parse_when(f"{this_year}-{to.strip()}", now)
+        if not timed:
+            hi += 86400
     if hi <= lo:
         raise ValueError("结束时间要晚于开始时间")
     return lo, hi

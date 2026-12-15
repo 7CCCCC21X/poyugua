@@ -491,7 +491,10 @@ class Console:
             # (audit 12-07)
             return await self.switch_live(new, trial)
         previous = self.overrides
-        config.save_overrides(self.path, trial)
+        try:
+            config.save_overrides(self.path, trial)
+        except OSError as error:   # the disk full, the volume gone: nothing saved, nothing applied, and said so
+            return False, f"没保存：设置文件写不进去（{error}）"
         self.overrides = trial
         if new.live != old.live:
             ok, text = await self.switch_live(new)
@@ -558,7 +561,10 @@ class Console:
             return False, f"没保存：{error}"
         old = self.engine.s
         diff = settings_diff(old, new)
-        config.save_overrides(self.path, trial)
+        try:
+            config.save_overrides(self.path, trial)
+        except OSError as error:   # the disk full, the volume gone: nothing saved, nothing applied, and said so
+            return False, f"没保存：设置文件写不进去（{error}）"
         self.overrides = trial
         self.engine.apply_settings(new, via=f"{via}：{what}")
         self.forget()
