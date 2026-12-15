@@ -8,3 +8,6 @@ httpx[http2]==0.28.1
 # The ECDSA library eth-keys signs with when it is installed (libsecp256k1), in place of its pure-Python one: an order
 # signed in 1.0 ms, not 6.2 (measured 11-25, Python 3.12; the signatures verify alike). Nothing imports it by name.
 coincurve==21.0.0
+# Polymarket's public market WebSocket (preopen/feed.py: the announcement of a new market, the moment its first order
+# is sent); already an SDK dependency, the version the lock holds.
+websockets==15.0.1

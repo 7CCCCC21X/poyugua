@@ -62,6 +62,9 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
                          "授权不是最大时每天提醒，因授权被拒时 V2 的只停 V2 市场"),
     ("2026-12-15 23:52", "网页上手动撤的那一档，撤的时候下单请求已经发出、又被交易所拒回（比如 429 限流）的，不再重挂；"
                          "判为没发出的单在这一场结算之后才找回成交的，这一场重新结算（盈亏补上这笔成交，没领的赢单照常领）"),
+    ("2026-12-16 01:16", "第一张单在交易所广播新市场（new_market）的那一刻就发，不等满固定秒数（PREOPEN_OPEN_PUSH，默认开）；"
+                         "广播前被拒 invalid token id 的，广播一到马上重发；交易所暂停收新单（503 / 425）时隔 2、4、8、16、30 秒再试，"
+                         "不再一律 30 秒"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration
@@ -103,6 +106,8 @@ class Settings:
     entry_s: int = 300                 # no new order this close to the start
     open_delay_s: float | None = None  # a market just seen open: its first order this long after (None: by its version,
                                        # the engine's OPEN_SETTLE_V2_S / OPEN_SETTLE_S; PREOPEN_OPEN_DELAY_SECONDS)
+    open_push: bool = True             # ...or the moment Polymarket announces the market on its public feed, if that
+                                       # comes first (PREOPEN_OPEN_PUSH; off: the wait above alone)
     max_open_usd: D = D("0")           # the bot's own resting orders in all at most this (0 = no cap; markets don't share)
     max_exposure_usd: D = D("0")       # the worst case of the unsettled positions (one-sided fills) at most this (0 = off)
     max_daily_loss_usd: D = D("0")     # today's settled loss at most this, then no new quote until Beijing midnight (0 = off)
@@ -575,6 +580,7 @@ def from_env(env: dict[str, str] | None = None) -> Settings:
         workers=parse_int("PREOPEN_WORKERS", g("PREOPEN_WORKERS"), 8, 1, 16),
         auto_redeem=parse_bool("PREOPEN_AUTO_REDEEM", g("PREOPEN_AUTO_REDEEM"), True),
         cancel_on_exit=parse_bool("PREOPEN_CANCEL_ON_EXIT", g("PREOPEN_CANCEL_ON_EXIT"), False),
+        open_push=parse_bool("PREOPEN_OPEN_PUSH", g("PREOPEN_OPEN_PUSH"), True),
         paper_balance=parse_decimal("PAPER_BALANCE_USD", g("PAPER_BALANCE_USD"), D("1000"), D("0"), D("100000000")),
         db_path=(g("PREOPEN_DB") or "data/preopen.sqlite3").strip(),
         private_key=private_key,
@@ -635,10 +641,14 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("PREOPEN_ENTRY_SECONDS", "距开场不足几秒不再新挂", "至少比撤单多 60 秒、比到期多 150 秒（GTD 订单要求到期在 3 分钟后；默认 300）"),
     ("PREOPEN_WEEKEND", "周末也挂", "off = 北京时间周六 00:00 到周一 08:00 开始的场次不挂；btc = 周末只挂 BTC（5 分钟、15 分钟、1 小时都算），别的币周末不挂"),
     ("PREOPEN_OPEN_DELAY_SECONDS", "开放后等几秒发第一张单",
-     "0～10 秒：新市场开放（交易所说能下单）后等这么多秒再发第一张单。空 = 自动（" + OPEN_DELAY_AUTO + "）。"
-     "发早了可能被拒成 invalid token id（交易所还没登记这一场的代币；11-25 实测连带整个账户后面几秒的单都被拒）；"
-     "3 秒正好赶上开盘那一波别的机器人的单，几乎每次先被 429 让等 1～2 秒（12-06 实测）。"
+     "0～10 秒：新市场开放（交易所说能下单）后，交易所的新市场推送还没到时，等满这么多秒就发第一张单；推送先到就按推送发"
+     "（见下一项）。空 = 自动（" + OPEN_DELAY_AUTO + "）。"
+     "发早了可能被拒成 invalid token id（交易所还没登记这一场的代币）：被拒后推送一到马上重发，没推送就 2 秒后重发。"
      "想排得更靠前，先在「按市场单独设置」里给一个市场试 0.3～2 秒，看 🩺 体检【最近开盘】按秒数分开的对比：几场被拒、几秒挂上、挂上时同价前面排了多少份"),
+    ("PREOPEN_OPEN_PUSH", "新市场推送一到就发第一张单",
+     "on = 交易所在公开行情里广播新市场（new_market）的那一刻就发第一张单，不等满上面的秒数。12-16 凌晨实测：广播比「能下单」晚 "
+     "0.9～4 秒，别的机器人的单在广播后 4～7 毫秒就挂上；固定等 3 秒时，广播来得早的场次要比第一波晚 1 秒多。"
+     "没收到广播（连接断了）时仍按上面的秒数发。off = 只按上面的秒数发"),
     ("PREOPEN_MAX_OPEN_USD", "挂单合计上限（$）", "0 = 不限。Polymarket 按市场分别核对余额：每一场的挂单合计不超过余额就能挂，"
      "同一笔余额每场都能用，所以余额够一场就能挂全部场次，挂单合计可以是余额的很多倍。设了这个数，本程序全部挂单合计最多这么多，开场最近的先挂"),
     ("PREOPEN_MAX_EXPOSURE_USD", "持仓最坏亏损上限（$）", "0 = 不限：还没结算的场次里，单边成交（没配对的份数）最坏会亏的钱到了这个数，就不再新挂，并撤掉会加大单边风险的挂单（成交少的那一边只留够配平的），结算后自动恢复"),
@@ -673,6 +683,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_WEEKEND": {"kind": "choice", "group": "预挂", "options": [["on", "on 周末照挂"], ["off", "off 周末不挂"], ["btc", "btc 周末只挂 BTC"]]},
     "PREOPEN_OPEN_DELAY_SECONDS": {"kind": "text", "group": "预挂", "presets": ["", "0.3", "1", "2", "3"], "unit": "秒",
                                    "empty": "自动（" + OPEN_DELAY_AUTO + "）", "placeholder": "秒数，如 0.3"},
+    "PREOPEN_OPEN_PUSH": {"kind": "choice", "group": "预挂", "options": [["on", "on 推送一到就发"], ["off", "off 只按固定秒数"]]},
     "PREOPEN_MAX_OPEN_USD": {"kind": "number", "group": "资金", "presets": ["0", "50", "100", "500", "1000", "5000", "20000"], "unit": "$", "zero": "不限"},
     "PREOPEN_MAX_EXPOSURE_USD": {"kind": "number", "group": "资金", "presets": ["0", "20", "50", "100", "500"], "unit": "$", "zero": "不限"},
     "PREOPEN_MAX_DAILY_LOSS_USD": {"kind": "number", "group": "资金", "presets": ["0", "20", "50", "100", "500"], "unit": "$", "zero": "不限"},
@@ -874,6 +885,7 @@ def current_values(s: Settings) -> dict[str, str]:
         "PREOPEN_ENTRY_SECONDS": str(s.entry_s),
         "PREOPEN_WEEKEND": "on" if s.weekend else (",".join(s.weekend_coins) or "off"),
         "PREOPEN_OPEN_DELAY_SECONDS": "" if s.open_delay_s is None else fmt_num(D(str(s.open_delay_s))),
+        "PREOPEN_OPEN_PUSH": "on" if s.open_push else "off",
         "PREOPEN_MAX_OPEN_USD": fmt_num(s.max_open_usd),
         "PREOPEN_MAX_EXPOSURE_USD": fmt_num(s.max_exposure_usd),
         "PREOPEN_MAX_DAILY_LOSS_USD": fmt_num(s.max_daily_loss_usd),

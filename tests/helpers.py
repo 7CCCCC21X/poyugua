@@ -22,6 +22,17 @@ async def _no_network(self, request, *args, **kwargs):  # any real request fails
 
 httpx.AsyncClient.send = _no_network
 
+from preopen import feed as _feed  # noqa: E402
+
+
+real_dial = _feed.dial   # (for the one test that dials a server of its own on 127.0.0.1)
+
+
+def _no_dial(url):  # nor is the public feed ever connected from a test: one that needs a connection gives its own
+    raise OSError(f"network disabled in tests: {url}")
+
+_feed.dial = _no_dial
+
 from preopen import config, markets as mk  # noqa: E402
 from preopen.engine import Engine  # noqa: E402
 from preopen.exchange import PaperExchange  # noqa: E402

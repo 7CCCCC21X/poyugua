@@ -32,6 +32,7 @@ from preopen import config, export as xls, journal, refusals, region
 from preopen import markets as mk
 from preopen.engine import EXPIRED_MARGIN_S, Engine
 from preopen.exchange import LiveExchange, PaperExchange
+from preopen.feed import MarketFeed
 from preopen.gamma import PublicApi
 from preopen.ledger import MAY_REST, Ledger
 from preopen.probe import probe
@@ -692,6 +693,9 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
                    admins=settings.telegram_admins)
           if settings.telegram_token and settings.telegram_chat else None)
     engine = Engine(settings, exchange, pub, ledger, notify=tg.send if tg else None)
+    # Polymarket's public feed of new markets: a market's first order goes the moment it is announced, not a fixed wait
+    # after the opening was seen (PREOPEN_OPEN_PUSH; read at each use: the page switches it without a restart)
+    engine.feed = MarketFeed(engine.on_new_market, clock=engine.now, enabled=lambda: engine.s.open_push)
     for note in settings.notes:
         LOG.warning(note)
     for note in dropped or []:   # on the page's 最近的问题 too; the hold below says them

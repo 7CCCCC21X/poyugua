@@ -33,6 +33,16 @@ BATCH = 15                      # POST /orders takes 1 to 15 orders
 POSTS_IN_FLIGHT = 1             # the account's order POSTs at a time: the CLOB times out bursts of concurrent submissions
                                 # from one account ("order timed out", docs); what waits meanwhile goes in the next batch
 TIMED_OUT_WAIT_S, TIMED_OUT_MAX_S = 5.0, 60.0   # after "order timed out": no new order this long, doubling while it lasts
+# The exchange itself not taking new orders (a 503 "trading is disabled" or cancel-only, a 425 while the matching engine
+# restarts): asked again after PAUSE_WAITS, each refusal in a row the next one on, an accepted order starting it afresh;
+# what the exchange says itself (Retry-After: a 425's 1 s, post-only mode's) goes first. Docs (resources/error-codes;
+# nex/trading-reference): "pause new submissions"; for a restart "honour Retry-After, otherwise start at 1-2 seconds and
+# back off". It was a flat 30 s without a Retry-After: 12-15 23:37 the page said "接口冷却中（trading_disabled：前一批被拒，
+# 没发，还有 18 秒）" (read as a rate limit, the exchange's words lost), and once the exchange took orders again the next
+# opening could wait out most of half a minute.
+PAUSE_CODES = {"trading_disabled", "cancel_only", "post_only", "restarting"}
+PAUSE_WAITS = (2.0, 4.0, 8.0, 16.0, 30.0)
+PAUSE_FORGOTTEN_S = 900.0       # no such refusal for this long: the next one is the first of a new pause
 # the per-signer order bucket of each tier (docs: api-reference/trading-rate-limits): tokens/s, burst
 TIER_LIMITS = {"standard": (40, 60), "copper": (60, 90), "bronze": (80, 120), "silver": (200, 300), "gold": (400, 600),
                "platinum": (450, 675), "diamond": (525, 787), "elite": (600, 900)}
@@ -231,6 +241,14 @@ class Cancelled:
     throttle: tuple[str, float] | None = None   # a later chunk was refused (429, restart): (reason, seconds); its ids are in neither list
     unanswered: set[str] = field(default_factory=set)   # ids of the chunks not answered (refused, failed): asked again
     error: str = ""                                     # why a later chunk failed (not a refusal before processing)
+
+
+def not_sent_after(stopped: Placed, spec: "OrderSpec", order: Any, h: str) -> Placed:
+    """The answer of an order kept back because an earlier request was refused before processing: not one byte of it was
+    sent; the refusal's code and wait, and its words after "前一批被拒，没发" (the words alone were given: the page then
+    said why nothing was sent without what the exchange had said)."""
+    return Placed(spec.ref, "not_sent", code=stopped.code, hash=h, salt=int(order.salt), wait=stopped.wait, sent=False,
+                  message="前一批被拒，没发" + (f"：{stopped.message}" if stopped.wait > 0 and stopped.message else ""))
 
 
 def held(results: Any) -> Placed | None:
@@ -510,6 +528,8 @@ class LiveExchange:
         self._senders: list[asyncio.Task] = []
         self._wake: asyncio.Event | None = None
         self._timeouts = 0              # "order timed out" answers in a row
+        self._pauses = 0                # the exchange's own "no new orders" answers in a row (PAUSE_CODES; pause_wait)
+        self._paused_at = 0.0           # ...and when the last one came (monotonic)
         self._epoch = 0                 # one more at each drop_unsent: what was signed or taken by the sender before it
         self._stopped = False           # is not sent after it (audit 12-07); stop_sending: nothing at all from then on
 
@@ -772,9 +792,21 @@ class LiveExchange:
                 waiting, self._outbox = self._outbox, []
                 for signed, future in waiting:
                     if not future.done():
-                        future.set_result({spec.ref: Placed(spec.ref, "not_sent", code=stopped.code, message="前一批被拒，没发",
-                                                            hash=h, salt=int(o.salt), wait=stopped.wait, sent=False)
-                                           for spec, o, h in signed})
+                        future.set_result({spec.ref: not_sent_after(stopped, spec, o, h) for spec, o, h in signed})
+
+    def pause_wait(self, code: str, retry_after: Any) -> float:
+        """How long new orders wait after a request refused before processing (`code`: refused_before_processing): what
+        the exchange said (Retry-After) when it did; a minute for the key or the region refused; and for the exchange's
+        own pause (PAUSE_CODES) 2 s, then twice that at each refusal in a row, to 30 s (PAUSE_WAITS)."""
+        if code in PAUSE_CODES:
+            now = time.monotonic()
+            self._pauses = self._pauses + 1 if now - self._paused_at <= PAUSE_FORGOTTEN_S else 1
+            self._paused_at = now
+        if retry_after:
+            return float(retry_after)
+        if code == "auth":
+            return 60.0
+        return PAUSE_WAITS[min(self._pauses, len(PAUSE_WAITS)) - 1] if code in PAUSE_CODES else 30.0
 
     async def _post_apart(self, groups: list[list[tuple[OrderSpec, Any, str]]], epoch: int | None = None) -> dict[str, Placed]:
         """Each group (a window's orders) in a request of its own; after a refusal before processing (429, a restart)
@@ -783,8 +815,7 @@ class LiveExchange:
         stopped: Placed | None = None
         for signed in groups:
             if stopped is not None:
-                out.update({spec.ref: Placed(spec.ref, "not_sent", code=stopped.code, message="前一批被拒，没发", hash=h,
-                                             salt=int(o.salt), wait=stopped.wait, sent=False) for spec, o, h in signed})
+                out.update({spec.ref: not_sent_after(stopped, spec, o, h) for spec, o, h in signed})
                 continue
             got = await self._post(signed, epoch)
             out.update(got)
@@ -801,8 +832,7 @@ class LiveExchange:
         for batch in batches(signed):
             if stopped is not None:  # an earlier batch was refused before processing: the rest is not sent
                 for spec, o, h in batch:
-                    out[spec.ref] = Placed(spec.ref, "not_sent", code=stopped.code, message="前一批被拒，没发", hash=h,
-                                           salt=int(o.salt), wait=stopped.wait, sent=False)
+                    out[spec.ref] = not_sent_after(stopped, spec, o, h)
                 continue
             self.recover()
             await self.orders.take(len(batch))
@@ -849,8 +879,9 @@ class LiveExchange:
             except RequestRejectedError as error:
                 code = refused_before_processing(error)
                 if code:
-                    wait = float(error.retry_after or (2.0 if code == "restarting" else 60.0 if code == "auth" else 30.0))
-                    stopped = Placed("", "not_sent", code=code, message=f"下单被拒（{error.status} {code}）：{error}", wait=wait)
+                    wait = self.pause_wait(code, error.retry_after)
+                    again = f"，连续第 {self._pauses} 次" if code in PAUSE_CODES and self._pauses > 1 else ""
+                    stopped = Placed("", "not_sent", code=code, message=f"下单被拒（{error.status} {code}{again}）：{error}", wait=wait)
                     for spec, o, h in batch:
                         out[spec.ref] = Placed(spec.ref, "not_sent", code=code, message=stopped.message, hash=h,
                                                salt=int(o.salt), wait=wait, whole=True, batch=len(batch), http=error.status)
@@ -888,6 +919,7 @@ class LiveExchange:
             timed_out = []
             for (spec, o, h), r in zip(batch, responses):
                 if getattr(r, "ok", False):
+                    self._pauses = 0   # the exchange takes orders: its next pause is waited out from the shortest wait
                     # filled at placement (a post-only order is not; said for completeness): what it took, never more than
                     # its size (audit 11-28: should the amount ever come in other units, the snapshots read the true one)
                     took = D(str(getattr(r, "taking_amount", 0) or 0)) if str(r.status or "").lower() == "matched" else D(0)

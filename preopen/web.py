@@ -784,7 +784,9 @@ p.more { margin:6px 0 0; }
       <section class="sec" id="s-times"><h2>什么时候成交的（按成交时刻）</h2><div class="scroll"><table id="cTimes"></table></div>
         <details class="how"><summary>怎么看</summary><p class="muted small">买的那一边最后赢的比例低于保本线（=买价），这个时段的成交就是亏的：撤单时间应该提前到它之前。</p></details></section>
       <section class="sec" id="s-speed"><h2>抢排队速度（第一档，开放后几秒挂上）</h2><div class="scroll"><table id="jSpeed"></table></div>
-        <details class="how"><summary>怎么看</summary><p class="muted small">挂得越快排队越靠前；如果挂慢的那几行双边率低、亏钱，说明吃到的多是知道方向的单。</p></details></section>
+        <div id="jPushBox" hidden><p class="small" style="margin:10px 0 4px"><b>比交易所广播新市场晚几秒挂上</b><span class="muted">（只算收到广播的场次，12-16 起）</span></p>
+          <div class="scroll"><table id="jPush"></table></div></div>
+        <details class="how"><summary>怎么看</summary><p class="muted small">交易所说「能下单」之后 1～4 秒才广播新市场，别人的第一波单在广播那一刻进场，所以上表「2 秒内」的行基本不会有。排得靠不靠前看「比广播晚几秒」：「广播后 0.5 秒内」就是和第一波一起到的。挂得越快排队越靠前、成交越多；如果挂慢的那几行双边率低、亏钱，说明吃到的多是知道方向的单。</p></details></section>
       <section class="sec" id="s-changes"><h2>改参数前后对比</h2><div id="jChanges" class="small"></div>
         <details class="how" id="jChangesHow"><summary>怎么看</summary><p class="muted small">按开场时间分前后，两段一样长（改之前不早于上一次改参）；改之后的时间短、场次少时先别下结论。</p></details></section>
 
@@ -1003,6 +1005,7 @@ function renderOverview(d) {
     ["余额", d.balance_age == null ? "还没读到" : d.balance_age + " 秒前读到"],
     ["撤单范围", d.key_exclusive ? "整个 API Key（PREOPEN_KEY_EXCLUSIVE=on）" : "只撤本程序签的单"],
     ["订单号=哈希", d.id_is_hash == null ? "未知" : (d.id_is_hash ? "是" : "否")], ["限流档位", d.tier || "未知"], ["发布提前量", d.lead_h + " 小时"],
+    ...(d.feed ? [["新市场推送", d.feed]] : []),
   ].map(([k, v]) => `<div>${esc(k)}</div><div>${esc(v)}</div>`).join("");
   const pend = (d.pending || []).map((p) => `<div>⚠️ ${esc(p.what)}：${esc(p.window)} ${esc(p.side)}（${esc(p.since)}）<span class="muted small">${esc(p.note)}</span></div>`);
   if (d.twins >= 6) pend.push(`<div class="warn">⛔ 账户里有 ${d.twins} 张和本程序一模一样、但不是本程序下的挂单：很可能还有另一个机器人在用这个账户（Railway 上另一个服务、电脑上本地跑的），只留一个</div>`);
@@ -1010,7 +1013,7 @@ function renderOverview(d) {
     (d.rate_note ? `<span class="muted small">：${esc(d.rate_note)}</span>` : "") + `</div>`);
   (d.refusals || []).forEach((r) => pend.push(`<div>🧾 拒单：${esc(r.title)} × ${r.count}（最近 ${esc(r.last_text)}）<span class="muted small">交易所原话：${esc(r.words.slice(0, 100))}${r.evidence ? "；" + esc(r.evidence) : ""}。机器人：${esc(r.action)}</span></div>`));
   if (d.unmanaged) pend.push(`<div>账户里另有 ${d.unmanaged} 张本程序没记录的挂单（${money(d.unmanaged_usd)}），只占用它们各自那一场的余额</div>`);
-  if (d.cooldown) pend.push(`<div>接口冷却：${esc(d.cooldown)}</div>`);
+  if (d.cooldown) pend.push(`<div>${d.cooldown_pause ? "交易所暂停收新单（不是限流；已挂的单不受影响）" : "接口冷却"}：${esc(d.cooldown)}</div>`);
   $("pending").innerHTML = pend.length ? pend.join("") : '<span class="muted">无</span>';
   $("upcoming").innerHTML = "<tr><th>场次</th><th>还有</th><th>档</th><th>价格×份数</th><th>涨</th><th>跌</th></tr>" + (d.upcoming.map((q) =>
     `<tr><td>${esc(q.coin)} ${esc(q.when)}</td><td>${esc(q.in)}</td><td>${q.level + 1}</td><td>${q.price}¢×${q.shares}</td>` +
@@ -1030,7 +1033,7 @@ function renderOverview(d) {
 const SECTIONS = [["run", "运行", "运行", ["LIVE"]],
   ["markets", "挂哪些市场", "市场", ["PREOPEN_MARKETS"]],
   ["price", "价格和份数", "价格", ["PREOPEN_PRICE_CENTS", "PREOPEN_SHARES", "PREOPEN_LEVELS"]],
-  ["time", "时间和周末", "时间", ["PREOPEN_AHEAD_MINUTES", "PREOPEN_DEEP_AHEAD_MINUTES", "PREOPEN_CANCEL_SECONDS", "PREOPEN_EXPIRY_SECONDS", "PREOPEN_ENTRY_SECONDS", "PREOPEN_WEEKEND", "PREOPEN_OPEN_DELAY_SECONDS"]],
+  ["time", "时间和周末", "时间", ["PREOPEN_AHEAD_MINUTES", "PREOPEN_DEEP_AHEAD_MINUTES", "PREOPEN_CANCEL_SECONDS", "PREOPEN_EXPIRY_SECONDS", "PREOPEN_ENTRY_SECONDS", "PREOPEN_WEEKEND", "PREOPEN_OPEN_DELAY_SECONDS", "PREOPEN_OPEN_PUSH"]],
   ["own", "按市场单独设置", "单独设置", ["PREOPEN_MARKET_SETTINGS"]],
   ["money", "资金与风控", "资金", []],
   ["adv", "高级参数（很少需要改）", "高级", []]];
@@ -1055,7 +1058,7 @@ function settingsSummary(d) {
     ["price", "每边", [`${val("PREOPEN_PRICE_CENTS")}¢×${val("PREOPEN_SHARES")}`].concat(deeper).join("、")],
     ["time", "时间", `开场前 ${val("PREOPEN_AHEAD_MINUTES")} 分钟内挂${deep}；开场前 ${val("PREOPEN_CANCEL_SECONDS")} 秒撤单、${val("PREOPEN_EXPIRY_SECONDS")} 秒到期、${val("PREOPEN_ENTRY_SECONDS")} 秒内不新挂`],
     ["time", "周末", lab("PREOPEN_WEEKEND")],
-    ["time", "第一张单", `开放后等多久：${lab("PREOPEN_OPEN_DELAY_SECONDS")}`],
+    ["time", "第一张单", (val("PREOPEN_OPEN_PUSH") === "off" ? "" : "交易所广播新市场时就发；没收到广播时，") + `开放后等多久：${lab("PREOPEN_OPEN_DELAY_SECONDS")}`],
     ["own", "单独设置", own.length ? own.map((m) => m.label).join("、") : "没有（全部跟随全局）"],
     ["money", "资金", `挂单合计上限 ${lab("PREOPEN_MAX_OPEN_USD")} · 最坏亏损上限 ${lab("PREOPEN_MAX_EXPOSURE_USD")} · 日亏损上限 ${lab("PREOPEN_MAX_DAILY_LOSS_USD")}`]];
   return `<section class="sec"><h2>现在的设置<span class="chips jump">${SECTIONS.map(([k, , short]) => `<button type="button" class="chip" data-jump="${k}">${short}</button>`).join("")}</span></h2>` +
@@ -1780,6 +1783,9 @@ function renderJournal() {
     `<td>${x.win_rate == null ? (x.breakeven == null ? "" : "— / " + x.breakeven + "%") : `<span class="${x.win_rate >= x.breakeven ? "good" : "bad"}">${x.win_rate}%</span> / ${x.breakeven}%`}</td></tr>`));
   table("jSpeed", ["开放后几秒挂上", "报价", "成交率", "双边率", "已结算盈亏"], d.by_speed.map((x) =>
     `<tr><td>${esc(x.bucket)}</td><td>${x.quotes}</td><td>${pct(x.fill_rate)}</td><td>${pct(x.both_rate)}</td><td>${signed(x.pnl)}</td></tr>`), "没有第一档的报价");
+  $("jPushBox").hidden = !(d.by_push || []).length;   // the quotes whose market's announcement was heard (from 12-16)
+  table("jPush", ["比广播晚几秒挂上", "报价", "成交率", "双边率", "已结算盈亏"], (d.by_push || []).map((x) =>
+    `<tr><td>${esc(x.bucket)}</td><td>${x.quotes}</td><td>${pct(x.fill_rate)}</td><td>${pct(x.both_rate)}</td><td>${signed(x.pnl)}</td></tr>`));
   renderMarkets();
   table("jDetail", ["场次", "档", "价格", "涨", "跌", "成本", "结果", "盈亏", "挂上时距开场", "撤单确认", "首次成交距开场", "第几次"], d.detail.map((x) =>
     `<tr><td>${esc(x.coin)} ${esc(x.when)}</td><td>${x.level}</td><td>${x.price}¢</td><td>${x.up || ""}</td><td>${x.down || ""}</td><td>${money(x.cost)}</td><td>${esc(x.result)}</td><td>${x.pnl == null ? "" : signed(x.pnl)}</td>` +

@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from typing import Any, Iterable
 
 from . import markets as mk
+from .exchange import PAUSE_CODES
 from .redact import clip
 
 # code -> (what it means, why it happens, what the bot does / what to do)
@@ -70,9 +71,17 @@ EXPLAIN: dict[str, tuple[str, str, str]] = {
                      "持续约 3 秒）；本程序看到开放 3 秒后才发第一张单，常赶上这一波",
                      "按交易所给的秒数等一下再发，一般第二次就挂上；不算本程序发太快，不减速，不推送 Telegram。"
                      "开放 1 分钟第一档还没挂上才推送，挂上了再说一声"),
-    "restarting": ("交易所撮合引擎在重启（425）", "交易所维护或重启", "几秒后自动重试"),
-    "trading_disabled": ("交易所暂停了交易", "交易所维护", "等交易所恢复，自动重试"),
-    "cancel_only": ("交易所只许撤单", "交易所维护", "等交易所恢复，自动重试"),
+    "restarting": ("交易所撮合引擎在重启（425）", "交易所维护或重启；整个交易所都这样，不是限流，也不是这个账户的问题",
+                   "按交易所给的秒数（一般 1 秒）再试，没给就 2、4、8、16、30 秒地加长；重启完的头两分钟交易所只收 post-only 单，"
+                   "本程序的单本来就是"),
+    "trading_disabled": ("交易所暂停了交易", "交易所维护或出了故障，整个交易所的新单都被拒（503 trading is disabled）；不是限流，"
+                         "也不是这个账户的问题",
+                         "自动再试：先隔 2 秒，连续被拒就 4、8、16、30 秒地加长，挂上一张就从头算；恢复后 Telegram 说一声。"
+                         "已挂的单留在盘口，撤单照常按时发。停了多久看 status.polymarket.com"),
+    "cancel_only": ("交易所只许撤单", "交易所维护：新单都被拒，撤单照收；不是限流，也不是这个账户的问题",
+                    "自动再试（2、4、8、16、30 秒地加长），恢复后 Telegram 说一声；撤单照常按时发"),
+    "post_only": ("交易所只收 post-only 单", "交易所重启后的头两分钟只收 post-only 单和撤单",
+                  "按交易所给的秒数再试（本程序的单本来就是 post-only，正常不会被这个拒）"),
     "post_only_mode": ("交易所只许挂单", "交易所维护时只收 post-only 单", "自动重试（本程序的单本来就是 post-only）"),
     "timed_out": ("交易所处理超时", "同一账户同时发太多单时交易所会这样", "5 秒后重发，连续超时加倍等待"),
     "insert_failed": ("交易所插单失败", "交易所自己的临时错误", "5 秒后重发"),
@@ -88,7 +97,7 @@ DEFAULT = ("交易所的原话没见过", "看下面交易所的原话",
 NUMBERS = "❶❷❸❹❺❻❼❽❾❿"
 RUSH = "opening_rush"   # a 429 in a market's opening rush (Engine.opening_rush): grouped apart from the bot's own pace
 ACCOUNT_WIDE = {"rate_limited", RUSH, "restarting", "timed_out", "insert_failed", "auth", "banned", "closed_only",
-                "trading_disabled", "cancel_only", "post_only_mode", "not_enough_balance", "not_enough_allowance",
+                "trading_disabled", "cancel_only", "post_only", "post_only_mode", "not_enough_balance", "not_enough_allowance",
                 "account_frozen", "account_not_registered", "open_order_limit", "process_failed"}
 
 
@@ -150,7 +159,13 @@ def rate_note(rate: dict | None) -> str:
 
 
 def recent(log: Iterable[dict], now: float, hours: float) -> list[dict]:
-    return [e for e in log if now - float(e.get("at") or 0) <= hours * 3600]
+    """The entries of the last `hours` (one that went on into them, the exchange's own pause, among them)."""
+    return [e for e in log if now - float(e.get("until") or e.get("at") or 0) <= hours * 3600]
+
+
+def times(entry: dict) -> int:
+    """How many refused requests an entry stands for: one, or every request of a pause of the exchange (Engine.log_refusal)."""
+    return int(entry.get("times") or 1)
 
 
 def summary(log: Iterable[dict], now: float, hours: float = 24, rate: dict | None = None) -> list[dict[str, Any]]:
@@ -160,14 +175,14 @@ def summary(log: Iterable[dict], now: float, hours: float = 24, rate: dict | Non
     for e in recent(log, now, hours):
         groups[cause(e)].append(e)
     out = []
-    for code, es in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+    for code, es in sorted(groups.items(), key=lambda kv: -sum(times(e) for e in kv[1])):
         title, why, action = explain(code)
         opened = [float(e["opened_ago"]) for e in es if e.get("opened_ago") is not None]
         listed = [float(e["listed_ago"]) for e in es if e.get("listed_ago") is not None]
         evidence = []
         if code in ACCOUNT_WIDE:  # the window's timing tells something only when it clusters at the openings
-            near = [x for x in opened if x < 5]
-            if opened and 2 * len(near) >= len(es):
+            near = [x for x in opened if x < 5 and code not in PAUSE_CODES]   # (the exchange's own pause is no one's timing)
+            if near and 2 * len(near) >= len(es):
                 evidence.append(f"{len(near)}/{len(es)} 次在新场次开放后 5 秒内（中位 {statistics.median(near):.1f} 秒）"
                                 + ("" if code in ("rate_limited", RUSH) else "：开放那一刻同时下单太多"))
             opened = listed = []
@@ -179,18 +194,23 @@ def summary(log: Iterable[dict], now: float, hours: float = 24, rate: dict | Non
         whole = [e for e in es if e.get("whole")]
         if whole:
             many = sum(1 for e in whole if int(e.get("batch") or 0) > 2)
-            evidence.append(f"{len(whole)} 次是整个请求被拒（HTTP {Counter(e.get('http') for e in whole).most_common(1)[0][0]}）"
+            evidence.append(f"{sum(times(e) for e in whole)} 次是整个请求被拒（HTTP {Counter(e.get('http') for e in whole).most_common(1)[0][0]}）"
                             + (f"，其中 {many} 次同一请求里还有别的场次" if many else ""))
         caught = sum(int(e.get("windows") or 1) for e in es)
         if caught > len(es):
             evidence.append(f"一共挡住了 {caught} 场（一次拒单挡住同一请求里的好几场）")
+        lasting = [e for e in es if e.get("until") and float(e["until"]) - float(e["at"]) >= 60]
+        if lasting:   # the exchange's own pause: from when to when the bot's requests were refused
+            evidence.append("；".join(f"{mk.hms(float(e['at']))}～{mk.hms(float(e['until']))} 一直被拒（{mk.span(float(e['until']) - float(e['at']))}，"
+                                     f"自动试了 {times(e)} 次）" for e in sorted(lasting, key=lambda e: float(e["at"]))[-3:]))
         if code == "rate_limited" and rate and rate.get("limited_hour"):
             evidence.append(f"最近 1 小时 {rate['limited_hour']} 次，" + rate_note(rate))
             if rate.get("configured", 0) > rate.get("cap", 0):
                 evidence.append(f"「参数」里的下单速度 {rate['configured']:g} 超过 {rate.get('tier')} 档上限，已按 {rate['cap']:g} 跑")
-        last = max(es, key=lambda e: float(e["at"]))
-        out.append({"code": code, "title": title, "why": why, "action": action, "count": len(es),
-                    "last": float(last["at"]), "last_text": mk.hms(float(last["at"])), "words": str(last.get("words") or ""),
+        last = max(es, key=lambda e: float(e.get("until") or e["at"]))
+        at = float(last.get("until") or last["at"])
+        out.append({"code": code, "title": title, "why": why, "action": action, "count": sum(times(e) for e in es),
+                    "last": at, "last_text": mk.hms(at), "words": str(last.get("words") or ""),
                     "coins": Counter(mk.name_of(e["coin"]) for e in es).most_common(), "evidence": "；".join(evidence)})
     return out
 
@@ -202,7 +222,7 @@ def text(log: Iterable[dict], now: float, hours: float = 24, rate: dict | None =
     if not entries:
         return f"🧾 拒单 · {span}：没有被拒的单 ✅"
     groups = summary(entries, now, hours, rate)
-    lines = [f"🧾 拒单 · {span} · 北京时间 {mk.hms(now)}", f"共 {len(entries)} 次，{len(groups)} 种原因；被拒的场次都没作废，会自动重挂", ""]
+    lines = [f"🧾 拒单 · {span} · 北京时间 {mk.hms(now)}", f"共 {sum(times(e) for e in entries)} 次，{len(groups)} 种原因；被拒的场次都没作废，会自动重挂", ""]
     for i, g in enumerate(groups):
         coins = "、".join(f"{c} {n}" for c, n in g["coins"])
         lines += [f"{NUMBERS[i] if i < len(NUMBERS) else '•'} {g['title']} × {g['count']}（最近 {g['last_text']}；{coins}）",
@@ -221,6 +241,8 @@ def text(log: Iterable[dict], now: float, hours: float = 24, rate: dict | None =
             when.append(f"同一请求 {e['batch']} 张单")
         if int(e.get("windows") or 1) > 1:
             when.append(f"一次挡住 {e['windows']} 场")
+        if times(e) > 1:
+            when.append(f"到 {mk.hms(float(e['until']))} 连着被拒 {times(e)} 次")
         lines.append(f"  {mk.hms(float(e['at']))} {mk.window_name(e['coin'], int(e['start']))} {explain(cause(e))[0]}"
                      + (f"（{'，'.join(when)}）" if when else ""))
     lines += ["", "点「🔬 现场检测」，现在就去交易所查这些场次认不认"]

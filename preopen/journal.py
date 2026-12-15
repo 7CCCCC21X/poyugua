@@ -404,6 +404,13 @@ def _finish(t: dict[str, Any]) -> dict[str, Any]:
 
 SPEED = ((0.5, "开放后 0.5 秒内"), (1.0, "0.5～1 秒"), (2.0, "1～2 秒"), (5.0, "2～5 秒"), (60.0, "5～60 秒"))
 SPEED_LATE = "开放 60 秒后（补挂、接管、重启后）"
+# The same first level by how long after Polymarket's announcement of its market it rested (the public feed's
+# new_market, heard by the bot; `pushed` on the record, from 12-16): the race for the queue starts there, not at the
+# opening (12-15: the announcement comes 0.9-4 s after the CLOB says the market accepts orders, others' first orders
+# 4-7 ms after it, a ladder of the next prices 0.4 s on). The answer's round trip is in it: an order sent at the
+# announcement shows 0.1-0.4 s.
+PUSH_SPEED = ((0.0, "广播之前就挂上"), (0.5, "广播后 0.5 秒内"), (1.0, "0.5～1 秒"), (3.0, "1～3 秒"))
+PUSH_LATE = "广播 3 秒后"
 
 
 def _speed_blank(name: str) -> dict[str, Any]:
@@ -983,6 +990,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
     by_hour: dict[int, dict] = defaultdict(_blank)
     by_lead: dict[str, dict] = {name: {"bucket": name, "fills": 0, "shares": D(0), "cost": D(0), "won": D(0)} for _, name in LEAD_BUCKETS}
     by_speed = {name: _speed_blank(name) for name in [n for _, n in SPEED] + [SPEED_LATE]}
+    by_push = {name: _speed_blank(name) for name in [n for _, n in PUSH_SPEED] + [PUSH_LATE]}
     takes = Takes()
     by_price: dict[D, dict[str, Any]] = {}
     sides, replay, model, weekend = Sides(), Replay(now, current, cancel_times), Model(), Weekend(now)
@@ -1045,7 +1053,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         if price is None:
             price = prices[raw] = num(raw)
         level = int(q["level"])
-        pb = sb = None
+        pb = sb = xb = None
         seen: set[str] = set()
         timed = None
         if inside:
@@ -1061,6 +1069,10 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
                 lag = float(q["placed"]) - float(q["opened"]) if q.get("opened") else None
                 sb = by_speed[next((name for limit, name in SPEED if lag is not None and lag < limit), SPEED_LATE)]
                 sb["quotes"] += 1
+                if lag is not None and q.get("pushed"):   # the announcement of its market was heard
+                    behind = float(q["placed"]) - float(q["pushed"])
+                    xb = by_push[next((name for limit, name in PUSH_SPEED if behind < limit), PUSH_LATE)]
+                    xb["quotes"] += 1
             if start + mk.period_of(q["coin"]) <= now:  # its story is over: the replay takes it, with its fill times
                 timed = fill_events(q) if any(f.values()) else ({}, EXACT)
                 w["recs"].append((q, f, timed))
@@ -1085,13 +1097,14 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
             pb["payout"] += payout
             pb["won"] += sum((v * mk.paid(result, s) for s, v in f.items()), D(0))
             pb["settled"] += shares
-        if sb is not None:
-            sb["filled"] += 1
-            sb["both"] += 1 if all(f.values()) else 0
-            sb["shares"] += shares
-            if settled:
-                sb["cost"] += cost
-                sb["payout"] += payout
+        for b in (sb, xb):
+            if b is not None:
+                b["filled"] += 1
+                b["both"] += 1 if all(f.values()) else 0
+                b["shares"] += shares
+                if settled:
+                    b["cost"] += cost
+                    b["payout"] += payout
         for side, events in (timed or fill_events(q))[0].items():
             o = q["orders"][side]
             if not (o.get("fills_at") or o.get("first_fill") or o.get("gone")):
@@ -1154,6 +1167,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         "by_side": sides.rows(),
         "by_take": takes.rows(), "take_verdict": takes_verdict(takes.rows()),
         "by_speed": [speed(v) for v in by_speed.values() if v["quotes"]],
+        "by_push": [speed(v) for v in by_push.values() if v["quotes"]],
         "by_lead": [money(v) for v in by_lead.values() if v["fills"]],
         "by_market": [market_dict(t) for t in sort_markets(markets, market_sort)[:market_limit]],
         "market_count": len(markets),
@@ -1954,10 +1968,19 @@ def side_table(review: dict) -> list[list[Any]]:
 
 
 def speed_table(review: dict) -> list[list[Any]]:
-    """The first level by how long after the opening it rested."""
-    return [["开放后几秒挂上（第一档）", "报价", "有成交", "成交率%", "两边都成交", "双边率%", "成交份数", "已结算成本$", "已结算盈亏$"]] + [
-        [r["bucket"], r["quotes"], r["filled"], r["fill_rate"], r["both"], r["both_rate"], r["shares"], r["cost"], r["pnl"]]
-        for r in review["by_speed"]]
+    """The first level by how long after the opening it rested; then, of those whose market's announcement was heard,
+    by how long after that (PUSH_SPEED: where the race for the queue starts)."""
+    head = ["报价", "有成交", "成交率%", "两边都成交", "双边率%", "成交份数", "已结算成本$", "已结算盈亏$"]
+
+    def rows(items: list[dict]) -> list[list[Any]]:
+        return [[r["bucket"], r["quotes"], r["filled"], r["fill_rate"], r["both"], r["both_rate"], r["shares"], r["cost"], r["pnl"]]
+                for r in items]
+    out = [["开放后几秒挂上（第一档）"] + head] + rows(review["by_speed"])
+    if review.get("by_push"):
+        out += [[], ["比交易所广播新市场晚几秒挂上（第一档；只算收到广播的场次，12-16 起）"] + head] + rows(review["by_push"])
+        out += [["怎么看", "交易所说「能下单」之后 1～4 秒才广播新市场，别人的第一波单在广播那一刻进场：排得靠不靠前看这张表，"
+                 "「广播后 0.5 秒内」就是和第一波一起到的。上面那张按「能下单」算，2 秒内的行基本不会有"]]
+    return out
 
 
 WEEKEND_HEAD = ["已结算盈亏$", "模型 EV$", "实际 - 模型$", "z 值（σ）", "单边：买到的一边赢%", "单边保本%", "成交率%", "双边率%",

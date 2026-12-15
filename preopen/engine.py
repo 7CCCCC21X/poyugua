@@ -41,8 +41,8 @@ from . import config
 from . import markets as mk
 from . import refusals
 from .config import GTD_THRESHOLD_S, Settings
-from .exchange import (MATCHED_STATES, MAX_ALLOWANCE, STANDARD_EXCHANGE, V2_EXCHANGE, WINDOW_CODES, Cancelled, Exchange,
-                       OrderSpec, Placed, Row, Throttled, partial_allowances, refusal_code, retryable, unrecognised)
+from .exchange import (MATCHED_STATES, MAX_ALLOWANCE, PAUSE_CODES, STANDARD_EXCHANGE, V2_EXCHANGE, WINDOW_CODES, Cancelled,
+                       Exchange, OrderSpec, Placed, Row, Throttled, partial_allowances, refusal_code, retryable, unrecognised)
 from .gamma import PublicThrottled, depth_at
 from .redact import clip, redact
 from .ledger import (ENDED, MAY_REST, NEVER_PLACED, Ledger, balance_basis_note, balance_change, quote_key,
@@ -202,6 +202,14 @@ TOKEN_FAST_TRIES_V2 = 10  #  15:26  V2, asked every 0.2 s and sent at once: SOL,
                           # 6-7 s after. So the first order waits out the push with a margin, and a V2 token refused all
                           # the same is tried again after two seconds, ten times, then the slow way (a CTF one: half a
                           # second, forty times, as before).
+TOKEN_RETRY_PUSHED_S = 0.5  # a V2 token refused although Polymarket has announced its market (the feed's new_market:
+                          # others' orders rest from that moment, 12-15): the tail of the engine learning the token,
+                          # so once more this soon (at once when the announcement came while the request was out);
+                          # refused again, as above. One quick try only: a try sooner than two seconds after a refusal
+                          # was what went on being refused on 11-25
+PUSH_KEPT_S = 3600        # an announcement is remembered until its window started this long ago
+PAUSE_SAID_S = 60         # the exchange's own pause, refused for at least this long: said once it takes orders again,
+PAUSE_GAP_S = 900         # and its length shown while it lasts; a refusal this long after the last one is a new pause
 BOOK_READS_AT_ONCE = 6    # the watched books read this many at a time (the public pool is shared with the opening checks)
 BOOK_WATCH_S = 1.0        # a window still refused "invalid token id" after its fast tries: its two public books are read
 BOOK_WATCH_MAX_S = 900    # this often, for at most this long, and it is tried at once when one of them, empty until then,
@@ -305,6 +313,12 @@ class Engine:
         self.id_is_hash: bool | None = {"1": True, "0": False}.get(ledger.get("id_is_hash"))
         self.cooldown_until = 0.0
         self.cooldown_reason = ""
+        self.cooldown_code = ""               # the code of the refusal the cooldown is for (PAUSE_CODES: the exchange's own pause)
+        self.pause_since = 0.0                # when the exchange's own pause now on was first answered (0: none)
+        self.pause_last = 0.0                 # ...and last answered
+        self.feed: Any = None                 # the public feed of new markets (main.py gives it; None: the fixed wait alone)
+        self.pushed: dict[str, float] = {}    # slug -> when Polymarket's announcement of its market was heard (on_new_market)
+        self.push_lags: collections.deque = collections.deque(maxlen=50)   # the announcement - the opening seen
         self.snapshot: dict[str, Row] = {}
         self.snapshot_at = 0.0
         self.snapshot_took = 0.0
@@ -600,6 +614,8 @@ class Engine:
         if risk := self.risk_hold():
             return risk
         if now < self.cooldown_until:
+            if self.cooldown_code in PAUSE_CODES:   # not a rate limit: the exchange itself takes no new orders
+                return f"交易所暂停收新单（{self.cooldown_reason}），{self.pause_lasted(now)}{self.cooldown_until - now:.0f} 秒后自动再试"
             return f"接口冷却中（{self.cooldown_reason}，还有 {self.cooldown_until - now:.0f} 秒）"
         if now < self.balance_hold_until:
             return f"交易所说余额不够，{self.balance_hold_until - now:.0f} 秒后再试"
@@ -827,9 +843,23 @@ class Engine:
         """A window's orders refused: kept with the exchange's words and the circumstances (how long after the listing
         and the opening, how many orders the request held), for /rejects to tell the real cause. A refusal of the whole
         request before processing (429, a restart) is one entry however many windows it caught. `rush`: a 429 of a
-        market's opening rush (opening_rush), grouped apart in /rejects."""
+        market's opening rush (opening_rush), grouped apart in /rejects. The exchange's own pause (PAUSE_CODES) is one
+        entry for as long as it lasts, with how many requests it refused (`times`) and until when (`until`): asked
+        again every few seconds, the 41 minutes of 12-15 would have been 85 of the log's 200 entries."""
         last = self.refusal_log[-1] if self.refusal_log else None
-        if r.wait > 0 and last and last.get("code") == r.code and at - float(last["at"]) <= 2:
+        same = r.wait > 0 and last is not None and last.get("code") == r.code
+        if same and r.code in PAUSE_CODES:
+            gap = at - float(last.get("until") or last["at"])
+            if gap <= 0.5:   # another window of the same refused request (the first request's are counted)
+                if not last.get("times"):
+                    last["windows"] = int(last.get("windows") or 1) + 1
+                return
+            if gap <= PAUSE_GAP_S:
+                last["times"], last["until"] = int(last.get("times") or 1) + 1, round(at, 2)
+                if at - self.refusals_saved_at >= REFUSALS_SAVE_S:
+                    self.save_refusals()
+                return
+        elif same and at - float(last["at"]) <= 2:
             last["windows"] = int(last.get("windows") or 1) + 1
             return
         entry = {
@@ -890,6 +920,8 @@ class Engine:
             o = self.openings[listing.slug] = {"coin": listing.coin, "start": listing.start, "version": listing.version,
                                                "opened": listing.opened, "tries": [], "rested": None,
                                                "delay": self.open_delay(listing)}
+            if listing.slug in self.pushed:   # announced before its first request: how long after the opening seen
+                o["push"] = round(self.pushed[listing.slug] - listing.opened, 1)
         if o["rested"] is None and len(o["tries"]) < 30:
             o["tries"].append((round(sent - opened, 1), round(done - opened, 1), outcome))
             if outcome == "挂上":
@@ -956,6 +988,16 @@ class Engine:
             lines.append(head + "：" + "，".join(parts) + tail)
         return lines
 
+    def feed_text(self) -> str:
+        """For 🩺 and the page: the public feed's state and how long after the opening seen its announcements came
+        (the latest openings' median and span); "" without a feed."""
+        if self.feed is None:
+            return ""
+        lags = sorted(self.push_lags)
+        tail = (f"；推送比看到开放晚 {lags[0]:.1f}～{lags[-1]:.1f} 秒（中位 {statistics.median(lags):.1f}，最近 {len(lags)} 场）"
+                if lags and self.s.open_push else "")
+        return self.feed.state_text() + tail
+
     def openings_text(self, limit: int = 10) -> list[str]:
         """The latest openings, newest first: "SOL 11-26 16:00 V2（16:00:03 开放，等 3 秒发）：3.1→429 等2秒；5.2→挂上(5.3)；
         挂上时同价排在前面 涨 900 / 跌 640 份" (seconds after the opening was seen: sent→answer; a resting one with when
@@ -964,6 +1006,8 @@ class Engine:
         for o in sorted(self.openings.values(), key=lambda o: -o["opened"])[:limit]:
             tries = "；".join(f"{sent:g}→{what}" + (f"({done:g})" if what == "挂上" else "") for sent, done, what in o["tries"])
             wait = f"，等 {float(o['delay']):g} 秒发" if o.get("delay") is not None else ""
+            if o.get("push") is not None:
+                wait = f"，{float(o['push']):g} 秒收到推送" + ("，最多" + wait[1:] if wait else "")
             ahead = o.get("ahead")
             lines.append(f"  {mk.window_name(o['coin'], o['start'])} {'V2' if o['version'] == 'v2' else '旧'}"
                          f"（{mk.hms(o['opened'])} 开放{wait}）：{tries or '还没发单'}"
@@ -1007,20 +1051,61 @@ class Engine:
         self.side_tasks.add(task)
         task.add_done_callback(self.side_tasks.discard)
 
-    def set_cooldown(self, reason: str, seconds: float, say: bool = True) -> None:
+    def set_cooldown(self, reason: str, seconds: float, say: bool = True, code: str = "", echo: bool = False) -> None:
         """A refusal before processing (429, a restart, a timeout): every placement waits. Said once per cooldown: one
         refused request answers for every window in it, and each would say it again; not at all (`say` false) for a
         market's opening rush (OPENING_RUSH_S): waited out as the exchange asks and counted in 🩺 and 🧾 (12-06: said at
-        nearly every opening, on Telegram every ten minutes all day)."""
+        nearly every opening, on Telegram every ten minutes all day). `code`: the refusal's; the exchange's own pause
+        (PAUSE_CODES) is said as that, not as a cooldown of the interface (12-15: read as a rate limit), and once, when
+        it begins: it is asked again every few seconds for as long as it lasts (41 minutes on 12-15: a line each half
+        minute filled 最近的问题), and its end is said (orders_taken). `echo`: the answer of an order kept back after
+        the refusal; it keeps the wait and does not replace the refusal's words (it did: the page said "前一批被拒，没发"
+        and not what the exchange had said)."""
         now = self.now()
         fresh = now >= self.cooldown_until
         until = now + max(1.0, min(float(seconds), 600.0))
         if until > self.cooldown_until:
-            self.cooldown_until, self.cooldown_reason = until, redact(reason)
-        if fresh and say:
+            self.cooldown_until = until
+            if fresh or not echo:
+                self.cooldown_reason, self.cooldown_code = redact(reason), code
+        if code in PAUSE_CODES:
+            began = not self.pause_since or now - self.pause_last > PAUSE_GAP_S
+            if began:
+                self.pause_since = now
+            self.pause_last = now
+            if began:
+                self.problem(f"交易所暂停收新单（不是限流，也不是这个账户的问题），先隔 {seconds:.0f} 秒自动再试，还被拒就越隔越久"
+                             f"（最长 30 秒）：{reason}。已挂的单留在盘口，撤单照常按时发；恢复后再说一声", key="pause")
+            elif fresh:
+                LOG.info("交易所仍暂停收新单（已 %s），%.0f 秒后再试：%s", mk.span(now - self.pause_since), seconds, reason)
+        elif fresh and say:
             self.problem(f"接口冷却 {seconds:.0f} 秒：{reason}", key="cooldown")
         elif fresh:
             LOG.info("开盘限流，等 %.0f 秒再发：%s", seconds, reason)
+
+    def cooldown_text(self, r: Placed) -> str:
+        """What a refusal before processing is said as: the exchange's own pause by its meaning, its HTTP status and
+        its own words (how many in a row is in the adapter's message); any other as its code and message."""
+        if r.code in PAUSE_CODES:
+            words = r.message.partition("没发：")[2] or r.message   # an order kept back carries the refusal's message
+            said = words.partition("）：")[2] or words               # ...past the adapter's "下单被拒（503 code）："
+            return f"{refusals.explain(r.code)[0]}，原话：{clip(said, 120)}"
+        return f"{r.code}：{clip(r.message, 120)}"
+
+    def pause_lasted(self, now: float) -> str:
+        """ "已停 12 分，" while the exchange's own pause has gone on for PAUSE_SAID_S; "" before that."""
+        lasted = now - self.pause_since if self.pause_since else 0.0
+        return f"已停 {mk.span(lasted)}，" if lasted >= PAUSE_SAID_S else ""
+
+    def orders_taken(self, at: float) -> None:
+        """An order was accepted: a pause of the exchange that was on is over. Said when its refusals went on for
+        PAUSE_SAID_S (a refusal or two is not worth a message), with when they began and ended: the pause is known
+        only by the bot's own refused requests, and the order now accepted may be the first it had to send for a
+        while."""
+        since, last, self.pause_since, self.pause_last = self.pause_since, self.pause_last, 0.0, 0.0
+        if since and last - since >= PAUSE_SAID_S:
+            self.notify(f"✅ 交易所恢复收新单了：{mk.hms(since)} 到 {mk.hms(last)} 一直被拒（{mk.span(last - since)}），"
+                        f"{mk.hms(at)} 挂上了第一张单，机器人已继续挂单", key="resumed", every_s=60)
 
     def opening_rush(self) -> bool:
         """Whether the 429 just answered came in a market's opening rush: within OPENING_RUSH_S of one seen opening, and
@@ -1407,6 +1492,7 @@ class Engine:
         self.stuck = {slug: st for slug, st in self.stuck.items() if slug in self.token_refusals}
         self.late_openings = {slug: said for slug, said in self.late_openings.items()
                               if (mk.parse_slug(slug) or ("", 0))[1] > now - 3600}
+        self.pushed = {slug: at for slug, at in self.pushed.items() if (mk.parse_slug(slug) or ("", 0))[1] > now - PUSH_KEPT_S}
 
     def sweep(self) -> None:
         """Every listed window in range with a level to quote and not queued is queued (a hold that cleared, a level
@@ -1590,6 +1676,32 @@ class Engine:
         return self.now() >= float(q.get("closed_at") or 0) + wait
 
     # ------------------------------------------------------------------ placement
+    def on_new_market(self, slug: str, at: float = 0.0) -> None:
+        """Polymarket announced a market on its public feed (feed.py). Others' orders rest on its book from that moment
+        (12-15: the first 4-7 ms after it, at nearly every opening watched; the announcement itself 0.9-4 s after the
+        CLOB's `ao`), so a window of ours waiting out its fixed wait after the opening goes now: queued at once, its
+        timer dropped. The feed announces every market on Polymarket: only a window of one of this bot's markets that
+        has not started is taken; each once."""
+        parsed = mk.parse_slug(slug)
+        if not parsed or parsed[0] not in self.s.coins or slug in self.pushed:
+            return
+        now = self.now()
+        if parsed[1] <= now:
+            return
+        self.pushed[slug] = now
+        listing = self.listings.get(slug)
+        if listing is not None and listing.opened:
+            self.push_lags.append(now - listing.opened)
+        o = self.openings.get(slug)
+        if o is not None and "push" not in o:
+            o["push"] = round(now - float(o["opened"]), 1)
+        first = self.current(slug, 0)
+        if first is not None and first.get("opened") and first.get("placed") and not first.get("pushed"):
+            first["pushed"] = now   # its first level rested before the announcement: on record, for the journal
+            self.save(first)
+        if self.s.open_push:
+            self.enqueue(slug)
+
     async def worker(self) -> None:
         while not self.stop.is_set():
             *_, slug = await self.queue.get()
@@ -1651,8 +1763,10 @@ class Engine:
             if why := self.hold():
                 return Hold(why, self.hold_retry())
         settle = listing.opened + self.open_delay(listing) - self.now()
-        if listing.opened and settle > 0:
-            return Hold("市场刚开放：等撮合引擎认它的代币再发第一张单", settle)
+        if listing.opened and settle > 0 and not (self.s.open_push and slug in self.pushed):
+            # Polymarket has not announced the market yet (on_new_market sends it then), or the feed is off or down:
+            # the fixed wait
+            return Hold("市场刚开放：等交易所广播新市场（或等满固定秒数）再发第一张单", settle)
         opened_ago = self.now() - listing.opened if listing.opened else None
         if opened_ago is not None and opened_ago < DEEP_AFTER_OPEN_S and len(self.ms(listing.coin).levels) > 1:
             if levels[0] != 0:  # the nearest level rests: the deeper ones once the opening's rush is over
@@ -1753,15 +1867,18 @@ class Engine:
                 self.apply_placed(q, side, r, done)
                 if r.status == "open":
                     self.accepted_at, self.refused_streak = done, 0
+                    if self.pause_since:
+                        self.orders_taken(done)
                 elif r.status in ("rejected", "not_sent") and r.code:
                     self.last_refusal = (done, r.code, r.message)
                 if r.wait > 0 and not r.alone:   # one order's own "timed out" holds its window alone (below)
                     said = not (rush and r.code == "rate_limited")
-                    self.set_cooldown(f"{r.code}：{clip(r.message, 120)}" + (self.limited_why() if said and r.code == "rate_limited" else ""),
-                                      r.wait, say=said)
+                    self.set_cooldown(self.cooldown_text(r) + (self.limited_why() if said and r.code == "rate_limited" else ""),
+                                      r.wait, say=said, code=r.code, echo=not r.sent)
                 if r.code == "market_not_ready":
                     listing.accepting = False
-                    hold = longer(hold, Hold("市场还没开放下单", ARM_RETRY_S))
+                    self.pushed.pop(slug, None)   # announced and still not ready: its fixed wait again, not a try every
+                    hold = longer(hold, Hold("市场还没开放下单", ARM_RETRY_S))   # 0.2 s (the announcement skips that wait)
                 if r.code == "token_not_ready" and not token_counted:  # once a request: its orders were sent together
                     token_counted = True
                     again, fast = ((TOKEN_RETRY_V2_S, TOKEN_FAST_TRIES_V2) if listing.version == "v2"
@@ -1769,6 +1886,9 @@ class Engine:
                     before = self.token_refusals.get(slug, 0)
                     tries = self.token_refusals[slug] = max(before + 1, fast) if half else before + 1
                     slow = tries >= fast
+                    pushed = self.pushed.get(slug) if self.s.open_push and listing.version == "v2" else None
+                    if pushed is not None and tries == 1 and not slow:   # announced: once more soon (TOKEN_RETRY_PUSHED_S)
+                        again = WAIT_MARGIN_S if pushed > now else TOKEN_RETRY_PUSHED_S
                     hold = longer(hold, Hold(("交易所撮合引擎只认这一场的一个代币（另一边 invalid token id），这一场 " if half else
                                  "交易所撮合引擎还不认这个代币（刚开放的市场常见），这一场 ")
                                 + (f"{TOKEN_SLOW_RETRY_S:g} 秒后再挂" if slow else f"{again:g} 秒后再挂")
@@ -1929,6 +2049,8 @@ class Engine:
         if listing is not None and listing.opened and at - listing.opened < 60:
             q["opened"] = listing.opened
             self.open_lags.append(at - listing.opened)
+            if q["slug"] in self.pushed:   # Polymarket's announcement of the market was heard: the journal tells how
+                q["pushed"] = self.pushed[q["slug"]]   # long after it the order rested (one heard later: on_new_market)
 
     def apply_placed(self, q: dict, side: str, r: Placed, at: float) -> None:
         o = q["orders"][side]
@@ -3860,6 +3982,8 @@ class Engine:
                  asyncio.create_task(self.settle_loop(), name="settle"),
                  asyncio.create_task(self.redeem_loop(), name="redeem"),
                  asyncio.create_task(self.stuck_loop(), name="stuck")]
+        if self.feed is not None:   # Polymarket's announcements of new markets (on_new_market); off or down: the fixed wait
+            tasks.append(asyncio.create_task(self.feed.run(self.stop), name="feed"))
         tasks += [asyncio.create_task(self.worker(), name=f"worker{i}") for i in range(self.s.workers)]
         self.notify(f"预挂机器人启动：{self.s.mode()}，{len(self.s.coins)} 个市场，接管 {kept} 场" + (f"，{changed} 场设置不同将重报" if changed else ""))
         try:
@@ -4125,6 +4249,8 @@ class Engine:
             "key_exclusive": self.s.key_exclusive,
             "balance_age": round(now - self.balance_at, 1) if self.balance_at else None,
             "cooldown": self.cooldown_reason if now < self.cooldown_until else "",
+            "cooldown_pause": now < self.cooldown_until and self.cooldown_code in PAUSE_CODES,
+            "feed": self.feed_text(),
             "snapshot_age": round(now - self.snapshot_at, 1) if self.snapshot_at else None,
             "queue": self.queue.qsize(), "waiting": len(self.timers), "placing": len(self.placing),
             "id_is_hash": self.id_is_hash, "tier": getattr(self.x, "tier", "") or "", "lead_h": round(self.lead / 3600, 2),
@@ -4277,6 +4403,9 @@ class Engine:
         if now < self.refused_until:
             lines.append(f"⚠️ 交易所拒单（原话）：{self.refused_reason}；连续第 {self.refused_streak} 次，所有新挂暂停，"
                          f"{self.refused_until - now:.0f} 秒后再试，场次不作废")
+        elif now < self.cooldown_until and self.cooldown_code in PAUSE_CODES:
+            lines.append(f"⚠️ 交易所暂停收新单（不是限流）：{self.cooldown_reason[:160]}（{self.pause_lasted(now)}"
+                         f"{self.cooldown_until - now:.0f} 秒后自动再试；已挂的单留在盘口，撤单照常按时发）")
         elif now < self.cooldown_until:
             lines.append(f"⚠️ 冷却中：{self.cooldown_reason[:120]}（还有 {self.cooldown_until - now:.0f} 秒）")
         if timeouts:
@@ -4442,6 +4571,8 @@ class Engine:
         public = getattr(self.pub, "health", None)
         health = public() if callable(public) else ""
         lines.append(("⚠️" if "失败" in health or "限流" in health else "✅") + f" 公共接口：{health or '—'}")
+        if text := self.feed_text():
+            lines.append(("✅" if self.feed.healthy() or not self.s.open_push else "⚠️") + f" 新市场推送：{text}")
         if text := self.stuck_text():
             lines.append(text)
         if self.ghosts:
