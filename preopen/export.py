@@ -115,7 +115,7 @@ def overview(review: dict[str, Any], label: str, now: float, mode: str, quotes: 
         if r["filled"]:
             z = f"{r['z']:+.1f}σ" if r["z"] is not None else "—"
             rows.append([f"{r['name']}表现", f"盈亏 {r['pnl']:+.2f}（单场均 {r['avg_pnl'] or 0:+.2f}），模型 {r['ev']:+.2f}（{z}），"
-                                            f"成交 {r['filled']}/{r['quoted']} 场，双边率 {r['both_rate']}%（见「周末」表）"])
+                                            f"{journal.fills_of(r)}，双边率 {r['both_rate']}%（见「周末」表）"])
     model = review.get("model") or {}
     if (model.get("total") or {}).get("windows"):
         t = model["total"]
@@ -123,9 +123,22 @@ def overview(review: dict[str, Any], label: str, now: float, mode: str, quotes: 
     if c.get("losses"):
         rows.append(["亏在哪（成交时刻）", "；".join(f"{t['bucket']} {t['pnl']:+.2f}（买到的一边赢 {t['win_rate'] * 100:.0f}%，"
                                                   f"保本 {t['breakeven'] * 100:.0f}%）" for t in c["losses"])])
-    losing = [p for p in review["by_price"] if p["win_rate"] is not None and p["win_rate"] < p["breakeven"]]
-    if losing:
-        rows.append(["亏钱的价格", "、".join(f"{p['price']:g}¢（赢 {p['win_rate']:g}% < 保本 {p['breakeven']:g}%）" for p in losing)])
+    # the prices losing: called that on SUMMARY_MIN settled windows, as the page's 结论 calls them (one window lost at a
+    # price read 亏钱的价格 here while the page, rightly, said nothing); fewer, and they are listed as too few to tell
+    losing = sorted((p for p in review["by_price"] if p["win_rate"] is not None and p["win_rate"] < p["breakeven"] and p["pnl"] < 0),
+                    key=lambda p: p["pnl"])
+
+    def settled_n(p: dict) -> int:
+        return int(p.get("settled_filled", p["filled"]))
+
+    def price_text(p: dict) -> str:
+        return f"{p['price']:g}¢（{settled_n(p)} 场已结算，赢 {p['win_rate']:g}% < 保本 {p['breakeven']:g}%，盈亏 {p['pnl']:+.2f}）"
+    said = [p for p in losing if settled_n(p) >= journal.SUMMARY_MIN]
+    thin = [p for p in losing if settled_n(p) < journal.SUMMARY_MIN]
+    if said:
+        rows.append(["亏钱的价格", "、".join(price_text(p) for p in said)])
+    if thin:
+        rows.append([f"样本还少的价格（已结算不到 {journal.SUMMARY_MIN} 场，先别下结论）", "、".join(price_text(p) for p in thin)])
     if quotes < quotes_all:
         rows.append(["注意", f"「全部报价」只放了最近 {quotes} 条（共 {quotes_all} 条）；全部的发 /export csv"])
     if fills >= FILLS_KEPT:
@@ -177,10 +190,13 @@ def balance_table(balances: list[dict], review: dict[str, Any], span: tuple[floa
     one before it, and the day before's settled P&L (the review's, else as known at the time): the difference is money
     the ledger does not hold. Beside a record of an older version, whose 待领取 counted the winnings claimed elsewhere
     (12-06), the change leaves 待领取 out (ledger.balance_change), and the last column says how each counted it. The
-    review's P&L only when it is the whole account's (`whole`: no market or day filter); else the day's as recorded
-    then (audit 96203d7: a BTC export set BTC's P&L beside the account's change, ETH's in the difference)."""
+    review's P&L only when it is the whole account's (`whole`: no market or day filter) and the whole day's (the span
+    does not cut that day); else the day's as recorded then (audit 96203d7: a BTC export set BTC's P&L beside the
+    account's change, ETH's in the difference)."""
     lo, hi = span or (float("-inf"), float("inf"))
-    by_day = {d["day"]: d["pnl"] for d in review.get("by_day") or []} if whole else {}
+    # ...and of a day the span holds whole: one it cuts (the last 12 hours, since an update, a custom time) is a part's
+    # P&L, and beside the whole day's change of the balance the rest of the day read as money that left the account
+    by_day = {d["day"]: d["pnl"] for d in review.get("by_day") or [] if not journal.day_cut(d["day"], span)} if whole else {}
     rows: list[list[Any]] = [BALANCE_HEAD]
     prev = None
     for b in balances:

@@ -243,6 +243,24 @@ def day_args(args: list[str]) -> tuple[str, list[str]]:
     return day_type, rest
 
 
+def day_cut(day: str, span: tuple[float, float] | None) -> str:
+    """15:00 起, 到 12:00 or 15:00～18:00 when the span holds only a part of that Beijing day ("" for all of it; a day
+    still going on is all of it so far): a span since an update, a custom one to the minute, half a day back. Its row
+    in the daily tables is that part's alone, and says so."""
+    if span is None:
+        return ""
+    start = dt.datetime.combine(dt.date.fromisoformat(day), dt.time(), mk.BEIJING).timestamp()
+    lo, hi = span
+    a = mk.hm(lo)[-5:] if start < lo < start + 86400 else ""
+    b = mk.hm(hi)[-5:] if start < hi < start + 86400 else ""
+    return f"{a}～{b}" if a and b else f"{a} 起" if a else f"到 {b}" if b else ""
+
+
+def cut_text(d: dict[str, Any]) -> str:
+    """（15:00 起）after a day's name when the review holds only a part of that day (day_cut)."""
+    return f"（{d['cut']}）" if d.get("cut") else ""
+
+
 def weekday_label(day: str, day_type: str = "all") -> str:
     """周六; a Monday under a day filter says which part of it is in: 周一 00–08 点 (weekend) or 周一 08 点后 (weekdays)."""
     name = WEEKDAY_CN[dt.date.fromisoformat(day).weekday()]
@@ -255,7 +273,8 @@ def weekday_label(day: str, day_type: str = "all") -> str:
 
 def span_args(args: list[str], now: float,
               updates: list[dict[str, Any]] | None = None) -> tuple[tuple[float, float] | None, str, list[str]]:
-    """Telegram's time words: 今天, 昨天, a number of days back (rolling), a date (11-20) or two (11-18 11-20, or
+    """Telegram's time words: 今天, 昨天, a number of days (7: today and the six Beijing days before it, as the page's
+    近 7 天 and its card; a fraction, 0.5, is that many days back from now), a date (11-20) or two (11-18 11-20, or
     11-18~11-20), 更新 (since the latest update: a settings change or a new version, `updates` the latest first).
     Returns the span, its label ("" for all) and the words left (the coins). ValueError on a bad date, or on 更新
     with no update kept."""
@@ -282,7 +301,13 @@ def span_args(args: list[str], now: float,
         else:  # audit 11-27: 0 or less was ignored without a word, a huge number crashed the time's formatting
             if not (math.isfinite(days) and 0 < days <= MAX_DAYS):
                 raise ValueError(f"天数要在 0～{MAX_DAYS} 之间（不含 0）：{a}")
-            span, label = (now - days * 86400, float("inf")), f"最近 {mk.fmt(D(str(days)))} 天"
+            if days == int(days):
+                # whole days are Beijing days (it was the last N x 24 hours: Telegram's 近 7 天 button and the page's 近 7 天
+                # gave two totals, and the oldest day listed was cut at the hour of asking under a heading of whole days)
+                today = day_start(now)
+                span, label = (today - (int(days) - 1) * 86400, today + 86400), RANGES["today"] if days == 1 else f"近 {int(days)} 天"
+            else:
+                span, label = (now - days * 86400, float("inf")), f"最近 {mk.fmt(D(str(days)))} 天"
             continue
         parts = re.split(r"[~～至到]", key)
         if all(WHEN.match(x.strip().replace("/", "-")) for x in parts if x.strip()) and any(x.strip() for x in parts):
@@ -402,6 +427,21 @@ def _finish(t: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def fills_of(t: dict[str, Any]) -> str:
+    """成交 12/30 场: of the windows that have started, those with a fill (the fill rate's two numbers). Orders rest for
+    hours before a start, so the filled windows not started yet are said apart: all of them over the started ones
+    read 成交 3/2 场."""
+    ahead = t["filled"] - t["filled_started"]
+    return f"成交 {t['filled_started']}/{t['quoted']} 场" + (f"（另有 {ahead} 场还没开场已成交）" if ahead else "")
+
+
+def counts_of(t: dict[str, Any]) -> str:
+    """报价 5 场（3 场还没开场），成交 3 场（双边 0）: every window quoted and every window filled, the ones not started
+    among both (the started ones alone beside all the filled ones read 报价 2 场，成交 3 场)."""
+    return (f"报价 {t['quoted'] + t['upcoming']} 场" + (f"（{t['upcoming']} 场还没开场）" if t["upcoming"] else "")
+            + f"，成交 {t['filled']} 场（双边 {t['both']}）")
+
+
 SPEED = ((0.5, "开放后 0.5 秒内"), (1.0, "0.5～1 秒"), (2.0, "1～2 秒"), (5.0, "2～5 秒"), (60.0, "5～60 秒"))
 SPEED_LATE = "开放 60 秒后（补挂、接管、重启后）"
 # The same first level by how long after Polymarket's announcement of its market it rested (the public feed's
@@ -515,6 +555,39 @@ def _add(w: dict[str, Any], q: dict, f: dict[str, D], price: D, whole: bool = Tr
     return cost, payout, settled, str(result or "")
 
 
+def waiting_windows(pending: Iterable[tuple[dict, dict[str, D]]]) -> set[str]:
+    """Of the records of one start (each with its fills): the windows with a filled record not settled yet. None of
+    such a window's money counts until all of it is settled (audit 11-28)."""
+    return {q["slug"] for q, f in pending if any(f.values()) and not settled_record(q)}
+
+
+def whole_windows(records: Iterable[dict], keep: Callable[[dict], bool] | None = None) -> Iterator[tuple[dict, dict[str, D], bool]]:
+    """The records that count (not another account's, quotes that took part), in start order, each with its fills and
+    whether its window counts whole: journal()'s rule, for the totals worked out apart from it (the cards, a span's, a
+    price's rows). They added each record as it came: a window settled level by level (one level settled, another
+    filled one still waiting for its fills or its final state) lost its settled level's money on the card while the
+    tables under it waited for the window. `keep`: asked of a record before anything else; it must answer alike for
+    every record of a window (its start, its market)."""
+    pending: list[tuple[dict, dict[str, D]]] = []
+    at: float | None = None
+    for q in by_start(records):
+        if q.get("foreign") or (keep is not None and not keep(q)):
+            continue
+        f = filled(q)
+        if not took_part(q, f):
+            continue
+        if q["start"] != at:
+            waiting = waiting_windows(pending)
+            for p, pf in pending:
+                yield p, pf, p["slug"] not in waiting
+            pending = []
+            at = q["start"]
+        pending.append((q, f))
+    waiting = waiting_windows(pending)
+    for p, pf in pending:
+        yield p, pf, p["slug"] not in waiting
+
+
 class Sides:
     """The settled windows' shares split by what they were: pairs (one up and one down share: $1 back whatever wins, the
     margin locked) and the one-sided rest (up or down alone: won or lost on the result), at the window's average price
@@ -610,10 +683,11 @@ def takes_read(rows: list[dict[str, Any]]) -> dict[str, Any]:
     big = [r for r in rows[2:] if r["shares"]]
     sh = lambda rs: sum(r["shares"] for r in rs)  # noqa: E731
     n = lambda rs: sum(r.get("windows") or 0 for r in rs)  # noqa: E731
-    if not small or not big or sh(small) < TAKE_MIN_SHARES or sh(big) < TAKE_MIN_SHARES \
-            or n(small) < TAKE_MIN_WINDOWS or n(big) < TAKE_MIN_WINDOWS:
-        return {"tone": "thin", "text": f"样本还少（一边被吃 30 份以上的不到 {TAKE_MIN_WINDOWS} 场或 {TAKE_MIN_SHARES} 份），先别下结论",
-                "small": None, "big": None}
+    thin = [name for name, rs in (("30 份以内", small), ("30 份以上", big))
+            if not rs or sh(rs) < TAKE_MIN_SHARES or n(rs) < TAKE_MIN_WINDOWS]
+    if thin:   # the end that is thin, by name (it always said 30 份以上: with 50 shares a level the thin end is the other)
+        return {"tone": "thin", "text": f"样本还少（一边被吃 {'、'.join(thin)}的{'都' if len(thin) > 1 else ''}不到 {TAKE_MIN_WINDOWS} 场或 "
+                                        f"{TAKE_MIN_SHARES} 份），先别下结论", "small": None, "big": None}
     per = lambda rs: sum(r["pnl"] for r in rs) / sh(rs) * 100  # noqa: E731
     a, b = per(small), per(big)
     # a gap a coin's toss explains is no verdict: two standard errors of the difference, 3¢ at least
@@ -892,7 +966,8 @@ def summary(j: dict[str, Any]) -> list[dict[str, str]]:
     markets = [x for x in j.get("by_coin") or [] if x["wins"] + x["losses"] + x["evens"]]
     down = sorted((x for x in markets if x["pnl"] < 0 and x["wins"] + x["losses"] + x["evens"] >= SUMMARY_MIN), key=lambda x: x["pnl"])
     if down and len(markets) > 1:
-        rest = [x for x in markets if x not in down]
+        # the rest: every market not named, the losing ones past the third among them (they were in neither part)
+        rest = [x for x in markets if x not in down[:SUMMARY_NAMED]]
         line("coin", "bad", "、".join(x["coin"] for x in down[:SUMMARY_NAMED]) + (" 等" if len(down) > SUMMARY_NAMED else "") + " 在亏",
              "；".join(f"{x['coin']} {usd(x['pnl'])}" for x in down[:SUMMARY_NAMED])
              + (f"；其余 {len(rest)} 个市场合计 {usd(sum(x['pnl'] for x in rest))}" if rest else ""))
@@ -926,12 +1001,7 @@ def card_totals(records: Iterable[dict], now: float) -> dict[str, dict[str, Any]
             for b in w["buckets"]:
                 _count(b, w)
         windows.clear()
-    for q in by_start(records):
-        if q.get("foreign"):
-            continue
-        f = filled(q)
-        if not took_part(q, f):
-            continue
+    for q, f, whole in whole_windows(records):
         if q["start"] != at:  # the windows of the start before are complete
             close()
             at = q["start"]
@@ -946,7 +1016,7 @@ def card_totals(records: Iterable[dict], now: float) -> dict[str, dict[str, Any]
             price = prices.get(raw)
             if price is None:
                 price = prices[raw] = num(raw)
-            _add(w, q, f, price)
+            _add(w, q, f, price, whole)
     close()
     return out
 
@@ -1123,7 +1193,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         """The records of one start, each window taken whole (audit 11-28: a window settled level by level counted the
         settled level's money in the totals while the side split, the model and the market list waited for the
         window, so the tables disagreed), then closed."""
-        open_slugs = {q["slug"] for q, f in pending if any(f.values()) and not settled_record(q)}
+        open_slugs = waiting_windows(pending)
         for q, f in pending:
             take(q, f, q["slug"] not in open_slugs)
         pending.clear()
@@ -1161,7 +1231,8 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         "totals": {k: _finish(v) for k, v in totals.items()},
         "span": span_label(span),
         "coins": sorted(mk.name_of(c) for c in wanted) if wanted else [],
-        "by_day": [{"day": d, "weekday": weekday_label(d, day_type), **_finish(v)} for d, v in sorted(by_day.items(), reverse=True)],
+        "by_day": [{"day": d, "weekday": weekday_label(d, day_type), "cut": day_cut(d, span), **_finish(v)}
+                   for d, v in sorted(by_day.items(), reverse=True)],
         "by_coin": [{"coin": c, **_finish(v)} for c, v in sorted(by_coin.items())],
         "by_hour": [{"hour": h, **_finish(by_hour[h])} for h in range(24) if h in by_hour],
         "by_side": sides.rows(),
@@ -1242,16 +1313,14 @@ def price_markets(records: Iterable[dict], now: float, price_cents: float, span:
     wanted = {c.lower() for c in coins} if coins else None
     target = D(str(price_cents)) / 100
     rows = []
-    for q in records:
-        if q.get("foreign") or not (lo <= q["start"] < hi) or (wanted is not None and q["coin"] not in wanted):
-            continue
-        if num(q["price"]) != target or not day_ok(q["start"], day_type):
-            continue
-        f = filled(q)
-        if not any(f.values()):
+
+    def keep(q: dict) -> bool:
+        return lo <= q["start"] < hi and (wanted is None or q["coin"] in wanted) and day_ok(q["start"], day_type)
+    for q, f, whole in whole_windows(records, keep):   # a window still waiting at another price waits here too, as in 按挂价
+        if num(q["price"]) != target or not any(f.values()):
             continue
         result = q.get("result")
-        settled = q.get("phase") == "settled" and result in RESULTS
+        settled = whole and settled_record(q)
         cost = sum((v * target for v in f.values()), D(0))
         rows.append({"slug": q["slug"], "coin": mk.name_of(q["coin"]), "when": mk.hm(q["start"]), "start": q["start"],
                      "level": int(q["level"]) + 1, "up": float(f.get("up", 0)), "down": float(f.get("down", 0)),
@@ -1270,18 +1339,15 @@ def span_stats(records: Iterable[dict], now: float, lo: float, hi: float, coins:
     wanted = {c.lower() for c in coins} if coins else None
     total = _blank()
     windows: dict[str, dict[str, Any]] = {}
-    for q in records:
-        if q.get("foreign") or not (lo <= q["start"] < hi) or (wanted is not None and q["coin"] not in wanted) \
-                or not day_ok(q["start"], day_type):
-            continue
-        f = filled(q)
-        if not took_part(q, f):
-            continue
+
+    def keep(q: dict) -> bool:
+        return lo <= q["start"] < hi and (wanted is None or q["coin"] in wanted) and day_ok(q["start"], day_type)
+    for q, f, whole in whole_windows(records, keep):
         w = windows.get(q["slug"])
         if w is None:
             w = windows[q["slug"]] = _window(q, q["start"] <= now, True, [total])
         if any(f.values()):
-            _add(w, q, f, num(q["price"]))
+            _add(w, q, f, num(q["price"]), whole)
     for w in windows.values():
         _count(total, w)
     return _finish(total)
@@ -1354,8 +1420,8 @@ def change_name(key: str, labels: dict[str, str]) -> str:
 
 def change_effects(read: Callable[[float, float], Iterable[dict]], now: float, log: Iterable[dict],
                    coins: Iterable[str] | None = None, limit: int = 8, day_type: str = "all") -> list[dict[str, Any]]:
-    """Each settings change (the latest first) with the windows after it (until the next change, or now) beside as long
-    a time before it (from the change before, at most): what the change did to the fill rate, both sides, the volume
+    """Each settings change (the latest first) with the windows after it (until the next change of its markets, or now)
+    beside as long a time before it (from the change of them before, at most): what the change did to the fill rate, both sides, the volume
     and the P&L. Changes made within CHANGE_GAP_S of each other are one change, from its first to its last (net_changes:
     what it changed in the end), after it from the last; only the markets it touched are counted (a market's own
     settings, the markets quoted; a global setting, all of them), within the markets asked. Windows are placed by their
@@ -1369,21 +1435,32 @@ def change_effects(read: Callable[[float, float], Iterable[dict]], now: float, l
         else:
             batches.append([e])
     wanted = {c.lower() for c in coins} if coins else None
+    nets = [net_changes(b) for b in batches]
     out: list[dict[str, Any]] = []
+
+    def touches(markets: set[str] | None, j: int) -> bool:
+        """Whether batch j changed something of these markets (None: all of them). One changed and changed back did,
+        for a while."""
+        changes, scope = nets[j]
+        return markets is None or not changes or scope is None or bool(markets & scope)
     for i in range(len(batches) - 1, -1, -1):
         if len(out) >= limit:
             break
         batch = batches[i]
-        changes, scope = net_changes(batch)
+        changes, scope = nets[i]
         if not changes:
             continue  # changed and changed back
         markets = wanted if scope is None else scope if wanted is None else scope & wanted
         if markets is not None and not markets:
             continue  # none of the markets asked
         at, end = float(batch[0]["at"]), float(batch[-1]["at"])
-        until = float(batches[i + 1][0]["at"]) if i + 1 < len(batches) else now
+        # its time runs to the next change of these markets, and back to the one before (it was to any change: ETH's
+        # levels changed at 23:05 cut the time after BTC's change of 10:31 to half a day, and BTC's went on unchanged)
+        later = next((j for j in range(i + 1, len(batches)) if touches(markets, j)), None)
+        earlier = next((j for j in range(i - 1, -1, -1) if touches(markets, j)), None)
+        until = float(batches[later][0]["at"]) if later is not None else now
         length = max(0.0, min(until, now) - end)
-        since = max(at - length, float(batches[i - 1][-1]["at"]) if i > 0 else float("-inf"))
+        since = max(at - length, float(batches[earlier][-1]["at"]) if earlier is not None else float("-inf"))
         vias = list(dict.fromkeys(str(e.get("via") or "") for e in batch if e.get("via")))
         out.append({"at": at, "end": end, "when": mk.hm(at) + (f"～{mk.hm(end)[-5:]}" if end - at >= 60 else ""),
                     "via": "；".join(vias[:VIAS_SHOWN]) + (f" 等 {len(vias)} 处" if len(vias) > VIAS_SHOWN else ""),
@@ -1779,7 +1856,7 @@ class Replay:
         elif share > APPROX_MAX and best != current:
             state = "approx"
             advice = (f"成交时刻有 {share:.0%} 是快照推算的，回放不够准，先不改撤单时间"
-                      f"（按推算的看，开场前 {secs_label(best)}撤单会多 {gain:.2f}）")
+                      + (f"（按推算的看，开场前 {secs_label(best)}撤单会多 {gain:.2f}）" if gain > TIE_USD else ""))
         elif empty:
             state = "losing"
             advice = (f"这些记录里什么时候撤都不赚：最好的是开场前 {secs_label(best)}就撤，那样一场都不成交"
@@ -1808,7 +1885,7 @@ class Replay:
         def floats(r: dict) -> dict:
             return {x: float(round(v, 4)) if isinstance(v, D) else v for x, v in r.items()}
         by_time_f = [floats(t) for t in by_time]
-        out.update(windows=len(common), base=base, excluded=len(self.windows) - len(common), approx=approx,
+        out.update(windows=len(common), base=base, excluded=len(self.windows) - len(common), early=early, lumped=lumped, approx=approx,
                    approx_share=round(share, 3), filled=filled_n, best=best, recommend=recommend, advice=advice,
                    state=state, gain=float(round(gain, 4)), by_market=markets, split=bool(split), market_advice=market_advice,
                    cands=cands,
@@ -1928,7 +2005,11 @@ def group_table(first: str, groups: list[dict], key: str, label=lambda v: v) -> 
 
 
 def daily_table(review: dict) -> list[list[Any]]:
-    return group_table("日期", review["by_day"], "day")
+    """Day by day; when the span cuts a day (day_cut), a last column says which part of it the row holds."""
+    rows = group_table("日期", review["by_day"], "day")
+    if any(d.get("cut") for d in review["by_day"]):
+        rows = [rows[0] + ["这一天只算（时间范围切到的）"]] + [row + [d.get("cut") or ""] for row, d in zip(rows[1:], review["by_day"])]
+    return rows
 
 
 def coin_table(review: dict) -> list[list[Any]]:
@@ -2155,7 +2236,9 @@ def cancel_notes(review: dict) -> list[list[Any]]:
         rows.append(["撤单准时", line.split(" ", 1)[1].removeprefix("撤单准时：")])
     if review["rows"]:
         rows.append(["说明", f"只能复盘「比当时撤得更早」：开场前 {review['base']} 秒以后单子已经撤了，那段时间会不会成交没有记录。"
-                     f"另有 {review['excluded']} 场当时撤得更早，没算在内；{review['approx']} 场的成交时刻是快照看到的时间（偏晚几秒）"])
+                     + "".join(x for x in (f"另有 {review.get('early', review['excluded'])} 场当时撤得更早，没算在内；",
+                                           f"{review['lumped']} 场的成交时刻读不到，没算在内；" if review.get("lumped") else ""))
+                     + f"{review['approx']} 场的成交时刻是快照看到的时间（偏晚几秒）"])
     return rows
 
 
@@ -2209,7 +2292,7 @@ def weekend_text(j: dict[str, Any]) -> list[str]:
 
     def line(r: dict[str, Any]) -> str:
         z = f"{r['z']:+.1f}σ" if r["z"] is not None else "—"
-        return (f"  {r['name']}：成交 {r['filled']}/{r['quoted']} 场，双边率 {r['both_rate'] if r['both_rate'] is not None else '—'}%，"
+        return (f"  {r['name']}：{fills_of(r)}，双边率 {r['both_rate'] if r['both_rate'] is not None else '—'}%，"
                 f"盈亏 {r['pnl']:+.2f}（单场均 {r['avg_pnl'] or 0:+.2f}），模型 {r['ev']:+.2f}（{z}）")
     day_type = j.get("day_type") or "all"
     out: list[str] = []
@@ -2223,9 +2306,12 @@ def weekend_text(j: dict[str, Any]) -> list[str]:
 
 
 def review_text(records: list[dict], now: float, current: int | None = None, scope: str = "",
-                daily_limit: float = 0.0, j: dict[str, Any] | None = None) -> str:
+                daily_limit: float = 0.0, j: dict[str, Any] | None = None, account_today: bool = True) -> str:
     """The review for Telegram: the conclusion and where the money went first, then the replay, the fill times, the
-    coins and the totals. `j`: journal(records, now, current) when the caller has it already."""
+    coins and the totals. `j`: journal(records, now, current) when the caller has it already. `account_today`: the
+    records hold all of today's windows of every market (no market, day or time filter that leaves some out): the
+    warning of a day's loss with no daily limit set is about the account, as the limit is (/review btc said 今天已亏
+    14.10 on a day the account was up 7.10)."""
     j = j or journal(records, now, current)
     c = j["cancel"]
     lines = [f"📈 复盘{f'（{scope}）' if scope else ''} · 北京时间 {mk.hms(now)}", f"结论：{c['advice']}"]
@@ -2246,7 +2332,7 @@ def review_text(records: list[dict], now: float, current: int | None = None, sco
     if line := unverified_text(j):
         lines.append(line)
     today, alltime = j["totals"]["today"], j["totals"]["all"]
-    if daily_limit <= 0 and today["pnl"] < 0:
+    if account_today and daily_limit <= 0 and today["pnl"] < 0:
         lines.append(f"⚠️ 今天已亏 {-today['pnl']:.2f} 美元，没设日亏损上限（网页「参数」→ 资金 → 日亏损上限）")
     lines.append("")
     if c["groups"]:
@@ -2279,7 +2365,7 @@ def review_text(records: list[dict], now: float, current: int | None = None, sco
     if j["by_day"]:
         lines += ["", "【每日】成交额 = 买到的份数 × 买价；盈亏只算已结算的"]
         for d in j["by_day"][:DAYS_IN_TEXT]:
-            lines.append(f"  {d['day'][5:]}：成交 {d['filled']}/{d['quoted']} 场，{mk.fmt(D(str(d['shares'])))} 份 ${d['volume']:.2f}，"
+            lines.append(f"  {d['day'][5:]}{cut_text(d)}：{fills_of(d)}，{mk.fmt(D(str(d['shares'])))} 份 ${d['volume']:.2f}，"
                          f"盈亏 {d['pnl']:+.2f}" + (f"（{d['open']} 场待结算）" if d["open"] else ""))
         if len(j["by_day"]) > DAYS_IN_TEXT:
             lines.append(f"  …更早的 {len(j['by_day']) - DAYS_IN_TEXT} 天：网页「复盘」或 /export 的每日汇总")
@@ -2305,7 +2391,7 @@ def review_text(records: list[dict], now: float, current: int | None = None, sco
     lines.append("")
     if scope:  # the records were chosen by the caller: their whole is the selection, narrowed to the days asked
         t = j["totals"]["range"]
-        lines.append(f"合计（{scope}）：报价 {t['quoted']} 场，成交 {t['filled']} 场（双边 {t['both']}），成交额 ${t['volume']:.2f}，"
+        lines.append(f"合计（{scope}）：{counts_of(t)}，成交额 ${t['volume']:.2f}，"
                      f"赢 {t['wins']} 输 {t['losses']}" + (f" 平 {t['evens']}" if t["evens"] else "") + (f"，待结算 {t['open']}" if t["open"] else "") + f"，盈亏 {t['pnl']:+.2f} 美元")
         return "\n".join(lines)
     for k, name in (("today", "今天"), ("yesterday", "昨天"), ("7d", "近 7 天"), ("all", "累计")):
@@ -2314,7 +2400,7 @@ def review_text(records: list[dict], now: float, current: int | None = None, sco
             continue  # nothing yesterday
         if k in ("7d", "all") and (t["quoted"], t["pnl"]) == (today["quoted"], today["pnl"]):
             continue  # nothing before today
-        lines.append(f"{name}：报价 {t['quoted']} 场，成交 {t['filled']} 场（双边 {t['both']}），成交额 ${t['volume']:.2f}，"
+        lines.append(f"{name}：{counts_of(t)}，成交额 ${t['volume']:.2f}，"
                      f"赢 {t['wins']} 输 {t['losses']}" + (f" 平 {t['evens']}" if t["evens"] else "") + (f"，待结算 {t['open']}" if t["open"] else "") + f"，盈亏 {t['pnl']:+.2f} 美元")
     if (alltime["quoted"], alltime["pnl"]) == (today["quoted"], today["pnl"]):
         lines[-1] += "（全部记录都在今天）"

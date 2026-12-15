@@ -116,7 +116,9 @@ class WorkbookTest(unittest.TestCase):
         self.assertEqual(overview["盈亏$（已结算）"], ["-2.1"])
         for name, _ in export.GUIDE:                       # the first sheet says what each sheet is for
             self.assertIn(name, overview)
-        self.assertIn("40¢（赢 0% < 保本 40%）", overview["亏钱的价格"][0])
+        self.assertNotIn("亏钱的价格", overview)   # one window lost at 40¢: too few to call the price losing (the page's rule)
+        thin = overview[f"样本还少的价格（已结算不到 {journal.SUMMARY_MIN} 场，先别下结论）"][0]
+        self.assertIn("40¢（1 场已结算，赢 0% < 保本 40%，盈亏 -8.00）", thin)
         self.assertEqual((totals["filled"], totals["pnl"]), (2, -2.1))
 
     def test_the_model_sheet_and_the_versions(self):

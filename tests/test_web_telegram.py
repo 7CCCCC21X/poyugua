@@ -277,7 +277,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         buttons = [b["callback_data"] for row in review.markup["inline_keyboard"] for b in row]
         self.assertEqual(buttons[-8:], ["rev_today", "rev_yesterday", "rev_7", "rev_30", "rev_all", "rev_weekend", "rev_weekday",
                                         "day_all"])   # a tap away, and the same day by day
-        self.assertIn("（BTC、最近 7 天）", await say("/review", ["btc", "7"]))
+        self.assertIn("（BTC、近 7 天）", await say("/review", ["btc", "7"]))   # Beijing days, as the page's 近 7 天
         self.assertIn("报价 0 场", await say("/review", ["eth"]))  # only ETH: nothing quoted
         self.assertIn("看不懂：abc", await say("/review", ["abc"]))
         text = await say("/review", [])
@@ -301,7 +301,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(name.startswith("复盘_全部_") and name.endswith(".xlsx"))
         self.assertEqual(data[:2], b"PK")
         self.assertIn("1 场有成交，成交额 $4.90，已结算盈亏 +5.10 美元", book.text)
-        self.assertTrue((await handle("/export", ["7"])).files[0][0].startswith("复盘_最近7天_"))
+        self.assertTrue((await handle("/export", ["7"])).files[0][0].startswith("复盘_近7天_"))
         # the CSV files, as before: /export csv [time]
         reply = await handle("/export", ["csv"])
         self.assertEqual([n.split("_")[0] for n, _ in reply.files], ["市场盈亏", "每日汇总", "成交明细", "全部报价", "撤单时间复盘"])

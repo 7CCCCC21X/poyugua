@@ -718,8 +718,8 @@ p.more { margin:6px 0 0; }
 
     <div id="tab-settings" hidden>
       <div class="notice">点选项或保存后<b>立即生效</b>并保存下来（重启后照旧）；网页上的值优先于 Railway 变量。<details><summary>更多说明</summary>和新设置一致的挂单原样保留（排队位置不丢），不一致的撤掉后按新设置重挂。私钥、API Key、Token、钱包只能在 Railway 变量里改。</details></div>
-      <div id="settingsBody"></div>
-      <p><button id="resetAll" class="secondary">清除全部网页设置（回到 Railway 变量）</button></p>
+      <div id="settingsBody"><p class="muted">正在读取设置…</p></div>
+      <p><button id="resetAll" class="secondary" disabled>清除全部网页设置（回到 Railway 变量）</button></p>
     </div>
 
     <div id="tab-orders" hidden>
@@ -820,8 +820,11 @@ let tg = null, initData = "", native = false;
 function loadTelegram(waitMs) {
   return new Promise((done) => {
     const s = document.createElement("script"); s.src = TG_SCRIPT; s.async = true;
-    const stop = waitMs ? setTimeout(done, waitMs) : null;
-    s.onload = s.onerror = () => { clearTimeout(stop); done(); };
+    let late = false;
+    const stop = waitMs ? setTimeout(() => { late = true; done(); }, waitMs) : null;
+    // one that comes after the wait still signs the page in (the login form was up by then, and stayed up)
+    s.onload = () => { clearTimeout(stop); if (!late) return done(); bootTelegram(); if (initData) go(state.tab); };
+    s.onerror = () => { clearTimeout(stop); done(); };
     document.head.appendChild(s);
   });
 }
@@ -839,7 +842,14 @@ const perWindow = (d) => d.window_low != null && d.window_low !== d.window_high 
 const someShort = (d) => d.balance != null && d.window_low != null && d.balance >= d.window_low;   // short of the most only
 const signed = (v) => v == null ? "—" : `<span class="${v >= 0 ? "good" : "bad"}">${v >= 0 ? "+" : "-"}$${Math.abs(Number(v)).toFixed(2)}</span>`;
 const pct = (v) => v == null ? "—" : Number(v).toFixed(1) + "%";
-const secs = (v) => v == null ? "—" : (v >= 3600 ? (v / 3600).toFixed(1) + " 小时" : v >= 60 ? Math.round(v / 60) + " 分" : Math.round(v) + " 秒");
+// a lead in the tables: to the second under ten minutes, then whole minutes, then hours (from one minute up it was
+// rounded to minutes: a cancel confirmed 113.5 s before the start and one 119.6 s both read 开场前 2 分, 89 s read 1 分)
+function secs(v) {
+  if (v == null) return "—";
+  if (v >= 3600) return (v / 3600).toFixed(1) + " 小时";
+  const s = Math.round(v);
+  return s >= 600 ? Math.round(s / 60) + " 分" : s >= 60 ? Math.floor(s / 60) + " 分" + (s % 60 ? " " + (s % 60) + " 秒" : "") : s + " 秒";
+}
 const store = { get(k, d) { try { return localStorage.getItem(k) ?? d; } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} } };
 const ask = (q) => new Promise((ok) => native ? tg.showConfirm(q, ok) : ok(window.confirm(q)));
 let toastTimer = null;
@@ -867,7 +877,11 @@ function said(r, done) {
 const LOST = "没收到结果（超时或断网）：可能已经生效，刷新后核对";
 function showLogin(info) {
   $("app").hidden = true; $("login").hidden = false;
-  if (initData) $("loginHint").textContent = "Telegram 验证没通过：确认 TELEGRAM_CHAT_ID 是你自己的用户 ID；或输入 WEB_KEY。";
+  // Telegram's sign-in data is taken for 7 days from when the page was opened (INIT_DATA_MAX_AGE_S): a page kept open
+  // longer is told that, not to check TELEGRAM_CHAT_ID
+  const signedAt = initData ? Number(new URLSearchParams(initData).get("auth_date")) || 0 : 0;
+  if (initData) $("loginHint").textContent = signedAt && Date.now() / 1000 - signedAt > 7 * 86400 ? "这个页面开了 7 天以上，Telegram 的验证过期了：关掉后从机器人重新打开；或输入 WEB_KEY。"
+    : "Telegram 验证没通过：确认 TELEGRAM_CHAT_ID 是你自己的用户 ID；或输入 WEB_KEY。";
   else if (info && info.web_key === false) $("loginHint").textContent = "还没设置 WEB_KEY：在 Railway 的 Variables 里加上 WEB_KEY（至少 12 位）后重新部署。";
 }
 $("loginBtn").onclick = async () => {
@@ -894,21 +908,33 @@ window.addEventListener("resize", measure);
 // the run state twice: beside the title, and beside the tabs, where it stays in sight on a phone (the title and the
 // figures under it scroll away there; they took a fifth of the screen)
 function runState(text, kind, title) { for (const id of ["runstate", "navState"]) { const b = $(id); b.textContent = text; b.className = "badge " + kind; b.title = title || ""; } }
-const state = { tab: (location.hash || "").slice(1) || (location.pathname === "/journal" ? "journal" : "") || store.get("tab", "overview"), ordersTab: store.get("ordersTab", "open"), coin: store.get("coin", ""), report: null,
-  jRange: store.get("jRange", "all"), jFrom: store.get("jFrom", ""), jTo: store.get("jTo", ""), mSort: store.get("mSort", "time"),
-  jDay: store.get("jDay", "all"), journal: null };
 const TABS = ["overview", "settings", "orders", "journal"];
+// The tab the page opens on: the one its address names; else 复盘 at /journal; else the one remembered. Inside Telegram
+// the address carries the sign-in data (#tgWebAppData=…), not a tab: taken for one, it fell to 概览 and was remembered
+// as that, so the console opened from the bot's button always started on 概览, at /journal too.
+function firstTab() { const h = (location.hash || "").slice(1); return TABS.includes(h) ? h : location.pathname === "/journal" ? "journal" : store.get("tab", "overview"); }
+// jFrom, jTo: the custom range's bounds; jSince: the start of 从某一次更新开始看 (it was kept in jFrom: 自定义 then opened
+// on a start later than its end). A start remembered there by the page before this one is taken over.
+const state = { tab: firstTab(), ordersTab: store.get("ordersTab", "open"), coin: store.get("coin", ""), report: null,
+  jRange: store.get("jRange", "all"), jFrom: store.get("jFrom", ""), jTo: store.get("jTo", ""), mSort: store.get("mSort", "time"),
+  jSince: store.get("jSince", "") || (store.get("jRange", "all") === "since" ? store.get("jFrom", "") : ""),
+  jDay: store.get("jDay", "all"), journal: null };
 let timer = null, tickSeq = 0;
 function go(tab, push) {
   if (!TABS.includes(tab)) tab = "overview";
   state.tab = tab; store.set("tab", tab);
-  if (location.hash !== "#" + tab) history[push ? "pushState" : "replaceState"](null, "", "#" + tab);
+  // Telegram's sign-in data stays in the address until its script has read it: a script that came after the wait found
+  // the tab's name there instead
+  const held = inTelegram && !tg && /tgWebApp/.test(location.hash);
+  if (!held && location.hash !== "#" + tab) history[push ? "pushState" : "replaceState"](null, "", "#" + tab);
   for (const t of TABS) $("tab-" + t).hidden = t !== tab;
   for (const a of document.querySelectorAll("nav a")) {
     a.className = a.dataset.tab === tab ? "on" : "";
     if (a.dataset.tab === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   }
   if (state.report) renderTop(state.report);
+  if (state.fail) renderStale();   // the last read failed: the header went back to the old state as if it were now, until the next miss
+  if (tab === "journal") redrawCharts();
   tick(true);
 }
 document.querySelectorAll("nav a").forEach((a) => a.onclick = (e) => { e.preventDefault(); go(a.dataset.tab, true); });
@@ -924,7 +950,7 @@ async function tick(first) {
     if (st.status === 200 && st.data && typeof st.data === "object") {
       state.report = st.data; state.okAt = Date.now(); state.fail = ""; renderTop(st.data); if (state.tab === "overview") renderOverview(st.data);
     } else { state.fail = `读状态失败（HTTP ${st.status}）`; renderStale(); }
-    if (state.tab === "settings" && first) await loadSettings();
+    if (state.tab === "settings") await loadSettings(!first);
     if (seq !== tickSeq) return;
     if (state.tab === "orders") await loadOrders();
     if (seq !== tickSeq) return;
@@ -1040,8 +1066,34 @@ const SECTIONS = [["run", "运行", "运行", ["LIVE"]],
 const GROUP_SECTION = {"运行": "run", "预挂": "time", "资金": "money", "高级": "adv"};
 const WIDE = new Set(["PREOPEN_MARKETS", "PREOPEN_MARKET_SETTINGS"]);   // a section of their own: the section is the card
 
-let settingsData = null;
-async function loadSettings() { const r = await api("/api/settings"); if (r.status === 200) { settingsData = r.data; renderSettings(); } }
+let settingsData = null, settingsText = "";
+// The settings as the server has them: when the tab opens, and then with each refresh (`quiet`) while the form is idle,
+// drawn again only when something changed there. They were read once: a read that failed (a deploy's restart, a
+// proxy's 502) left the tab empty until it was tapped again, and after a mode switch the old mode stayed on it.
+async function loadSettings(quiet) {
+  if (quiet && settingsData && (settingsBusy() || writesOut)) return;
+  const seq = writeSeq;
+  let r;
+  try { r = await api("/api/settings"); }
+  catch (e) {   // said in the tab too (the header says the server is not answering), then on to tick's own catch
+    if (!settingsData && String(e.message) !== "sign in") $("settingsBody").innerHTML = '<p class="warn">读设置失败（断网或超时），自动重试中…</p>';
+    throw e;
+  }
+  if (seq !== writeSeq || writesOut) return;   // a save went out meanwhile: its answer is the newer, this read the older
+  if (r.status === 200 && r.data && r.data.items) { showSettings(r.data, !quiet); return; }
+  if (!settingsData) $("settingsBody").innerHTML = `<p class="warn">读设置失败（HTTP ${r.status}），自动重试中…</p>`;
+}
+// in use: a field has the focus, or something is typed and not saved (a redraw keeps what was typed, not the caret)
+function settingsBusy() {
+  const a = document.activeElement;
+  if (a && $("settingsBody").contains(a) && ["INPUT", "SELECT", "TEXTAREA"].includes(a.tagName)) return true;
+  return Array.from(document.querySelectorAll("#settingsBody input")).some((el) => el.value !== el.defaultValue);
+}
+function showSettings(data, always) {
+  const text = JSON.stringify(data);
+  if (!always && settingsData && text === settingsText) return;
+  settingsText = text; settingsData = data; renderSettings();
+}
 function optionLabel(form, v) {
   if (form.kind === "number" && form.zero && Number(v) === 0) return `0（${form.zero}）`;
   if (form.kind === "text" && v === "" && form.empty) return form.empty;
@@ -1217,13 +1269,16 @@ async function change(body, question) {
   if (question && !(await ask(question))) return false;
   return queueWrite(() => sendChange(body));
 }
+let writesOut = 0, writeSeq = 0;   // the saves out, and one more at each save sent or answered (loadSettings)
 async function sendChange(body) {
+  writesOut++; writeSeq++;
   try {
     const r = await api("/api/settings", {method: "POST", timeout: 90000, body: JSON.stringify(body)});   // a mode switch takes up to ~45 s
     const a = said(r, "完成"); toast(a.text, !a.ok);
-    if (r.data && r.data.settings) { settingsData = r.data.settings; renderSettings(); }
+    if (r.data && r.data.settings) showSettings(r.data.settings, true);
     return a.ok;
   } catch (e) { if (String(e.message) !== "sign in") toast(LOST, true); return false; }
+  finally { writesOut--; writeSeq++; }
 }
 // A reset that would switch the mode (the mode running back to Railway's LIVE) says so before it is sent. Not only
 // when the page saved LIVE: a start held live for the live orders left runs live with Railway's LIVE=off, and its
@@ -1239,6 +1294,7 @@ function resetSetting(name) {
   change(Object.assign({reset: name}, sw ? {confirm_live: true} : {}), "恢复成 Railway 变量的值？" + sw);
 }
 $("resetAll").onclick = () => {
+  if (!settingsData) return;   // not read yet
   const sw = liveSwitch(["LIVE"]);
   change(Object.assign({reset_all: true}, sw ? {confirm_live: true} : {}), "清除全部网页设置、回到 Railway 变量？" + sw);
 };
@@ -1251,7 +1307,7 @@ async function loadOrders() {
   const r = await api(`/api/orders?tab=${state.ordersTab}&coin=${encodeURIComponent(state.coin)}`);
   if (seq !== ordersSeq || asked !== state.ordersTab + "|" + state.coin) return;   // a newer ask went out: its answer counts
   if (r.status !== 200 || !r.data || typeof r.data !== "object") return; const d = r.data;
-  $("orderTabs").innerHTML = OTABS.map(([k, label]) => `<button type="button" class="chip ${k === d.tab ? "on" : ""}" aria-pressed="${k === d.tab}" data-otab="${k}">${label} ${d.counts[k] ?? 0}</button>`).join("");
+  $("orderTabs").innerHTML = OTABS.map(([k, label]) => `<button type="button" class="chip ${k === d.tab ? "on" : ""}" aria-pressed="${k === d.tab}" data-otab="${k}">${label}${d.counts[k] == null ? "" : " " + d.counts[k]}</button>`).join("");   // a count the answer does not carry is not printed as 0
   for (const el of document.querySelectorAll("[data-otab]")) el.onclick = () => { state.ordersTab = el.dataset.otab; store.set("ordersTab", state.ordersTab); loadOrders(); };
   // the market filter follows the markets quoted (a market turned on later appears; one chosen and since turned off
   // stays, said so: never a filter that shows 全部市场 and asks for another)
@@ -1295,7 +1351,7 @@ state.mSort = state.mSort || "time";
 // the filter the chips show: the one being worked out (a chip lights up when it is clicked, not seconds later when the
 // answer is back), else the last one the server took
 function jFilter() {
-  return state.jPending || {range: state.jRange, from: state.jFrom, to: state.jTo, coins: state.jCoins, sort: state.mSort, day: state.jDay};
+  return state.jPending || {range: state.jRange, from: state.jRange === "since" ? state.jSince : state.jFrom, to: state.jTo, coins: state.jCoins, sort: state.mSort, day: state.jDay};
 }
 function jWant(next) {   // a second chip clicked while the first is worked out adds to it (it was dropped)
   const f = jFilter();
@@ -1340,7 +1396,8 @@ function table(id, head, rows, empty) {
 // a name with its hint in brackets: the hint under it (a first column that stays in sight must be narrow)
 const twoLine = (name) => { const m = /^(.*?)（(.*)）$/.exec(name); return m ? `${esc(m[1])}<br><span class="muted small">${esc(m[2])}</span>` : esc(name); };
 const thisYear = () => String(new Date(Date.now() + 8 * 3600 * 1000).getUTCFullYear());
-const shortDay = (day, weekday) => (day.slice(0, 4) === thisYear() ? day.slice(5) : day) + (weekday ? " " + weekday : "");
+const shortDay = (day, weekday, cut) => (day.slice(0, 4) === thisYear() ? day.slice(5) : day) + (weekday ? " " + weekday : "") +
+  (cut ? `（${cut}）` : "");   // cut: the time filter holds only that part of the day (since an update, a custom time)
 function how(id, text) { const p = $(id); p.textContent = text || ""; p.parentElement.hidden = !text; }   // a 怎么看 with nothing in it is not shown
 const calm = () => window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
 function jump(id) {
@@ -1419,6 +1476,12 @@ function renderFilters(info) {
     loadJournal({coins: next});
   };
 }
+// The two inputs show the custom range asked for, wherever it was asked: typed in them, a weekend's row clicked, or
+// remembered from the last visit. They were filled only by the 自定义 chip, and only when empty: after a weekend's row
+// they kept the range before it and 筛选 went back to that one; after a reload on a remembered range they stood empty
+// and 筛选 was refused.
+function showCustom(from, to) { $("jFrom").value = from || ""; $("jTo").value = to || ""; }
+if (state.jRange === "custom") showCustom(state.jFrom, state.jTo);
 $("jApply").onclick = () => {
   const from = $("jFrom").value, to = $("jTo").value;
   if (!from || !to) return toast("开始和结束都要选", true);
@@ -1598,13 +1661,17 @@ function renderWeekend() {
   $("jWeekendEach").onclick = (ev) => {   // on the table: its rows are written again when it is opened out
     const tr = ev.target.closest && ev.target.closest("[data-we]"), each = (state.journal.weekend || {}).each || [];
     const r = tr && each[Number(tr.dataset.we)];
-    if (r) loadJournal({range: "custom", from: r.from, to: r.to, day: "all"});   // that weekend whole (under 仅工作日 it would be empty)
+    if (r) { showCustom(r.from, r.to); loadJournal({range: "custom", from: r.from, to: r.to, day: "all"}); }   // that weekend whole (under 仅工作日 it would be empty)
   };
   how("jWeekendNote", "周末 = " + W.definition + "。这三张表总是把周末和工作日放在一起比（上面「时段」选的是什么都一样），时间和币种按上面的筛选。" +
     "周末一轮 56 小时、工作日 112 小时，总盈亏不能直接比，看「单场均」「收益率」和 z 值；z 值低于 −2 说明那段时间买到的一边赢得明显比五五开少。");
 }
+// The charts take their width from the page. One whose answer came while another tab was shown had none to take and
+// was drawn 600 wide (on a desktop in the middle of its box, the crosshair naming another day than the one under the
+// pointer; on a phone squeezed to half size), and stayed so until the data changed: drawn again when 复盘 is shown.
+function redrawCharts() { if (!state.journal) return; renderChart(); renderModel(); edges(); }
 let chartTimer = null;
-window.addEventListener("resize", () => { clearTimeout(chartTimer); chartTimer = setTimeout(() => { renderChart(); if (state.journal) renderModel(); }, 200); });
+window.addEventListener("resize", () => { clearTimeout(chartTimer); chartTimer = setTimeout(() => { if (state.tab === "journal") redrawCharts(); }, 200); });
 
 function renderMarkets() {
   const d = state.journal; if (!d) return;
@@ -1621,9 +1688,14 @@ let priceSeq = 0;
 async function openPrice(price) {
   const seq = ++priceSeq, box = $("jPriceDetail"); box.innerHTML = '<p class="muted small">读取中…</p>';
   opened.delete("jPriceRows");   // another price: its first rows, not the last one's whole list
-  const r = await api("/api/journal/price?" + shownQuery() + "&price=" + encodeURIComponent(price), {timeout: 60000});
+  let r;
+  try { r = await api("/api/journal/price?" + shownQuery() + "&price=" + encodeURIComponent(price), {timeout: 60000}); }
+  catch (e) {   // the network dropped, or the 60 s ran out: the box stayed on 读取中… with nothing said
+    if (seq === priceSeq) box.innerHTML = String(e.message) === "sign in" ? "" : '<p class="warn small">没读到（断网或超时），再点一次这个价格重试</p>';
+    return;
+  }
   if (seq !== priceSeq) return;   // another price (or another filter) was asked meanwhile
-  if (r.status !== 200) { box.innerHTML = ""; return toast((r.data && r.data.error) || "读不到", true); }
+  if (r.status !== 200 || !r.data || !Array.isArray(r.data.rows)) { box.innerHTML = ""; return toast((r.data && r.data.error) || `读不到（HTTP ${r.status}）`, true); }
   const d = r.data;
   box.innerHTML = `<h3 class="small">${d.price}¢ 成交的 ${d.count} 次（已结算的合计 ${signed(d.pnl)}，${d.losing} 次亏）<button type="button" class="link" id="jPriceClose">收起</button></h3><div class="scroll"><table id="jPriceRows"></table></div>` +
     (d.more ? `<p class="muted small">只列亏得最多的 ${d.rows.length} 次，另有 ${d.more} 次在导出的成交明细里</p>` : "");
@@ -1666,16 +1738,23 @@ function punctualLine(p) {
 // the cancel time is changed from the page only on the whole sample of what it would change: one market chosen (its
 // own), none (the global one); never from the weekend's or the weekdays' alone, nor for several markets at once
 const replayPart = (d) => state.jDay !== "all" || d.apply_to == null;
+// why not, and what to do, in the words of the filter rows: the weekend's or the weekdays' alone; several markets
+// chosen; or none chosen while a market has a cancel time of its own, which the global one does not reach (that
+// reader, already on 全部, was told 这是筛出来的一部分场次…回到「全部」再看)
+function replayWhy(d) {
+  if (state.jDay !== "all") return [state.jDay === "weekend" ? "只看了周末" : "只看了工作日", "先把「时段」改回「全部」"];
+  if ((d.coins || []).length > 1) return ["选了几个市场", "在「币种」只选一个市场"];
+  return ["有市场单独设了撤单时间，全局的改不到它", "在「币种」只选一个市场"];
+}
 function renderReplay(C) {
   const d = state.journal || {}, target = d.apply_to;
-  const part = replayPart(d);
+  const part = replayPart(d), why = replayWhy(d);
   const rec = part || C.split ? null : C.recommend;   // markets that want different times are changed one by one
   const whose = target ? `${d.apply_name} 的` : "";
   $("cAdvice").innerHTML = "<b>结论：" + esc(C.advice || "—") + "</b>" +
     (rec ? ` <button class="small" id="cApply">${esc(whose)}改成开场前 ${esc(String(rec))} 秒撤单</button>` : "") +
     (C.split ? '<br><span class="muted">各市场最好的撤单时间不一样（见下面「按市场分开回放」），不在这里一起改：在上面只选一个市场，再按它的按钮</span>' :
-      part && C.recommend ? '<br><span class="muted">' + (state.jDay !== "all" ? "只筛了周末/工作日" : "选了几个市场（或有市场单独设了撤单时间）") +
-      "，不在这里改撤单时间：只选一个市场，或回到「全部」再看</span>" : "") +
+      part && C.recommend ? `<br><span class="muted">${why[0]}，不在这里改撤单时间：${why[1]}再看</span>` : "") +
     ((C.losses || []).length ? `<br>亏在哪：${esc(C.losses.map((t) => `${t.bucket} ${t.pnl >= 0 ? "+" : ""}${t.pnl.toFixed(2)}（赢 ${(t.win_rate * 100).toFixed(0)}%，保本 ${(t.breakeven * 100).toFixed(0)}%）`).join("；"))}` : "") +
     (C.after_start || C.after_cancel ? `<br><span class="warn">⚠️ ${C.after_start} 笔开场后成交、${C.after_cancel} 笔撤单确认后成交：撤单或到期没及时生效</span>` : "") +
     punctualLine(C.punctual);
@@ -1722,7 +1801,7 @@ function renderSummary(d, scope) {
   $("jScope").textContent = scope;
   const items = d.summary || [];
   $("jSummary").innerHTML = items.map((x, i) => {
-    const note = x.key === "cancel" && x.tone === "warn" && replayPart(d) && !(d.cancel || {}).split ? "；这是筛出来的一部分场次，改之前只选一个市场或回到「全部」再看" : "";
+    const note = x.key === "cancel" && x.tone === "warn" && replayPart(d) && !(d.cancel || {}).split ? `；${replayWhy(d)[0]}，改之前${replayWhy(d)[1]}再看` : "";
     return `<button type="button" class="sline ${esc(x.tone)}" data-sum="${i}"><span class="st"><b>${esc(x.head)}</b>${x.text || note ? `<span>${esc(x.text + note)}</span>` : ""}</span><span class="go" aria-hidden="true">›</span></button>`;
   }).join("") || '<p class="muted">这段时间没有记录</p>';
   for (const el of document.querySelectorAll("[data-sum]")) el.onclick = () => jump(SUMMARY_AT[items[Number(el.dataset.sum)].key] || "g-result");
@@ -1763,10 +1842,12 @@ function renderJournal() {
     `<td>${x.quoted ?? ""}${x.upcoming ? `<span class="muted">+${x.upcoming}</span>` : ""}</td><td>${pct(x.fill_rate)}</td><td>${x.both}</td><td>${pct(x.both_rate)}</td><td>${x.avg_pnl == null ? "—" : signed(x.avg_pnl)}</td><td>${pct(x.roi)}</td></tr>`;
   const head = ["盈亏", "已结算（赢/输）", "成交额", "成交份数", "成交场次", "待结算（成本）", "报价场次", "成交率", "双边", "双边率", "单场均", "收益率"];
   const days = d.by_day.slice(0, 120);
-  const latest = d.by_day[0];
-  $("jDayHead").innerHTML = latest ? `<b>${esc(shortDay(latest.day, latest.weekday))}</b>：盈亏 <b>${signed(latest.pnl)}</b> · 已结算 ${settledText(latest)} · 成交额 ${money(latest.volume)}` +
+  // the newest day with a window that has started: with windows quoted a day ahead, the first row is tomorrow's, all
+  // zeros, and the line read 12-16：盈亏 +$0.00 while today's result sat in the second row
+  const latest = d.by_day.find((x) => x.quoted) || d.by_day[0];
+  $("jDayHead").innerHTML = latest ? `<b>${esc(shortDay(latest.day, latest.weekday, latest.cut))}</b>：盈亏 <b>${signed(latest.pnl)}</b> · 已结算 ${settledText(latest)} · 成交额 ${money(latest.volume)}` +
     (latest.open ? ` · 待结算 ${waitingText(latest)}` : "") : "还没有记录";
-  table("jDay", ["日期"].concat(head), days.map((x) => row(shortDay(x.day, x.weekday), x)));
+  table("jDay", ["日期"].concat(head), days.map((x) => row(shortDay(x.day, x.weekday, x.cut), x)));
   how("jDayNote", "成交额 = 买到的份数 × 买价（还没结算的也算）；盈亏、收益率、单场均盈亏只算已经结算的场次；成交率只算已经开场的场次（报价场次后面的 +N 是还没开场的）。" +
     (d.by_day.length > days.length ? `页面列最近 ${days.length} 天，共 ${d.by_day.length} 天，全部在「导出」的每日汇总 CSV。` : ""));
   table("jCoin", ["币种"].concat(head), d.by_coin.map((x) => row(x.coin, x)));
@@ -1839,7 +1920,7 @@ async function loadJournal(next, force) {
     state.jAt = Date.now(); state.jShown = query;
     state.jRange = want.range; store.set("jRange", want.range);
     if (want.range === "custom") { state.jFrom = want.from; state.jTo = want.to; store.set("jFrom", want.from); store.set("jTo", want.to); }
-    if (want.range === "since") { state.jFrom = want.from; store.set("jFrom", want.from); }
+    if (want.range === "since") { state.jSince = want.from; store.set("jSince", want.from); }
     state.jCoins = want.coins; store.set("jCoins", want.coins.join(","));
     state.jDay = want.day; store.set("jDay", want.day);
     state.mSort = want.sort; store.set("mSort", want.sort);

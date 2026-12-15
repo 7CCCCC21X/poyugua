@@ -81,7 +81,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         coins = {row[2] for row in read(data)["市场盈亏"][1:]}                              # the market sheet's coin column
         self.assertEqual(coins, {"ETH"})
         both = main.export(e, ["btc", "eth", "7"])
-        self.assertTrue(both.files[0][0].startswith("复盘_BTCETH_最近7天_"), both.files[0][0])
+        self.assertTrue(both.files[0][0].startswith("复盘_BTCETH_近7天_"), both.files[0][0])
         files = main.export(e, ["csv", "eth"]).files
         self.assertTrue(all("_ETH_" in name for name, _ in files), [n for n, _ in files])
         self.assertEqual(files[0][1].decode("utf-8").count("\n") - 1, 3)                   # 市场盈亏: ETH's three windows

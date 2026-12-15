@@ -228,18 +228,18 @@ def acquire_lock(ledger_path: str):
     return f
 
 
-REVIEW_USAGE = ("用法：/review（全部）、/review 今天、/review 昨天、/review 7（最近 7 天）、/review 11-20（那一天）、"
+REVIEW_USAGE = ("用法：/review（全部）、/review 今天、/review 昨天、/review 7（近 7 天：今天和之前 6 天）、/review 11-20（那一天）、"
                 "/review 11-18 11-20（这几天）、/review 更新（上次改参数或更新版本以来）、/review btc、/review btc eth 3、"
                 "/review btc:15m（BTC 15 分钟；btc:1h = 1 小时）；"
                 "加「周末」或「工作日」只看那几天：/review 周末、/review 30 周末、/review 更新 工作日")
-EXPORT_USAGE = ("用法：/export（点按钮选时间）、/export 今天、/export 昨天、/export 7（最近 7 天）、/export 11-20、/export 11-18 11-20、"
+EXPORT_USAGE = ("用法：/export（点按钮选时间）、/export 今天、/export 昨天、/export 7（近 7 天：今天和之前 6 天）、/export 11-20、/export 11-18 11-20、"
                 "/export eth（只导一个市场，已经不挂的也行）、/export btc:15m 7、"
                 "/export 更新（上次改参数或更新版本以来）、/export 全部、/export 30 周末、/export 工作日；/export csv 7 = 旧的 CSV 文件；"
                 "对账用：/export 账本 [时间] = 账本原始记录，/export 成交 [时间] = 交易所的成交记录")
-DAYS_USAGE = ("用法：/days（全部，列最近 31 天）、/days 7（最近 7 天）、/days 11-18 11-28、/days 更新（上次更新起）、/days btc、"
+DAYS_USAGE = ("用法：/days（全部，列最近 31 天）、/days 7（近 7 天：今天和之前 6 天）、/days 11-18 11-28、/days 更新（上次更新起）、/days btc、"
               "/days btc:15m 30、/days 周末")
 DAYS_LISTED = 31   # /days lists this many days (the latest first); the total is over all of the time named
-DEPOSITS_USAGE = "用法：/deposits（全部）、/deposits 今天、/deposits 昨天、/deposits 7（最近 7 天）、/deposits 11-29、/deposits 11-25 11-29"
+DEPOSITS_USAGE = "用法：/deposits（全部）、/deposits 今天、/deposits 昨天、/deposits 7（近 7 天：今天和之前 6 天）、/deposits 11-29、/deposits 11-25 11-29"
 TRANSFERS_SHOWN = 20   # /deposits lists the latest this many one by one (its totals are over all of them)
 TRANSFERS_NOTE = ("数据来自 Polymarket 官方的账户动态，按钱包地址查。每笔下面一行是链上交易哈希，可以在 polygonscan.com 搜。"
                   "从别的链或交易所转来的，到账后才会出现在这里；领取赢的钱（Claim）不算充值，不在这里。")
@@ -316,7 +316,7 @@ def days(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
     lo, hi = span or (float("-inf"), float("inf"))
     with journal.quiet_gc():
         j = journal.journal((q for q in read(lo, hi) if not coins or q["coin"] in coins), now, engine.current_cancel(sorted(coins)),
-                            market_limit=0, day_type=day_type, cancel_times=engine.cancel_times())
+                            span, market_limit=0, day_type=day_type, cancel_times=engine.cancel_times())
     scope = "、".join(x for x in (" ".join(mk.name_of(c) for c in sorted(coins)), label, DAY_NAMES.get(day_type, "")) if x) or "全部"
     shown = [d for d in j["by_day"] if d["quoted"] or d["upcoming"] or d["filled"]]
     if not shown:
@@ -331,7 +331,7 @@ def days(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
              f"合计：{usd(t['pnl'])} · {settled(t)} · 成交 ${t['volume']:,.2f}"
              + (f" · 待结算 {t['open']} 场（${t['open_cost']:,.2f}）" if t["open"] else ""), ""]
     for d in shown[:DAYS_LISTED]:
-        lines.append(f"{d['day'][5:]} {d['weekday']}  {usd(d['pnl'])}  {settled(d)}  成交 ${d['volume']:,.2f}"
+        lines.append(f"{d['day'][5:]} {d['weekday']}{journal.cut_text(d)}  {usd(d['pnl'])}  {settled(d)}  成交 ${d['volume']:,.2f}"
                      + (f"  待结算 {d['open']}" if d["open"] else ""))
     if len(shown) > DAYS_LISTED:
         lines.append(f"（列了最近 {DAYS_LISTED} 天，共 {len(shown)} 天；更早的加时间看，如 /days 11-01 11-15，或者网页「复盘」的每日汇总）")
@@ -358,9 +358,10 @@ def review(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
     scope = "、".join(x for x in (" ".join(mk.name_of(c) for c in sorted(coins)), label, DAY_NAMES.get(day_type, "")) if x)
     with journal.quiet_gc():
         current = engine.current_cancel(sorted(coins))   # the markets' own cancel time (None: they differ)
-        j = journal.journal((q for q in read(lo, hi) if not coins or q["coin"] in coins), now, current, market_limit=0,
+        j = journal.journal((q for q in read(lo, hi) if not coins or q["coin"] in coins), now, current, span, market_limit=0,
                             day_type=day_type, cancel_times=engine.cancel_times())
-    text = journal.review_text([], now, current, scope, float(engine.s.max_daily_loss_usd), j)
+    whole_today = not coins and day_type == "all" and lo <= journal.day_start(now) and now < hi   # the account's day, all of it
+    text = journal.review_text([], now, current, scope, float(engine.s.max_daily_loss_usd), j, account_today=whole_today)
     rec = j["cancel"]["recommend"]   # the same recommendation as the page's (none on a tie, a thin sample, a cent)
     key = scope_key(raw_args)
     rows = range_buttons("rev_", engine, (key, scope or "全部") if key else ("all", "全部"))   # another time a tap away;
@@ -418,7 +419,7 @@ def export(engine: Engine, args: list[str], read: Any = None) -> Reply:
                      "Excel 文件马上发过来，第一张「总览」写着每张表看什么。", files=[(name, data)])
     stamp = time.strftime("%Y%m%d-%H%M", time.gmtime(now + 8 * 3600))
     with journal.quiet_gc():
-        review = journal.journal(read(lo, hi), now, engine.current_cancel(sorted(coins)), day_type=day_type,
+        review = journal.journal(read(lo, hi), now, engine.current_cancel(sorted(coins)), span, day_type=day_type,
                                  cancel_times=engine.cancel_times())
         tag = f"{names}_{stamp}" if names else stamp
         files = [(f"市场盈亏_{tag}.csv", journal.markets_csv(review)), (f"每日汇总_{tag}.csv", journal.daily_csv(review)),

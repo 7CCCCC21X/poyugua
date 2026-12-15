@@ -4194,6 +4194,9 @@ class Engine:
 
         def f(value: Any) -> float:
             return float(dnum(value))
+
+        def cents(value: Any) -> float:   # exactly: the float 0.29 times 100 is 28.999999999999996, and the page printed that
+            return float(dnum(value) * 100)
         front = self.frontier(now)
         listed_until = max((l.start for l in self.listings.values()), default=0)
         coming = self.next_listing(front)
@@ -4203,7 +4206,7 @@ class Engine:
             key=lambda q: (q["start"], q["coin"], q["level"])))
         upcoming = [{
             "coin": mk.name_of(q["coin"]), "start": q["start"], "when": mk.hm(q["start"]), "in": mk.span(q["start"] - now),
-            "level": int(q["level"]), "price": f(q["price"]) * 100, "shares": f(q["shares"]), "phase": q["phase"],
+            "level": int(q["level"]), "price": cents(q["price"]), "shares": f(q["shares"]), "phase": q["phase"],
             "up": q["orders"]["up"]["state"], "down": q["orders"]["down"]["state"],
             "up_filled": f(q["orders"]["up"].get("filled")), "down_filled": f(q["orders"]["down"].get("filled")),
         } for q in active[:40]]
@@ -4213,7 +4216,7 @@ class Engine:
             key=lambda q: q["start"]))
         fills = [{
             "coin": mk.name_of(q["coin"]), "start": q["start"], "when": mk.hm(q["start"]), "level": int(q["level"]),
-            "price": f(q["price"]) * 100, "up": f(q["orders"]["up"].get("filled")), "down": f(q["orders"]["down"].get("filled")),
+            "price": cents(q["price"]), "up": f(q["orders"]["up"].get("filled")), "down": f(q["orders"]["down"].get("filled")),
             "phase": q["phase"], "result": mk.RESULT_CN.get(str(q.get("result") or ""), ""), "pnl": q.get("pnl"),
             "redeem": q.get("redeem") or "", "redeem_error": q.get("redeem_error") or "",
         } for q in filled[:30]]
@@ -4255,7 +4258,7 @@ class Engine:
             "queue": self.queue.qsize(), "waiting": len(self.timers), "placing": len(self.placing),
             "id_is_hash": self.id_is_hash, "tier": getattr(self.x, "tier", "") or "", "lead_h": round(self.lead / 3600, 2),
             "upcoming": upcoming, "fills": fills, "pending": self.pending(),
-            "unmanaged_rows": [{"id": r.id[:10] + "…", "price": float(r.price) * 100, "size": float(r.size), "matched": float(r.matched)}
+            "unmanaged_rows": [{"id": r.id[:10] + "…", "price": cents(r.price), "size": float(r.size), "matched": float(r.matched)}
                                for r in self.unmanaged[:10]],
             "errors": [{"when": mk.hms(ts), "text": text[:300]} for ts, text in list(self.errors)[-10:]][::-1],
         }

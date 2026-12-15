@@ -120,11 +120,14 @@ class Console:
         return None if own else ""
 
     async def orders(self, tab: str, coin: str, limit: int = 300) -> dict[str, Any]:
-        """The order list: the open tab from the working set; the others with the archive, read in a thread."""
+        """The order list: the open tab from the working set; the others with the archive, read in a thread. The open
+        tab's answer counts the open records only: its other counts were the working set's (about two days) where the
+        other tabs count the whole ledger, so a chip read 有成交 1300 and, once tapped, 有成交 10160."""
         now, limit = self.engine.now(), max(1, min(limit, 2000))
         markets = self.known_markets()
         if tab not in ("all", "filled", "closed"):
-            return {**journal.orders(list(self.engine.ledger.rows.values()), tab, coin.lower().strip(), now, limit=limit), "markets": markets}
+            out = journal.orders(list(self.engine.ledger.rows.values()), tab, coin.lower().strip(), now, limit=limit)
+            return {**out, "counts": {"open": out["counts"]["open"]}, "markets": markets}
         read = self.engine.review_reader()
 
         def work() -> dict[str, Any]:

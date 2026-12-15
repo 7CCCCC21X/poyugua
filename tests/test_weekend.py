@@ -173,7 +173,7 @@ class ConsoleAndTelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("（周末）", (await handle("/rev_weekend", [])).text.splitlines()[0])
         self.assertIn("（工作日）", (await handle("/rev_weekday", [])).text.splitlines()[0])
         book = main.export(e, ["30", "周末"])
-        self.assertTrue(book.files[0][0].startswith("复盘_最近30天_周末_"))
+        self.assertTrue(book.files[0][0].startswith("复盘_近30天_周末_"))
         self.assertTrue(main.export(e, ["周末"]).files[0][0].startswith("复盘_周末_"))
         csv = main.export(e, ["csv", "工作日"])
         self.assertIn("导出工作日的记录：4 条报价，3 场有成交", csv.text)
