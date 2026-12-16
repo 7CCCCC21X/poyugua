@@ -1107,14 +1107,17 @@ class LiveExchange:
             items = []   # the bounds refused: everything, bounded here
             async for page in self.client.list_account_trades():
                 items.extend(page.items)
-        rows = []
-        for t in items:
-            at = getattr(t, "matched_at", None)
-            ts = at.timestamp() if hasattr(at, "timestamp") else None
-            if ts is not None and ((after is not None and ts < after) or (before is not None and ts >= before)):
-                continue
-            rows.append((ts or 0.0, _plain(t)))
-        return [r for _, r in sorted(rows, key=lambda r: r[0])]
+
+        def plain() -> list[dict]:   # in a thread (audit f5e3843: 100 000 trades took 2.4 s of the event loop)
+            rows = []
+            for t in items:
+                at = getattr(t, "matched_at", None)
+                ts = at.timestamp() if hasattr(at, "timestamp") else None
+                if ts is not None and ((after is not None and ts < after) or (before is not None and ts >= before)):
+                    continue
+                rows.append((ts or 0.0, _plain(t)))
+            return [r for _, r in sorted(rows, key=lambda r: r[0])]
+        return await asyncio.to_thread(plain)
 
     async def account_transfers(self, after: float | None = None, before: float | None = None) -> list[dict]:
         """The account's deposits and withdrawals as Polymarket's activity lists them (the data API's DEPOSIT and

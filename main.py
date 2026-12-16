@@ -528,7 +528,10 @@ async def export_trades(engine: Engine, args: list[str]) -> Reply:
         rows = await engine.x.account_trades(after, before)
     except Exception as error:
         return Reply(f"读交易所的成交记录失败：{clip(error, 200)}，稍后再试")
-    parts, n, cut = xls.jsonl_gz(rows)
+    # the file made in a thread, as the other exports are (audit f5e3843: on the event loop, 50 000 trades held it 5 s,
+    # and every cancel due meanwhile)
+    async with engine.heavy:
+        parts, n, cut = await asyncio.to_thread(xls.jsonl_gz, rows)
     files = xls.named(parts, xls.file_name(label or "全部", now, "交易所成交", "jsonl.gz"))
     statuses = collections.Counter(str(r.get("status") or "?") for r in rows)
     return Reply(f"📤 {label or '全部'}的交易所成交记录：{n} 笔" + (f"（{'、'.join(f'{k} {v}' for k, v in statuses.most_common())}）" if rows else "")
@@ -587,7 +590,7 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
         if cmd in ("/deposits", "/deposit", "/exp_transfers"):   # the account's deposits and withdrawals
             return await deposits(engine, args if cmd != "/exp_transfers" else [])
         if (cmd == "/export" and args and args[0].strip().lower() in TRADE_WORDS) or cmd == "/exp_trades":
-            return await export_trades(engine, args[1:] if cmd == "/export" else [])   # the exchange, on the event loop
+            return await export_trades(engine, args[1:] if cmd == "/export" else [])   # the exchange read on the event loop
         if cmd == "/export":
             if not args:
                 return export(engine, args)   # the time buttons

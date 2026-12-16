@@ -98,6 +98,11 @@ TRACEBACK_EVERY_S = 60              # a request's unexpected error logged with i
 ALERT_SOURCES = 100                 # sources named in the wrong keys' notice (the rest counted)
 FRAME_ANCESTORS = "frame-ancestors 'self' https://*.telegram.org"   # framed only by itself and Telegram's web client
 WRITE_S = 15                        # an answer written within this: a client that stops reading is dropped, not waited for
+SKIP_S = 0.01                       # a refusal reads what came with its head this long at most, then answers (audit
+                                    # f5e3843: 0.1 s, and requests whose announced body never came held their connections
+                                    # that long: 1 500 a second, no key needed, held all CONNECTIONS_MAX and the
+                                    # operator's 🛑 was answered 503 one time in two; a body sent with its head is there
+                                    # at once)
 CLOSE_S = 3                         # the console's close waits this long for connections still open, then goes on (a
                                     # stuck one held a restart for good)
 REASONS = {200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
@@ -199,7 +204,10 @@ def telegram_user(init_data: str, bot_token: str, now: float | None = None) -> d
         user = json.loads(fields.get("user", "{}"))
     except (ValueError, TypeError, RecursionError):
         return None
-    if not isinstance(user, dict) or (now or time.time()) - auth_date > INIT_DATA_MAX_AGE_S:
+    now = now or time.time()
+    # a date ahead of this clock by more than a session's leeway (session_ok's) is not taken either: it would stay good
+    # for 7 days past that date (audit f5e3843)
+    if not isinstance(user, dict) or not now - INIT_DATA_MAX_AGE_S <= auth_date <= now + 300:
         return None
     return user
 
@@ -910,18 +918,26 @@ class WebServer:
 
     @staticmethod
     def cross_site(headers: dict[str, str]) -> str:
-        """Why a write signed in by its cookie is not taken: one the browser says came from another site, or whose
+        """Why a request signed in by its cookie is not taken: one the browser says came from another site, or whose
         Origin is not this console's (audit 12-08: a write's guard was "application/json" anywhere in Content-Type,
         which a form on another site of the same domain can send without asking; the cookie's SameSite=Lax alone was
-        left). A request without these (no browser) is not one a cookie came with unasked."""
+        left). A browser that sends neither (Safari before 16.4, older WebViews): its Referer, when it sends one, is
+        this console's; one that sends none and asks for a page (text/html: the browser opening the address, as a link
+        or a redirect from another site has it do, the Lax cookie with it) is refused too. The console's own page never
+        opens /api/ (its files are fetched), and asks for no HTML (audit f5e3843: such a browser sent to
+        /api/journal.xlsx from another site was taken, a workbook worked out at each). A request without any of these
+        (no browser) is not one a cookie came with unasked."""
         site = headers.get("sec-fetch-site", "").strip().lower()
         if site:
             return "" if site in ("same-origin", "none") else "cross-site request"
-        origin = headers.get("origin", "").strip()
-        if not origin:
-            return ""
         own = {h.strip().lower() for h in (headers.get("host", "") + "," + headers.get("x-forwarded-host", "")).split(",") if h.strip()}
-        return "" if urllib.parse.urlsplit(origin).netloc.lower() in own else "cross-origin request"
+        origin = headers.get("origin", "").strip()
+        if origin:
+            return "" if urllib.parse.urlsplit(origin).netloc.lower() in own else "cross-origin request"
+        referer = headers.get("referer", "").strip()
+        if referer:
+            return "" if urllib.parse.urlsplit(referer).netloc.lower() in own else "cross-site request"
+        return "cross-site request" if "text/html" in headers.get("accept", "").lower() else ""
 
     @staticmethod
     def _json(status: int, data: Any, extra: list[tuple[str, str]] | None = None) -> tuple[int, str, bytes, list[tuple[str, str]]]:
@@ -950,6 +966,9 @@ class WebServer:
         if path == "/api/login":
             if method != "POST":
                 return (405, "text/plain", b"", []), ""
+            if not self.web_key:   # no WEB_KEY set: nothing to sign in with, nor to guess, and nothing told the operator
+                # (audit f5e3843: each try was counted and told as a wrong WEB_KEY, "换一个 WEB_KEY", with none set)
+                return self._json(401, {"error": "sign in", "web_key": False}), ""
             # another site's page cannot have its visitors' browsers guess the key (audit 12-09: a "simple" POST, no
             # preflight, any Content-Type, timed by its answer): another site refused, and JSON only (a cross-site
             # fetch of JSON needs a preflight, never granted)
@@ -963,10 +982,12 @@ class WebServer:
         if not path.startswith("/api/"):
             return (404, "text/plain", b"not found", []), ""
         bearer = headers.get("authorization", "")
+        if bearer.startswith("Bearer ") and not self.web_key:   # no WEB_KEY: no key to guess, none told as a wrong one
+            return self._json(401, {"error": "sign in", "web_key": False}), ""   # (audit f5e3843, as the login)
         if bearer.startswith("Bearer "):  # the key in a header: held to the login's limits (audit 11-27: it was not,
             if why := self.lock_why(source, now):   # so it could be guessed at full speed)
                 return self.shut_out(why), ""
-            if not (self.web_key and same(bearer[7:].strip(), self.web_key)):
+            if not same(bearer[7:].strip(), self.web_key):
                 self.failed(source, now, device_of(headers.get("user-agent", "")))
                 return self._json(401, {"error": "sign in", "web_key": bool(self.web_key)}), ""
         user = self.telegram(headers, now)   # read once: the sign-in, and the notice of an account that is no admin
@@ -1089,10 +1110,10 @@ class WebServer:
 
     @staticmethod
     async def _skip_input(reader: asyncio.StreamReader) -> None:
-        """What came already is read off the line, a tenth of a second at most, before a refusal: a socket closed on
-        unread bytes resets, and the client would see that instead of the answer."""
+        """What came already is read off the line, SKIP_S at most, before a refusal: a socket closed on unread bytes
+        resets, and the client would see that instead of the answer."""
         try:
-            await asyncio.wait_for(reader.read(MAX_BODY), 0.1)
+            await asyncio.wait_for(reader.read(MAX_BODY), SKIP_S)
         except (asyncio.TimeoutError, ConnectionError, ValueError):
             pass
 
@@ -1918,7 +1939,16 @@ async function saveSetting(name, value) {
     if (!(await ask(q))) return false;
     return change({name, value, confirm_live: true});
   }
-  return change({name, value});
+  return change({name, value}, loosened(name, value));
+}
+// A risk limit loosened (to 0, no limit, or higher) is asked first; one tightened goes at once (audit f5e3843: the
+// 0（不限） chip is the first of its row, and a tap brushed on a phone took the limit off at once)
+const LIMITS = ["PREOPEN_MAX_OPEN_USD", "PREOPEN_MAX_EXPOSURE_USD", "PREOPEN_MAX_DAILY_LOSS_USD"];
+function loosened(name, value) {
+  const it = LIMITS.includes(name) && settingsData && settingsData.items.find((x) => x.name === name);
+  const now = it ? Number(it.value) : 0, next = String(value).trim() === "" ? 0 : Number(value);   // empty: the default, 0
+  if (!it || !(now > 0) || !isFinite(next) || (next !== 0 && next <= now)) return "";
+  return `把「${it.label}」从 ${optionLabel(it.form, it.value)} 改成 ${optionLabel(it.form, String(value).trim() || "0")}？风控放宽，保存后立即生效。`;
 }
 // The page's settings writes go one at a time, in the order asked: a second one waits for the first's answer.
 let writes = Promise.resolve();

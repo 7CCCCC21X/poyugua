@@ -25,6 +25,9 @@ from .engine import STARTING
 
 LOG = logging.getLogger(__name__)
 REVIEW_CACHE_S = 60       # one review (one filter) is worked out at most this often: the page refreshes it every minute
+ORDERS_CACHE_S = 15       # the order list's 全部 / 有成交 / 已撤无成交 (the whole ledger), one tab and coin: worked out at
+                          # most this often. The page asks every 10 s and gives up at 15: two pages share one answer, and
+                          # a page that gave up finds it on its next ask (Console.orders)
 CHANGES_CACHE_S = 120     # the settings changes' before-and-after (the same for every time filter): worked out this often
 CARDS_CACHE_S = 600       # the cards' days before today: worked out again after this, a new day or a grown archive
 MARKETS_CACHE_S = 600     # the markets with records (for the filters): asked of the ledger this often
@@ -130,13 +133,14 @@ class Console:
         if tab not in ("all", "filled", "closed"):
             out = journal.orders(list(self.engine.ledger.rows.values()), tab, coin.lower().strip(), now, limit=limit)
             return {**out, "counts": {"open": out["counts"]["open"]}, "markets": markets}
-        read = self.engine.review_reader()
-
-        def work() -> dict[str, Any]:
-            with journal.quiet_gc():
-                return {**journal.orders(read(), tab, coin.lower().strip(), now, limit), "markets": markets}
-        async with self.engine.heavy:
-            return await asyncio.to_thread(work)
+        # worked out as a review is (computed): the same tab asked meanwhile waits for it, the working records are copied
+        # once for all of them, the answer kept ORDERS_CACHE_S (audit f5e3843: each ask copied them on the event loop and
+        # waited its turn at Engine.heavy holding the copy, ~45 MB at 22 000 records; two pages on a 120-day ledger asked
+        # faster than the answers were made, none came before the page gave up, and the connections held grew toward
+        # CONNECTIONS_MAX, where the operator's 🛑 is answered 503)
+        coin = coin.lower().strip()
+        return await self.computed(("orders", tab, coin, limit),
+                                   lambda read: {**journal.orders(read(), tab, coin, now, limit), "markets": markets}, age=ORDERS_CACHE_S)
 
     def span(self, query: dict[str, str] | None) -> tuple[tuple[float, float] | None, dict[str, Any]]:
         """The review's time filter from the page: range=today|yesterday|7d|30d|all, custom with from/to, update (since
@@ -200,14 +204,15 @@ class Console:
         self._writes_done += 1
         self._reviews.clear()
 
-    async def computed(self, key: tuple, work: Callable[[Callable[..., Any]], Any], read: Any = None, keep: bool = True) -> Any:
+    async def computed(self, key: tuple, work: Callable[[Callable[..., Any]], Any], read: Any = None, keep: bool = True,
+                       age: float = REVIEW_CACHE_S) -> Any:
         """`work(read)` in a thread on the engine's reader (made here, on the event loop: the working records copied),
-        the collector quiet meanwhile; its result kept REVIEW_CACHE_S for the same key (`keep`: a file is not kept,
+        the collector quiet meanwhile; its result kept `age` seconds for the same key (`keep`: a file is not kept,
         megabytes each). The same asked while it is worked out waits for it (audit 96203d7: a page and a button asked
         side by side worked out two). One begun before a settings write is not kept after it (forget). The trading
         loops never wait for a review, nor does the process hold the archive in memory."""
         hit = self._reviews.get(key)
-        if hit and time.monotonic() - hit[0] < REVIEW_CACHE_S:
+        if hit and time.monotonic() - hit[0] < age:
             return hit[1]
         flight = (key, self._writes_done)
         task = self._flights.get(flight)

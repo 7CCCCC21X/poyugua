@@ -111,6 +111,7 @@ class Telegram:
         self.web_url = web_url
         self.http = http or httpx.AsyncClient(timeout=40)
         self.outbox: asyncio.Queue[tuple[str, dict | None, tuple[str, bytes] | None]] = asyncio.Queue(maxsize=500)
+        self.files_out = 0   # files in the outbox or being sent: an urgent command's answer does not wait behind them
         self.offset = 0
         self.keyboard_sent = False
         self.tapping: set[tuple[Any, str]] = set()   # (message, button) taps being handled: the same tap again waits
@@ -139,6 +140,7 @@ class Telegram:
         False where the queue is full and the file was dropped (the page's 发到 Telegram says so)."""
         try:
             self.outbox.put_nowait((redact(caption)[:1000], None, (name, data)))
+            self.files_out += 1
             return True
         except asyncio.QueueFull:
             LOG.warning("Telegram 发件队列满，丢弃文件 %s", name)
@@ -216,7 +218,21 @@ class Telegram:
             if not sent:   # said where it can be read (audit 96203d7: one dropped after the flood waits went unsaid)
                 LOG.warning("Telegram 没发出去，丢弃%s：%s", f"文件 {document[0]}" if document is not None else "消息",
                             clip(text, 80))
+            if document is not None:
+                self.files_out = max(0, self.files_out - 1)
             await asyncio.sleep(1.0)
+
+    async def send_now(self, text: str, markup: dict) -> None:
+        """A message sent at once, not through the outbox: an urgent command's answer while a file is in the outbox or
+        being sent (audit f5e3843: an export's upload, up to 120 s a try and three tries, held ⏸'s 确认 question back
+        that long, and the pause with it). Queued as any when Telegram refuses it here (its flood control: the
+        sender waits it out)."""
+        try:
+            await self._post("sendMessage", chat_id=self.chat(), text=redact(text)[:MAX_LEN], disable_web_page_preview=True,
+                             reply_markup=markup)
+        except Exception as error:
+            LOG.warning("Telegram 发送失败，改为排队发：%s", self.scrub(error))
+            self.send(text, markup=markup)
 
     def allowed(self, chat: dict | None, user: dict | None) -> bool:
         """The admin chat, and in it an admin: a group's other members (and anyone elsewhere) are ignored."""
@@ -245,7 +261,9 @@ class Telegram:
             reply = f"命令出错：{error}"
         if isinstance(reply, str):
             reply = Reply(reply)
-        if reply and reply.text:
+        if reply and reply.text and self.files_out and self.urgent({"message": msg}):
+            await self.send_now(reply.text, reply.markup or self.keyboard())   # not behind a file (audit f5e3843)
+        elif reply and reply.text:
             self.send(reply.text, markup=reply.markup or self.keyboard())
         for name, data in (reply.files if reply else []):
             self.send_file(name, data)
