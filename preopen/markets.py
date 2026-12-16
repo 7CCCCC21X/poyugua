@@ -18,17 +18,20 @@ from dataclasses import dataclass
 from decimal import Decimal as D, InvalidOperation
 from typing import Any
 
-from .config import Settings
+from .config import ASSETS, Settings, bare_kind
 
 PERIOD_S = 300   # the 5-minute markets' length (a market's own: period_of)
 # The lengths of the Up/Down markets quoted, each a market of its own per coin (the same rules: listed ~24 h ahead, makers
 # free, 1¢ ticks, 5 shares at least). A market's key: the coin alone for 5 minutes ("btc", as every ledger and setting
-# always had it), coin:length for the others ("btc:15m", "btc:1h").
+# always had it), coin:length for the others ("btc:15m", "btc:1h"); the same for the other families (config.ASSETS:
+# "zec", "xau:15m", "nvda:1h").
 KINDS: dict[str, int] = {"5m": 300, "15m": 900, "1h": 3600}
 KIND_CN = {"5m": "5分钟", "15m": "15分钟", "1h": "1小时"}
 SLUG_RE = re.compile(r"^(.+)-updown-(5m|15m|1h)-(\d+)$")
 BEIJING = dt.timezone(dt.timedelta(hours=8))
-NAMES = {"btc": "BTC", "eth": "ETH", "sol": "SOL", "xrp": "XRP", "doge": "DOGE", "hype": "HYPE", "bnb": "BNB"}
+NAMES = {coin: asset.name for coin, asset in ASSETS.items()}   # BTC ... ZEC, 黄金, 美国500, NVDA
+# a family as the operator may write it by its name here (黄金, 黄金15分, 美国500 1小时 -> xau, xau:15m, usa500:1h)
+ALIASES = sorted(((a.name.lower(), coin) for coin, a in ASSETS.items() if a.name.lower() != coin), key=lambda x: -len(x[0]))
 SIDES = ("up", "down")
 SIDES_CN = {"up": "涨", "down": "跌"}
 SPLIT = "split"           # a market resolved 50/50 (cancelled: no result to be had): each share of either side pays 50¢
@@ -65,12 +68,17 @@ def period_of(key: str) -> int:
 
 def parse_market(word: str) -> str | None:
     """A market as the operator writes it: btc, btc:15m, btc15m, btc-15m, btc 15分, btc:1h, btc1小时 ... -> its key."""
-    w = str(word).strip().lower().replace("：", ":").replace("分钟", "m").replace("分", "m").replace("小时", "h").replace("时", "h")
+    w = str(word).strip().lower().replace("：", ":")
+    for name, coin in ALIASES:
+        if w.startswith(name):
+            w = coin + w[len(name):]
+            break
+    w = w.replace("分钟", "m").replace("分", "m").replace("小时", "h").replace("时", "h")
     w = w.replace("60m", "1h").replace(" ", "")
     m = re.fullmatch(r"([a-z0-9]+?)[:\-_]?(5m|15m|1h)?", w)
     if not m:
         return None
-    return market_key(m.group(1), m.group(2) or "5m")
+    return market_key(m.group(1), m.group(2) or bare_kind(m.group(1)))
 
 
 def slug_of(key: str, start: int) -> str:
@@ -87,6 +95,13 @@ def parse_slug(slug: str) -> tuple[str, int] | None:
     if start % period_of(key):
         return None
     return key, start
+
+
+def has_hours(key: str) -> bool:
+    """Whether a market's family trades within trading hours (a commodity, an index, a stock: config.ASSETS), its
+    windows listed only while its market is open."""
+    asset = ASSETS.get(coin_of(key))
+    return bool(asset and asset.hours)
 
 
 def name_of(key: str) -> str:

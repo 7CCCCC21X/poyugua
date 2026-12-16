@@ -106,7 +106,7 @@ class Console:
         """Every market the page offers (each coin's 5-minute, 15-minute and hourly market, and any other quoted): on or
         not, its own values (PREOPEN_MARKET_SETTINGS) and the values it trades by."""
         s = self.engine.s
-        keys = [k for k, _ in config.CONTROL_FORMS["PREOPEN_MARKETS"]["options"]]
+        keys = [o[0] for o in config.CONTROL_FORMS["PREOPEN_MARKETS"]["options"]]
         keys += [k for k in [*s.coins, *s.market_settings] if k not in keys]
         out = []
         for key in keys:
@@ -165,12 +165,12 @@ class Console:
             self._markets = (now, self.engine.ledger.markets_seen())
         quoted = list(self.engine.s.coins)
         rest = sorted((k for k in self._markets[1] if k not in quoted),
-                      key=lambda k: (list(mk.KINDS).index(mk.kind_of(k)), config.COINS.index(mk.coin_of(k)) if mk.coin_of(k) in config.COINS else 99, k))
+                      key=lambda k: (config.KNOWN_MARKETS.index(k) if k in config.KNOWN_MARKETS else len(config.KNOWN_MARKETS), k))
         return [{"key": k, "name": mk.name_of(k), "on": k in quoted} for k in quoted + rest]
 
     def coins(self, query: dict[str, str] | None) -> list[str]:
-        """The coin filter: coins=btc,eth (none or unknown ones: every coin). The seven, and any other coin traded."""
-        known = set(config.COINS) | set(self.engine.s.coins) | {m["key"] for m in self.known_markets()}
+        """The coin filter: coins=btc,eth (none or unknown ones: every coin). Every known market, and any other traded."""
+        known = set(config.KNOWN_MARKETS) | set(self.engine.s.coins) | {m["key"] for m in self.known_markets()}
         words = str((query or {}).get("coins") or "").lower().replace("，", ",").split(",")
         return sorted({k for k in (mk.parse_market(w) for w in words if w.strip()) if k and (k in known or mk.coin_of(k) in config.COINS)})
 

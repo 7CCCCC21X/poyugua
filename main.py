@@ -295,7 +295,7 @@ def market_words(engine: Engine, words: list[str]) -> tuple[set[str], list[str]]
     coins, bad = set(), []
     for a in words:
         key = mk.parse_market(a) or ""
-        if key and (key in engine.s.coins or mk.coin_of(key) in config.COINS):
+        if key and (key in engine.s.coins or config.known_market(key) or mk.coin_of(key) in config.COINS):
             coins.add(key)
         else:
             bad.append(a)

@@ -74,9 +74,11 @@ async def probe(settings: Settings, pub: PublicApi, hours: float = 1.0, now: flo
                 else:
                     ok += 1
         missing = [t for t in p.near if mk.slug_of(key, t) not in found]
+        hours = mk.has_hours(key)   # a commodity, an index, a stock: no window while its market is shut
         head = f"{mk.name_of(key)}：接下来 {len(p.near)} 场里 {ok} 场可挂" + (f"，{problems} 场不挂" if problems else "") \
-            + (f"，{len(missing)} 场没发布" if missing else "")
-        head += f"；已发布到 {mk.hm(latest)}" if latest else "；一场都没找到（链接对不上？）"
+            + (f"，{len(missing)} 场在休市时段（交易所不开）" if missing and hours else f"，{len(missing)} 场没发布" if missing else "")
+        head += (f"；已发布到 {mk.hm(latest)}" if latest else
+                 "；接下来几小时和一天后这几场都在休市时段，没有场次" if hours else "；一场都没找到（链接对不上？）")
         lines.append(head)
         lines += [f"    {n}" for n in notes[:3]]
     for kind in (k for k in mk.KINDS if k in leads):

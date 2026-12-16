@@ -51,6 +51,11 @@ from .ledger import (ENDED, MAY_REST, NEVER_PLACED, Ledger, balance_basis_note, 
 LOG = logging.getLogger(__name__)
 
 FULL_SCAN_S = 60          # a full pass over the range's unlisted windows this often (between them: each coin's next one)
+SHUT_AFTER_S = 900        # a window of a market with trading hours still not listed this long after its listing was
+                          # due: its market is shut then (Polymarket lists no window for the hours it is closed)...
+SHUT_SCAN_S = 600         # ...and such windows are looked for this often only (12-16: a US stock's 15-minute market has
+                          # 25 windows a weekday of the 96 on a day's grid; asked every minute, 71 a market for nothing)
+DAY_S = 86400
 SKIP_RETRY_S = 60         # a listed window that is no candidate is read again this often
 FAST_BEFORE_S = 15        # poll fast from this long before a listing's expected moment...
 FAST_AFTER_S = 180        # ...to this long after (a listing can come minutes late: 11-13 02:52)
@@ -344,6 +349,7 @@ class Engine:
         self.push_spent: set[str] = set()     # ...and a request that went after it was refused as not ready: used up
         self.firm_until: dict[str, float] = {}   # slug -> the end of a firm wait it is parked for (Hold.firm)
         self.push_lags: collections.deque = collections.deque(maxlen=50)   # the announcement - the opening seen
+        self.lookups: set[asyncio.Task] = set()   # announced windows of ours not found yet, being read (read_announced)
         self.snapshot: dict[str, Row] = {}
         self.snapshot_at = 0.0
         self.snapshot_took = 0.0
@@ -352,6 +358,7 @@ class Engine:
         self.balance: D | None = None
         self.balance_at = 0.0
         self.full_scan_at = 0.0
+        self.shut_scan_at = 0.0   # the last full pass that also asked the windows of shut hours (SHUT_SCAN_S)
         self.sweep_at = 0.0
         self.swept: dict[str, float] = {}
         self.lead = float(settings.publish_lead_s)   # the coins' leads' median: for the reports, and a coin never seen
@@ -1423,15 +1430,28 @@ class Engine:
         return out
 
     def frontier(self, now: float) -> dict[str, int]:
-        """Each market's soonest window in range that is not listed yet (what Polymarket lists next)."""
+        """Each market's soonest window in range that is not listed yet (what Polymarket lists next). A market with
+        trading hours (a commodity, an index, a stock) is watched for a window only where it had one the day before at
+        the same time: those come as the coins' do, found within a second; its shut hours cost no request and no fast
+        poll (they held its watch on a window never listed). The first windows after a weekend or a holiday are found
+        on Polymarket's announcement (on_new_market) or by the full pass."""
         out = {}
         for key in self.s.coins:
+            hours = mk.has_hours(key)
             for t in mk.window_starts(now, self.ms(key), key):
                 slug = mk.slug_of(key, t)
-                if slug not in self.listings and slug not in self.skipped:
-                    out[key] = t
-                    break
+                if slug in self.listings or slug in self.skipped:
+                    continue
+                if hours and mk.slug_of(key, t - DAY_S) not in self.listings:
+                    continue
+                out[key] = t
+                break
         return out
+
+    def shut(self, key: str, start: int, now: float) -> bool:
+        """A window (not listed) of a market with trading hours whose listing was due long ago: its market is shut
+        then, and Polymarket lists none."""
+        return mk.has_hours(key) and now > start - self.lead_of(key) + SHUT_AFTER_S
 
     def lead_of(self, coin: str) -> float:
         """How long before its start this coin's windows are listed: the median over its own latest listings."""
@@ -1475,7 +1495,11 @@ class Engine:
             return
         self.full_scan_at = now
         self.prune(now)
-        ask = [mk.slug_of(c, t) for t, c in self.windows_in_range(now) if self.unlisted(mk.slug_of(c, t), now)]
+        shut_too = now - self.shut_scan_at >= SHUT_SCAN_S   # the windows of shut hours: now and then (a late listing)
+        if shut_too:
+            self.shut_scan_at = now
+        ask = [mk.slug_of(c, t) for t, c in self.windows_in_range(now)
+               if self.unlisted(mk.slug_of(c, t), now) and (shut_too or not self.shut(c, t, now))]
         if ask:
             got = await self.pub.listings(ask)
             found = self.take(ask, got)
@@ -1754,6 +1778,8 @@ class Engine:
             return
         self.pushed[slug] = now
         listing = self.listings.get(slug)
+        if listing is None:
+            self.look_up_announced(slug, now)
         if listing is not None and listing.opened:
             self.push_lags.append(now - listing.opened)
         o = self.openings.get(slug)
@@ -1766,6 +1792,35 @@ class Engine:
             self.save(first)
         if self.s.open_push and self.firm_until.get(slug, 0.0) <= now:
             self.enqueue(slug)
+
+    def look_up_announced(self, slug: str, now: float) -> None:
+        """An announced window of ours that no scan has found (a market with trading hours after a weekend or a
+        holiday, the first day after a restart; a listing late past the scans' watch): read at once by the direct path,
+        then taken as any fresh listing, its first order without the fixed wait (the announcement is heard). Only a
+        window in its market's range and not set aside; nothing while stopping."""
+        key, start = mk.parse_slug(slug)
+        if self.stop.is_set() or self.stopping or slug in self.skipped \
+                or start not in mk.window_starts(now, self.ms(key), key):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:   # no loop (a test calling this by hand): the scans find it
+            return
+        task = loop.create_task(self.read_announced(slug))
+        self.lookups.add(task)
+        task.add_done_callback(self.lookups.discard)
+
+    async def read_announced(self, slug: str) -> None:
+        try:
+            got = await self.pub.markets([slug])
+        except PublicThrottled as t:
+            self.problem(f"公共接口限流：{t}", key="public-429")
+            return
+        except Exception as error:   # the scans find it
+            LOG.debug("广播的新市场 %s 没读到：%s", slug, error)
+            return
+        if not (self.stop.is_set() or self.stopping) and self.take([slug], got):
+            LOG.info("交易所广播的 %s 扫描还没找到，读到后挂单", slug)
 
     def announced(self, listing: mk.Listing) -> bool:
         """Whether Polymarket's announcement of the window's market sends its first order without the fixed wait: the
@@ -3720,7 +3775,7 @@ class Engine:
                     self.withdrawn["reasons"][gone] += 1
         if closed:
             self.save(*closed)
-        self.full_scan_at = self.sweep_at = 0.0  # new coins, a wider range: looked for at the next poll
+        self.full_scan_at = self.sweep_at = self.shut_scan_at = 0.0  # new coins, a wider range: looked for at the next poll
         self.version += 1
         return changed
 
@@ -3944,6 +3999,10 @@ class Engine:
         for t in loops:
             t.cancel()
         await asyncio.gather(*loops, return_exceptions=True)
+        lookups = list(self.lookups)   # announced windows being read: not taken now
+        for t in lookups:
+            t.cancel()
+        await asyncio.gather(*lookups, return_exceptions=True)
         # signed and not sent: not sent now, before the requests in flight are waited for (audit 12-07: the sender went
         # on after the workers; audit 96203d7: the queue was sent while the exit waited for the requests in flight)
         self.drop_unsent("程序退出")
@@ -4280,7 +4339,7 @@ class Engine:
                 slug = mk.slug_of(coin, t)
                 listing = self.listings.get(slug)
                 if listing is None:
-                    counts["unlisted"] += 1
+                    counts["shut" if self.shut(coin, t, now) else "unlisted"] += 1
                     continue
                 qs = self.quotes_of(slug)
                 if any(q["phase"] == "active" and any(o["state"] == "open" for o in q["orders"].values()) for q in qs):
@@ -4300,12 +4359,14 @@ class Engine:
                     counts["held" if held else "budget"] += 1
         names = (("resting", "挂着"), ("closing", "撤单中"), ("queued", "排队/正在挂"), ("waiting", "等开放/重试"),
                  ("budget", "资金不够"), ("held", "暂停中"), ("unlisted", "还没发布"), ("stopped", "不挂"))
+        shut = counts.pop("shut", 0)   # windows of a market's shut hours: none is listed, none is counted
         parts = [f"{label} {counts[k]}" for k, label in names if counts[k]]
         if stopped:
             parts[-1] += "（" + "，".join(f"{why} {n}" for why, n in stopped.most_common(4)) + "）"
         total = sum(counts.values())
-        return {"total": total, "counts": dict(counts), "stopped": stopped.most_common(6),
-                "text": f"{total} 场：" + "，".join(parts) if total else "范围内没有场次"}
+        text = f"{total} 场：" + "，".join(parts) if total else "范围内没有场次"
+        return {"total": total, "counts": dict(counts), "stopped": stopped.most_common(6), "shut": shut,
+                "text": text + ("（商品、指数、美股休市的时段交易所不开场，不算在内）" if shut else "")}
 
     def why_not(self, listing: mk.Listing) -> str:
         """Why a listed window in range has no level to quote (wanted() said none)."""
@@ -4669,7 +4730,8 @@ class Engine:
         elif hold:
             verdict = f"⛔ 暂不新挂：{hold}"
         elif not total:
-            verdict = "ℹ️ 范围内没有要挂的场次" + ("（周末不挂）" if not any(self.ms(k).quotes_weekend(k) for k in self.s.coins) else "")
+            verdict = "ℹ️ 范围内没有要挂的场次" + ("（选的市场这段时间休市）" if cov.get("shut")
+                                                  else "（周末不挂）" if not any(self.ms(k).quotes_weekend(k) for k in self.s.coins) else "")
         elif short:
             verdict = f"⚠️ 范围内 {total} 场，有 {short} 场没挂（原因见「挂单」）"
         elif pending:

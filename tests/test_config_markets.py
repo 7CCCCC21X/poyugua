@@ -24,9 +24,12 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual([(lv.price, lv.shares) for lv in s.levels], [(D("0.48"), D("20")), (D("0.47"), D("30")), (D("0.455"), D("40"))])
         self.assertEqual(config.from_env({"PREOPEN_MARKETS": "none"}).coins, ())
         self.assertEqual(config.from_env({"PREOPEN_MARKETS": "all"}).coins, config.COINS)
-        noted = config.from_env({"PREOPEN_MARKETS": "btc,zec"})
-        self.assertEqual(noted.coins, ("btc", "zec"))
-        self.assertTrue(noted.notes)
+        noted = config.from_env({"PREOPEN_MARKETS": "btc,abc"})   # a market the bot does not know: looked for, noted
+        self.assertEqual(noted.coins, ("btc", "abc"))
+        self.assertTrue(any("abc" in n for n in noted.notes))
+        known = config.from_env({"PREOPEN_MARKETS": "btc,zec,xau:15m"})   # 12-16: ZEC, gold ... are known markets now
+        self.assertEqual(known.coins, ("btc", "zec", "xau:15m"))
+        self.assertFalse(any("不在已知" in n for n in known.notes))
 
     def test_refusals(self):
         bad = [

@@ -16,6 +16,54 @@ from typing import Any
 
 # The 5-minute up/down series quoted by default: the markets btc/eth/sol/xrp/doge/hype/bnb-updown-5m-<start>.
 COINS = ("btc", "eth", "sol", "xrp", "doge", "hype", "bnb")
+
+
+@dataclass(frozen=True)
+class Asset:
+    """One Up/Down family on Polymarket: its name here (no space: the page shows a market by the word before one), its
+    group on the page, the lengths it is listed in, and whether it trades within trading hours (a commodity, an index,
+    a stock) rather than around the clock (a coin)."""
+    name: str
+    group: str
+    kinds: tuple[str, ...]
+    hours: bool = False
+
+
+# Every Up/Down family Polymarket lists on the coins' terms (read on Gamma 12-16: <asset>-updown-<length>-<start>,
+# created ~24 h ahead as V2 markets, makers free, 1¢ ticks, 5 shares at least, "Up" when the end is at least the start),
+# each quoted only when chosen (all stays the seven coins' 5-minute markets). A family with trading hours has windows
+# only while its market trades (12-16: the US stocks and the three US indices 9:45-15:45 ET starts on weekdays, Japan 225
+# and Korea 200 in their own sessions without the lunch break, gold, silver, WTI and natural gas all day but 17:00-18:15
+# ET and the weekend): Polymarket lists no window for the rest, and the bot waits for none there (Engine.frontier).
+# Brent's series has had no window since its test day (11-16): left out. Daily and 4-hour Up/Down markets are named and
+# timed otherwise (usa500-up-or-down-on-december-16-2026; 4-hour windows on New York's clock): not these.
+ASSET_GROUPS = (("加密", "全天"), ("商品", "有交易时段：美东每天 17:00 起停一个多小时，周末没有场次"),
+                ("指数", "有交易时段：美国三个指数美东 9:45-16:00；日本 225 在东京交易时间（午休没有），韩国 200 在首尔交易时间"),
+                ("美股", "美股交易时段（美东 9:45-16:00）才有场次"))
+ASSETS: dict[str, Asset] = {
+    **{c: Asset(c.upper(), "加密", ("5m", "15m", "1h")) for c in COINS},
+    "zec": Asset("ZEC", "加密", ("5m", "15m")),
+    "xau": Asset("黄金", "商品", ("15m", "1h"), True),
+    "xag": Asset("白银", "商品", ("15m", "1h"), True),
+    "wti": Asset("WTI原油", "商品", ("15m", "1h"), True),
+    "natgas": Asset("天然气", "商品", ("15m", "1h"), True),
+    "usa500": Asset("美国500", "指数", ("15m", "1h"), True),
+    "usa30": Asset("工业30", "指数", ("15m", "1h"), True),
+    "usa100": Asset("科技100", "指数", ("15m", "1h"), True),
+    "japan225": Asset("日本225", "指数", ("15m", "1h"), True),
+    "korea200": Asset("韩国200", "指数", ("15m", "1h"), True),
+    **{c: Asset(c.upper(), "美股", ("15m", "1h"), True)
+       for c in ("nvda", "googl", "tsla", "spcx", "mstr", "intc", "crcl", "mu", "ant")},
+}
+# every market the page offers, by group, length and family: btc, ..., btc:15m, ..., xau:15m, ...
+KNOWN_MARKETS = tuple(c if k == "5m" else f"{c}:{k}" for g, _ in ASSET_GROUPS for k in ("5m", "15m", "1h")
+                      for c, a in ASSETS.items() if a.group == g and k in a.kinds)
+
+
+def known_market(key: str) -> bool:
+    """A market of a known family in a length it is listed in (btc, btc:15m, xau:1h; not xau alone: gold has no
+    5-minute market)."""
+    return str(key) in KNOWN_MARKETS
 MAX_LEVELS = 20          # the first level and at most 19 deeper ones: a window's 40 orders fit the default order burst
                          # (50) and go in three POST /orders of 14 (the first level alone at a market's opening)
 CANCEL_GAP_MIN_S = 1     # the cancel at least this long before the orders' own expiry (the expiry: the backstop)
@@ -73,6 +121,9 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
                          "撤掉的单一起判断，不再当成别处撤单而暂停；授权不足和余额不足分开；结果认 settled，没有裁决状态不按平局结算。"
                          "撤单：挂单列表里没了的单到点一直撤到交易所答复；退出、🛑、切模拟盘按限速分批撤，答复马上记；过期的单 2 分钟撤一次；"
                          "风控撤回不再撤掉买满那边的配对单。启动后核对账户之前不撤不关"),
+    ("2026-12-16 11:29", "新市场可选（默认不挂）：ZEC 5 分钟、15 分钟，黄金、白银、WTI 原油、天然气、美国 500、工业 30、科技 100、"
+                         "日本 225、韩国 200 和九只美股的 15 分钟、1 小时。有交易时段的市场只等昨天同一时刻有场次的那一场，休市的场 10 分钟才问一次；"
+                         "交易所广播了、扫描还没找到的场马上读，读到就挂"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration
@@ -251,7 +302,7 @@ def parse_weekend(raw: str | None) -> tuple[bool, tuple[str, ...]]:
     if value in {"0", "off", "false", "no", "n"}:
         return False, ()
     coins = tuple(dict.fromkeys(c.strip() for c in value.replace("，", ",").split(",") if c.strip()))
-    if not coins or any(c not in COINS for c in coins):
+    if not coins or any(c not in ASSETS for c in coins):
         raise ConfigError(f"PREOPEN_WEEKEND={raw!r}：只能是 on、off，或者周末只挂的币（如 btc，几个用逗号隔开）")
     return False, coins
 
@@ -287,19 +338,27 @@ def market_key(part: str) -> str:
     m = re.fullmatch(r"([a-z0-9]{2,12}?)(?:[:\-_]?(5m|15m|1h|60m))?(?:-updown)?", part.strip().lower())
     if not m:
         raise ConfigError(f"PREOPEN_MARKETS 里的 {part!r} 不是市场（如 btc、btc:15m、eth:1h）")
-    coin, kind = m.group(1), {"60m": "1h"}.get(m.group(2) or "5m", m.group(2) or "5m")
+    coin, kind = m.group(1), {"60m": "1h"}.get(m.group(2) or "", m.group(2) or "")
+    kind = kind or bare_kind(coin)
     return coin if kind == "5m" else f"{coin}:{kind}"
+
+
+def bare_kind(coin: str) -> str:
+    """The length a family named alone means: 5 minutes (btc, as always), or the shortest it has when it has none of
+    5 minutes (xau -> xau:15m: no 5-minute gold market is listed)."""
+    asset = ASSETS.get(coin)
+    return "5m" if asset is None or "5m" in asset.kinds else asset.kinds[0]
 
 
 def market_label(key: str) -> str:
     coin, _, kind = key.partition(":")
-    return coin.upper() + ("" if not kind else f" {KIND_CN.get(kind, kind)}")
+    return (ASSETS[coin].name if coin in ASSETS else coin.upper()) + ("" if not kind else f" {KIND_CN.get(kind, kind)}")
 
 
 def parse_coins(raw: str | None) -> tuple[str, ...]:
     """PREOPEN_MARKETS: all (the seven coins' 5-minute markets, as always), none, or a comma list of markets: btc (its
-    5-minute market), btc:15m, btc:1h, ... A coin outside the seven is allowed (its <coin>-updown-<length>-<start>
-    markets are looked for the same way) but noted."""
+    5-minute market), btc:15m, btc:1h, zec, xau:15m, nvda:1h ... A market outside KNOWN_MARKETS is allowed (its
+    <asset>-updown-<length>-<start> markets are looked for the same way) but noted."""
     if raw is None or raw.strip() == "" or raw.strip().lower() == "all":
         return COINS
     if raw.strip().lower() == "none":
@@ -534,9 +593,10 @@ def from_env(env: dict[str, str] | None = None) -> Settings:
     notes: list[str] = []
     live = parse_bool("LIVE", g("LIVE"), False)
     coins = parse_coins(g("PREOPEN_MARKETS"))
-    unknown = [c for c in coins if c.partition(":")[0] not in COINS]
+    unknown = [c for c in coins if not known_market(c)]
     if unknown:
-        notes.append(f"PREOPEN_MARKETS 里的 {','.join(unknown)} 不在默认七个币种里：照样按 <币>-updown-<时长>-<开始秒> 去找")
+        notes.append(f"PREOPEN_MARKETS 里的 {','.join(unknown)} 不在已知的市场里（网页「挂哪些市场」列出的那些）："
+                     "照样按 <名称>-updown-<时长>-<开始秒> 去找，交易所没有这个市场就一场也找不到")
     strategy = parse_strategy(g)
     levels = strategy["levels"]
     market_settings = parse_market_settings(g("PREOPEN_MARKET_SETTINGS"))
@@ -631,8 +691,9 @@ def from_env(env: dict[str, str] | None = None) -> Settings:
 
 CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
     ("LIVE", "真实交易", "on = 真实下单（需要 POLY_PRIVATE_KEY），off = 模拟盘。切换后程序自动重启；从实盘切走前先撤掉账户里本程序 API Key 的全部挂单"),
-    ("PREOPEN_MARKETS", "挂哪些市场", "5 分钟、15 分钟、1 小时各一排，点亮要挂的，可多选；关掉的撤掉已挂的单，再点亮就恢复。"
-                        "all = 七个币的 5 分钟（15 分钟、1 小时要单独点亮）"),
+    ("PREOPEN_MARKETS", "挂哪些市场", "按加密、商品、指数、美股分组，每组 5 分钟、15 分钟、1 小时各一排，点亮要挂的，可多选；"
+                        "关掉的撤掉已挂的单，再点亮就恢复。all = 七个币的 5 分钟（别的要单独点亮）。"
+                        "商品、指数、美股只在交易时段有场次，休市的时段交易所不开场，程序也不等"),
     ("PREOPEN_MARKET_SETTINGS", "按市场单独设置", "选一个市场，单独设它的价格、份数、深档、提前多久挂、撤单/到期/新挂截止、周末挂不挂；"
                                 "没单独设的跟着上面的全局设置走。资金和风控（挂单上限、最坏亏损、日亏损）是全账户共用的。"
                                 "开放后几秒发第一张单也能单独设：先在一个市场上试"),
@@ -677,8 +738,10 @@ CONTROL_KEY_SET = frozenset(k for k, _, _ in CONTROL_KEYS)
 CONTROL_FORMS: dict[str, dict] = {
     "LIVE": {"kind": "choice", "group": "运行", "options": [["off", "off 模拟盘"], ["on", "on 真实下单"]], "restart": True},
     "PREOPEN_MARKETS": {"kind": "multi", "group": "预挂", "none": "none",
-                        "options": [[c if k == "5m" else f"{c}:{k}", c.upper()] for k in KINDS for c in COINS],
-                        "kinds": [[k, KIND_CN[k]] for k in KINDS]},
+                        "options": [[key, market_label(key).split(" ")[0]] for key in KNOWN_MARKETS],
+                        "kinds": [[k, KIND_CN[k]] for k in KINDS], "all": list(COINS),
+                        "groups": [[g, note, [k for k in KNOWN_MARKETS if ASSETS[k.partition(":")[0]].group == g]]
+                                   for g, note in ASSET_GROUPS]},
     "PREOPEN_MARKET_SETTINGS": {"kind": "markets", "group": "预挂", "keys": list(MARKET_KEYS)},
     "PREOPEN_PRICE_CENTS": {"kind": "number", "group": "预挂", "presets": ["45", "47", "48", "49", "50"], "unit": "¢"},
     "PREOPEN_SHARES": {"kind": "number", "group": "预挂", "presets": ["5", "10", "20", "50", "100"], "unit": "份"},

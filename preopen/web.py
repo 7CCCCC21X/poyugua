@@ -1254,6 +1254,7 @@ select { font:inherit; padding:5px 8px; border-radius:8px; border:1px solid var(
 .frow { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
 .frow .chips { margin-bottom:0; }
 .krow { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; } .krow > b { min-width:52px; font-size:13px; }
+.kgroup { margin:10px 0 4px; font-size:13px; } .kgroup:first-child { margin-top:0; }
 .mform .mrow { border-top:1px solid var(--line); padding:8px 0; } .mform .own { color:var(--accent); font-size:12px; }
 .mform { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:0 18px; }
 .mhead { margin:10px 0 2px; font-size:13px; }
@@ -1888,11 +1889,12 @@ function settingCard(it) {
 }
 function settingControl(it) {
   const f = it.form, v = it.value; let ctl = "";
-  if (f.kind === "multi") {   // one row a length: 5 分钟, 15 分钟, 1 小时
+  if (f.kind === "multi") {   // a group a block (加密, 商品, 指数, 美股), one row a length in it: 5 分钟, 15 分钟, 1 小时
     const on = it.name === "PREOPEN_MARKETS" && marketsIntent ? marketsIntent : coinsOf(v, f);
-    ctl = (f.kinds || [["5m", ""]]).map(([k, label]) => `<div class="krow"><b>${esc(label)}</b><div class="chips">` +
-      f.options.filter(([key]) => kindOf(key) === k).map(([key, name]) => `<button type="button" class="chip ${on.includes(key) ? "on" : ""}" aria-pressed="${on.includes(key)}" aria-label="${esc(name)} ${esc(label)}" data-coin="${esc(key)}">${esc(name)}</button>`).join("") +
-      `<button type="button" class="chip" data-kon="${k}" aria-label="${esc(label)}全开">全开</button><button type="button" class="chip" data-koff="${k}" aria-label="${esc(label)}全关">全关</button></div></div>`).join("");
+    ctl = marketGroups(f).map(([g, note, keys]) => (g ? `<p class="kgroup"><b>${esc(g)}</b>${note ? ` <span class="muted">${esc(note)}</span>` : ""}</p>` : "") +
+      (f.kinds || [["5m", ""]]).filter(([k]) => keys.some((x) => kindOf(x) === k)).map(([k, label]) => `<div class="krow"><b>${esc(label)}</b><div class="chips">` +
+      f.options.filter(([key]) => kindOf(key) === k && keys.includes(key)).map(([key, name]) => `<button type="button" class="chip ${on.includes(key) ? "on" : ""}" aria-pressed="${on.includes(key)}" aria-label="${esc(name)} ${esc(label)}" data-coin="${esc(key)}">${esc(name)}</button>`).join("") +
+      `<button type="button" class="chip" data-kon="${esc(g + "|" + k)}" aria-label="${esc(g + label)}全开">全开</button><button type="button" class="chip" data-koff="${esc(g + "|" + k)}" aria-label="${esc(g + label)}全关">全关</button></div></div>`).join("")).join("");
   } else if (f.kind === "markets") {
     ctl = marketsCard(it);
   } else if (f.kind === "choice") {
@@ -1903,17 +1905,20 @@ function settingControl(it) {
   }
   return ctl;
 }
-// "all": the seven coins' 5-minute markets (as it always was); the other lengths are chosen one by one
-function coinsOf(v, f) { const five = f.options.map((o) => o[0]).filter((k) => kindOf(k) === "5m"); if (v === "all" || v === "") return five; if (v === "none") return []; return v.split(",").map((x) => x.trim()).filter(Boolean); }
+// "all": the seven coins' 5-minute markets (as it always was; the form says which: f.all); the rest are chosen one by one
+const allOf = (f) => f.all || f.options.map((o) => o[0]).filter((k) => kindOf(k) === "5m");
+function coinsOf(v, f) { if (v === "all" || v === "") return allOf(f).slice(); if (v === "none") return []; return v.split(",").map((x) => x.trim()).filter(Boolean); }
+// the picker's blocks: [group, note, its markets] (one block of every market when the form has no groups)
+const marketGroups = (f) => f.groups && f.groups.length ? f.groups : [["", "", f.options.map((o) => o[0])]];
 // The markets last chosen and not yet taken by the server: each tap starts from them (two quick taps once sent BTC
 // off, then ETH off from the list before: BTC on again), and the chips show them at once.
 let marketsIntent = null;
 const marketsItem = () => settingsData.items.find((x) => x.name === "PREOPEN_MARKETS");
 const marketsNow = () => marketsIntent || coinsOf(marketsItem().value, marketsItem().form);
 function marketsValue(on) {
-  const all = marketsItem().form.options.map((o) => o[0]), five = all.filter((k) => kindOf(k) === "5m");
+  const f = marketsItem().form, all = f.options.map((o) => o[0]), base = allOf(f);
   const list = all.filter((x) => on.includes(x)).concat(on.filter((x) => !all.includes(x)));
-  return list.length === five.length && five.every((k) => list.includes(k)) ? "all" : list.length ? list.join(",") : "none";
+  return list.length === base.length && base.every((k) => list.includes(k)) ? "all" : list.length ? list.join(",") : "none";
 }
 function saveMarkets(on) {
   marketsIntent = on; renderSettings();
@@ -1929,8 +1934,10 @@ function saveMarkets(on) {
   });
 }
 function toggleCoin(c) { const on = marketsNow(); saveMarkets(on.includes(c) ? on.filter((x) => x !== c) : on.concat([c])); }
-function toggleKind(k, wanted) {
-  const on = marketsNow(), keys = marketsItem().form.options.map((o) => o[0]).filter((x) => kindOf(x) === k);
+function toggleKind(tag, wanted) {   // tag: group|length (a row of the picker)
+  const [g, k] = tag.includes("|") ? tag.split("|") : ["", tag], f = marketsItem().form;
+  const block = marketGroups(f).find((x) => x[0] === g) || marketGroups(f)[0];
+  const on = marketsNow(), keys = f.options.map((o) => o[0]).filter((x) => kindOf(x) === k && block[2].includes(x));
   saveMarkets(wanted ? on.concat(keys.filter((x) => !on.includes(x))) : on.filter((x) => !keys.includes(x)));
 }
 async function saveSetting(name, value) {
