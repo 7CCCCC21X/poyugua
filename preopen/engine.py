@@ -108,8 +108,10 @@ CLAIMS_READ_S = 5.0        # often, each read given this long; the day's record 
 CLAIMS_FRESH_S = 60        # and takes a read this recent (else the records' own count, and it says so)
 CLAIM_SEEN_S = 300         # a win left to be claimed elsewhere, settled this long ago and not claimable on the account: claimed
 CLAIMS_APART_S = CLAIMS_EVERY_S // 2   # ...once a read this long after the first one that left it out leaves it out again
-CLAIM_LATE_S = 900         # ...still claimable this long after it settled: said once (the auto-claim takes half a minute)
+CLAIM_LATE_S = 900         # ...still claimable this long after it settled: said once (the auto-claim takes ~40 s)
 CLAIMED_ELSEWHERE = "已领取（账户里这一场已经没有可领的：Polymarket 自动领取，或网页上领了）"
+# the 领取 column of a win this bot leaves to Polymarket's own claim, until it is late (Engine.claim_shown)
+CLAIM_WAIT_NOTE = "Polymarket 一般在结束后约 40 秒自动领到现金；核对账户后（约 15～25 分钟）这里记为已领取"
 RESULT_LATE_S = 6 * 3600   # a window still without its result this long after its end is said (and again as long after)
 SEEN_MARGIN_S = 3         # an order accepted this long before a snapshot began should be in it
 LEDGER_FREE_WARN = 500 * 2**20   # the check warns when the ledger's disk has less than this left (and Telegram, daily)
@@ -3239,6 +3241,27 @@ class Engine:
             return f"；账户里没有待领的（{ago}前读的）"
         return f"；账户里现在能领 ${sum(c['markets'].values(), D(0)):.2f}（{len(c['markets'])} 场，{ago}前读的）"
 
+    def claim_shown(self, q: dict, now: float) -> tuple[str, str]:
+        """A record's claim as the overview's 领取 column shows it, (state, note): its own (redeem, redeem_error), but
+        "wait" (等自动领取) for a win this bot leaves to be claimed elsewhere (no Relayer key, or its claims turned off)
+        while Polymarket's own claim takes it: Polymarket claims the winnings of most wallets by itself about 40 seconds
+        after a window ends (12-16, public wallets: 36-48 s, 42 s the median, after NEX as before), and such a win read
+        需手动领取 with the note that the bot cannot claim, for the 15-25 minutes until the account reads marked it
+        claimed (reconcile_claims), as if the operator had to act. 需手动领取 once it is late: CLAIM_LATE_S after it
+        settled, the account still held it at a read that could show it (CLAIM_SEEN_S or more after it settled: what
+        late_claims says), or no such read was had. Paper and the other states: as they are."""
+        redeem, note = str(q.get("redeem") or ""), str(q.get("redeem_error") or "")
+        if redeem != "manual" or not self.x.live or q.get("phase") != "settled" or q.get("foreign"):
+            return redeem, note
+        settled, cond = float(q.get("settled_at") or 0), str(q.get("condition_id") or "").lower()
+        claims = self.claims or {}
+        held = claims.get("markets") if float(claims.get("at") or 0) >= settled + CLAIM_SEEN_S else None
+        if now - settled < CLAIM_LATE_S or (held is not None and cond not in held):
+            return "wait", CLAIM_WAIT_NOTE   # not held at such a read: claimed, marked so at the next one
+        late = (f"结算 {CLAIM_LATE_S // 60} 分钟后账户里还能领，没被自动领取：到 Polymarket 网页上领" if held is not None
+                else "结算后一直没读到账户里能领多少：到 Polymarket 网页上看这一场领了没有")
+        return redeem, late + ("。" + note if note else "")
+
     def late_claims(self) -> list[dict]:
         """The wins this bot cannot claim (no Relayer key) that the account still held, at the last read, CLAIM_LATE_S
         or more after they settled: Polymarket did not claim them by itself."""
@@ -4558,6 +4581,7 @@ class Engine:
             "price": cents(q["price"]), "up": f(q["orders"]["up"].get("filled")), "down": f(q["orders"]["down"].get("filled")),
             "phase": q["phase"], "result": mk.RESULT_CN.get(str(q.get("result") or ""), ""), "pnl": q.get("pnl"),
             "redeem": q.get("redeem") or "", "redeem_error": q.get("redeem_error") or "",
+            **dict(zip(("claim", "claim_note"), self.claim_shown(q, now))),   # what the 领取 column shows
         } for q in filled[:30]]
         return {
             "now": now, "now_text": mk.hms(now), "mode": self.s.mode(), "live": bool(self.x.live), "paused": self.paused,
@@ -4838,7 +4862,7 @@ class Engine:
             # the account read: what Polymarket claimed by itself is known (12-06), what it did not is said
             late, older = len({q["slug"] for q in self.late_claims()}), self.ledger.unclaimed_count()
             lines.append(("⚠️" if late or older else "✅") + " 领取：没配 Relayer Key，本程序不领；赢的由 Polymarket 自动领取"
-                         "（结束后约半分钟到账）或到网页上领" + held
+                         "（结束后约 40 秒到账）或到网页上领" + held
                          + (f"；其中 {late} 场结算 {CLAIM_LATE_S // 60} 分钟后还没被领取，要到网页上领" if late else "")
                          + (f"；更早的 {older} 场已归档、账户里还能领，到网页上领" if older else "")
                          + (f"，或者配 Relayer Key 重启后自动补领：{relayer}" if late or older else ""))

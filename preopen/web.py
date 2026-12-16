@@ -1678,7 +1678,13 @@ function cancelNote(t) {
   const slow = t.max >= 5;
   return `中位<br>比设定晚 ${t.median.toFixed(1)} 秒，最慢 <span class="${slow ? "warn" : ""}">${t.max.toFixed(1)} 秒</span>（最近 ${t.n} 次）`;
 }
-const REDEEM = {pending:"待领取", retry:"重试中", done:"已领取", failed:"领取失败", manual:"需手动领取", none:"—", "":""};
+const REDEEM = {pending:"待领取", retry:"重试中", done:"已领取", failed:"领取失败", manual:"需手动领取", wait:"等自动领取", none:"—", "":""};
+// the 领取 cell: the state the server shows (claim: 等自动领取 for a win Polymarket claims by itself), its note under it
+function claimCell(q) {
+  const state = q.claim ?? q.redeem ?? "", note = q.claim_note ?? q.redeem_error ?? "";
+  return `<td title="${esc(note)}">${esc(REDEEM[state] ?? state)}` +
+    (note ? `<div class="muted small">${esc(note.length > 60 ? note.slice(0, 60) + "…" : note)}</div>` : "") + "</td>";
+}
 const STATE = {open:"挂着", placing:"发送中", unknown:"状态不明", gone:"已撤/核对中", final:"已结束", rejected:"被拒", not_sent:"没发出", not_found:"没挂上"};
 function renderOverview(d) {
   $("blocked").hidden = !d.blocked; $("blockedText").textContent = d.blocked ? (d.starting ? "⏳ " : "⛔ ") + d.blocked : "";
@@ -1728,8 +1734,7 @@ function renderOverview(d) {
     '<tr><td colspan="6" class="muted">没有挂着的单</td></tr>');
   $("fills").innerHTML = "<tr><th>场次</th><th>价格</th><th>涨成交</th><th>跌成交</th><th>结果</th><th>盈亏</th><th>领取</th></tr>" + (d.fills.map((q) =>
     `<tr><td>${esc(q.coin)} ${esc(q.when)}</td><td>${q.price}¢</td><td>${q.up || ""}</td><td>${q.down || ""}</td><td>${esc(q.result || (q.phase === "settled" ? "" : "待结算"))}</td>` +
-    `<td>${q.pnl == null ? "" : signed(q.pnl)}</td><td title="${esc(q.redeem_error || "")}">${esc(REDEEM[q.redeem] ?? q.redeem)}` +
-    (q.redeem_error ? `<div class="muted small">${esc(q.redeem_error.slice(0, 60))}…</div>` : "") + `</td></tr>`).join("") || '<tr><td colspan="7" class="muted">还没有成交</td></tr>');
+    `<td>${q.pnl == null ? "" : signed(q.pnl)}</td>` + claimCell(q) + `</tr>`).join("") || '<tr><td colspan="7" class="muted">还没有成交</td></tr>');
   $("errors").innerHTML = d.errors.length ? d.errors.map((e) => `<div>${esc(e.when)} ${esc(e.text)}</div>`).join("") : "无";
 }
 
