@@ -131,8 +131,9 @@ GHOST_READ_KEEP_S = 86400 # an answered ghost waits for its read this long past 
 READ_CUTOFF_S = 8         # one read of an order's record or of a market's trades is cut off after this, a failure like any
                           # other (audit 96203d7: a read cut off by the pass's budget was not counted, and the same hung
                           # reads took every slot again at the next pass)
-GONE_AFRESH = ("retry", "read_at", "read_tries", "trade_tries", "short_reads", "short_at", "off_list")   # off the book again
-                          # reads afresh: an earlier episode's backoff and counts are dropped
+GONE_AFRESH = ("retry", "read_at", "read_tries", "trade_tries", "short_reads", "short_at", "off_list", "reading")   # off the
+                          # book again reads afresh: an earlier episode's backoff and counts are dropped (and its last
+                          # read's mark: audit f5e3843)
 WITHDRAW_PAUSE_S = 1.0    # a withdrawal (the exit, a switch to paper) asks again this often (or after the server's wait)
 PLACING_DRAIN_S = 10      # at the exit a placement in flight is given this long for its answer before the workers stop
 BALANCE_EVERY_S = 30      # the balance is read this often...
@@ -769,7 +770,10 @@ class Engine:
         out = []
         for q in active:
             mine, other = q["orders"][ahead], q["orders"][behind]
-            if mine["state"] in MAY_REST:
+            # one ahead still resting with no more than a hair of its size left counts as eaten whole, as its other side
+            # does below: withdrawn, the record's other side would leave what it bought one-sided for a hair of risk
+            # (audit f5e3843: 29.8 of 30 bought, still resting, and a risk stop withdrew the side that paired it)
+            if mine["state"] in MAY_REST and dnum(q["shares"]) - dnum(mine.get("filled")) > dnum(q["shares"]) * PAIR_DUST:
                 out.append(q)
             elif other["state"] in MAY_REST:
                 left = dnum(q["shares"]) - dnum(other.get("filled"))
@@ -2217,20 +2221,31 @@ class Engine:
                 continue
             if q["phase"] == "closing":
                 for side, o in q["orders"].items():
+                    if o["state"] == "gone" and o.get("off_list") and at_cancel and o.get("id") \
+                            and not o.get("gone_cancel") and now < float(q["expiration"]) + EXPIRED_MARGIN_S:
+                        # judged off the book by the lists (two without it), its final record not read yet: cancelled
+                        # at its cancel time all the same. Lists read page by page while orders come and go can
+                        # leave one out that rests (audit 96203d7: its reads failing past the cancel time, it rested on).
+                        # Asked every SPRINT_S till the CLOB answers for it (mark_cancelled: gone_cancel), whatever its
+                        # reads' backoff (retry). Audit f5e3843: marked done before it was sent, one 429 or 502 on
+                        # that request and it was never asked again
+                        if now >= float(o.get("gone_asked") or 0) + SPRINT_S and o["id"] not in self.canceling:
+                            o["gone_asked"] = now
+                            due.append((q, side))
+                        continue
                     if now < float(o.get("retry") or 0):
                         nxt = min(nxt, float(o["retry"]))
                         continue
                     if (o.get("id") or o.get("hash")) in self.canceling:   # its cancel in flight (another pass's)
                         continue
                     if o["state"] == "open":
-                        due.append((q, side))
-                    elif o["state"] == "gone" and o.get("off_list") and at_cancel and o.get("id") \
-                            and not o.get("gone_cancel") and now < float(q["expiration"]) + EXPIRED_MARGIN_S:
-                        # judged off the book by the lists (two without it), its final record not read yet: cancelled
-                        # once at its cancel time all the same. Lists read page by page while orders come and go can
-                        # leave one out that rests (audit 96203d7: its reads failing past the cancel time, it rested on).
-                        # Not one whose cancel was answered: it is off the book
-                        o["gone_cancel"] = now
+                        if now >= float(q["expiration"]) + EXPIRED_MARGIN_S:
+                            # past its signed expiry it rests nowhere: still asked, an answer saying it is off the book
+                            # (paper: the cancel is what takes it off), but once in RETRY_MAX_S (audit f5e3843: refused
+                            # in other words, it was asked every SPRINT_S till the lists left it out)
+                            if now < float(o.get("expired_ask") or 0) + RETRY_MAX_S:
+                                continue
+                            o["expired_ask"] = now
                         due.append((q, side))
                     elif o["state"] in UNSURE and q["slug"] not in self.placing and now < float(q["expiration"]) + EXPIRED_MARGIN_S:
                         if o.get("hash") and self.id_is_hash is not False:
@@ -2258,10 +2273,13 @@ class Engine:
             # the orders at their cancel time alone and first; the ones withdrawn early (a settings change, a risk stop,
             # a pause) a second of the cancel bucket a pass, the rest at the next pass a second later. Audit 96203d7:
             # all in one call, 4,900 orders (the 12-05 weekend switch) held every cancel back for about 80 s, a window
-            # falling due meanwhile cancelled a minute late, and none of them marked cancelled till the end
+            # falling due meanwhile cancelled a minute late, and none of them marked cancelled till the end. A
+            # withdrawal's too (sweep_all: the exit, a switch to paper, 🛑): its passes come a second apart, and it
+            # stops at its deadline (audit f5e3843: in one call, some 14,600 orders at the exit took four minutes,
+            # past the deadline and Railway's SIGKILL 60 s after the SIGTERM, none of them marked cancelled by then)
             urgent = [d for d in due if now >= d[0]["start"] - self.ms(d[0]["coin"]).cancel_s]
             early = [d for d in due if now < d[0]["start"] - self.ms(d[0]["coin"]).cancel_s]
-            room = len(early) if sweep_all else max(1, int(self.s.cancel_rate))
+            room = max(1, int(self.s.cancel_rate))
             await self.cancel_orders(urgent)
             await self.cancel_orders(early[:room])
             if len(early) > room:
@@ -2295,7 +2313,7 @@ class Engine:
                 LOG.warning("撤迟到的单失败：%s", error)
             if self.strays:
                 self.stray_at = now + SWEEP_EVERY_S
-        await self.ghost_pass(now, wait=False)   # its reads in a task of their own (audit 12-09)
+        await self.ghost_pass(now, wait=False, sweep_all=sweep_all)   # its reads in a task of their own (audit 12-09)
         for cid, q in sweep.items():
             if now - self.swept.get(cid, 0.0) < SWEEP_EVERY_S:
                 continue
@@ -2319,13 +2337,15 @@ class Engine:
                 LOG.info("%s 按市场撤单：撤掉 %d 张", q["slug"], len(r.canceled))
             self.mark_cancelled(r)
 
-    async def ghost_pass(self, now: float, wait: bool = True) -> None:
+    async def ghost_pass(self, now: float, wait: bool = True, sweep_all: bool = False) -> None:
         """The hashes of sends judged refused before processing, cancelled all the same until one answer says what became
         of them (cancelled: the refusal was misread and the order rested; not cancelled: it never did). One that rested
         is read for fills: its record was dropped, so a fill of it is in no record, and that is said (audit 11-27).
         The reads run in a task of their own (wait=False: the cancel loop's), GHOST_READS_AT_ONCE at a time, each cut
         off after GHOST_READ_S, a failed one read again later and later (audit 12-09: read one by one inside the cancel
-        pass and again every 5 s while they failed, they held the next window's cancels back for seconds)."""
+        pass and again every 5 s while they failed, they held the next window's cancels back for seconds). A
+        withdrawal's passes (sweep_all, a second apart) each ask GHOST_CANCEL_MAX, not one pass in SWEEP_EVERY_S (audit
+        f5e3843: 606 of them took a minute, twice a switch to paper's 30 s)."""
         # one not answered for is dropped at its window's start; an answered one is kept for its read, which may be in
         # flight (audit 96203d7: dropped at the start, a read that came back with fills found nothing to restore)
         expired = [h for h, g in self.ghosts.items()
@@ -2339,13 +2359,18 @@ class Engine:
                     else "") + ("；" if unread and len(expired) > unread else "") + (
                     f"有 {unread} 张判为没发出的单开场一天后还读不到最终记录和成交" if unread else "")
             self.problem(f"{said}，请到 Polymarket 核对这几场有没有挂上或成交", key="ghost")
-        if not self.ghosts or now < self.ghost_at:
+        if not self.ghosts or (now < self.ghost_at and not sweep_all):
             return
         self.ghost_at = now + SWEEP_EVERY_S
-        ids = sorted((h for h, g in self.ghosts.items() if not g.get("answered")),   # an answered one waits for its read
-                     key=lambda h: float(self.ghosts[h].get("start") or 0))[:GHOST_CANCEL_MAX]
+        # the soonest windows first; one refused in other words behind those not refused, the longest refused first
+        # (audit f5e3843: the 50 soonest refused pass after pass took every place, and the ghosts behind them were
+        # never asked till their windows opened). Not one in flight (a withdrawal's passes and the cancel loop's)
+        ids = sorted((h for h, g in self.ghosts.items() if not g.get("answered") and h not in self.canceling),
+                     key=lambda h: (float(self.ghosts[h].get("refused") or 0),
+                                    float(self.ghosts[h].get("start") or 0)))[:GHOST_CANCEL_MAX]
         r = Cancelled(canceled=set(), not_canceled={})
         if ids:
+            self.canceling.update(ids)
             try:
                 r = await self.x.cancel(ids)
             except Throttled as t:
@@ -2354,6 +2379,8 @@ class Engine:
             except Exception as error:
                 LOG.warning("按哈希撤被拒的单失败：%s", error)
                 return
+            finally:
+                self.canceling.difference_update(ids)
             if r.throttle:
                 self.cancel_throttled(*r.throttle)
         for h in ids:  # answered (cancelled, not cancelled as off the book, or left out of an answered chunk: the CLOB
@@ -2364,7 +2391,8 @@ class Engine:
                 self.ghosts[h].update(answered="canceled", answered_at=now)
             elif said is None or off_book(said):
                 self.ghosts[h].update(answered="not_canceled", answered_at=now)
-            # refused in other words: it may rest, asked again (audit 12-07: any refusal was taken for an answer)
+            else:   # refused in other words: it may rest, asked again (audit 12-07: any refusal was taken for an answer)
+                self.ghosts[h]["refused"] = now
         self.keep_ghosts()
         reader = self.ghost_reader
         if reader is None or reader.done():
@@ -2545,6 +2573,16 @@ class Engine:
                              lookup_at=0, cancel_note=clip(said, 200))
                     if off_book(said):   # an answer for it: not there, or already off the book. Refused in other words
                         o["hash_answered"] = now   # (busy, paused) it may rest: a withdrawal keeps asking (audit 96203d7)
+            elif o["state"] == "gone" and o.get("off_list") and not o.get("gone_cancel"):
+                # its cancel at the cancel time (cancel_pass: the lists left it out, it may rest all the same). Answered
+                # (cancelled, or off the book) it is not asked again; refused in other words it may rest, and is asked
+                # again as an open one is (audit f5e3843: marked done before it was sent, and its answer not looked at)
+                if said is not None and not off_book(said):
+                    o["cancel_note"] = clip(said, 200)
+                    self.problem(f"{mk.window_name(q['coin'], q['start'])} {mk.SIDES_CN[ref[1]]}方撤单没成功（交易所：{clip(said, 100)}），继续撤",
+                                 key="not-canceled")
+                else:
+                    o["gone_cancel"] = now
             else:
                 continue
             touched[q["key"]] = q
@@ -2806,6 +2844,7 @@ class Engine:
             LOG.debug("读单失败 %s：%s", o["id"], error)
             if o["read_tries"] < FINAL_TRIES or self.now() < float(q["expiration"]) + EXPIRED_MARGIN_S:
                 o["retry"] = self.read_retry(q, o["read_tries"])
+                o.pop("reading", None)   # its retry says when (audit f5e3843: the mark, 15 s on, ran past the cancel time)
                 self.save(q)
                 return
             # its record unreadable this long and past its signed expiry, where it rests nowhere: what it bought is
@@ -2825,6 +2864,7 @@ class Engine:
                 o["trade_tries"] = int(o.get("trade_tries") or 0) + 1
                 if o["trade_tries"] < FINAL_TRIES or self.now() < float(q["expiration"]) + EXPIRED_MARGIN_S:
                     o["retry"] = self.read_retry(q, o["trade_tries"])
+                    o.pop("reading", None)
                     self.save(q)
                     return
                 o.update(state="final", final_at=self.now(), unverified=True,
