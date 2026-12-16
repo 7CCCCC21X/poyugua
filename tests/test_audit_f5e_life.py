@@ -437,7 +437,10 @@ class UnsignedAtRestartTest(unittest.IsolatedAsyncioTestCase):
 # ---------------------------------------------------------------- P3-5: the example environment
 class EnvExampleTest(unittest.TestCase):
     def lines(self) -> dict[str, str]:
-        text = (ROOT / ".env.example").read_text(encoding="utf-8")
+        path = ROOT / ".env.example"
+        if not path.exists():   # the image copies main.py, preopen and tests only (12-09: railway.json read there failed the build)
+            self.skipTest(".env.example is not in the image")
+        text = path.read_text(encoding="utf-8")
         return {line.split("=", 1)[0]: line for line in text.splitlines() if "=" in line and not line.startswith("#")}
 
     def test_the_relayer_address_is_not_called_optional(self):
