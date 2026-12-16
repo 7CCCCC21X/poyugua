@@ -39,7 +39,7 @@ from preopen.probe import probe
 from preopen.redact import clip, redact, register
 from preopen.telegram import CONFIRM_PAUSE, CONFIRM_RESUME, CONFIRM_TTL_S, HELP, Reply, Telegram, confirm_markup, web_markup
 from preopen.console import Console
-from preopen.web import WebServer, door_text, weak_key
+from preopen.web import DoorLog, WebServer, door_text, weak_key
 
 LOG = logging.getLogger("preopen")
 
@@ -84,6 +84,12 @@ WEB_SECRET_MAX_BYTES = 256   # the sessions' signing secret as kept (64 hex digi
 def web_secret_path(db_path: str) -> Path:
     p = Path(db_path or "data/preopen.sqlite3")
     return p.with_name(p.stem + ".web.key")
+
+
+def door_log_path(db_path: str) -> Path:
+    """The console's door log (web.DoorLog, the 🔐 登录记录 button): beside the ledger, the live and the paper mode's."""
+    p = Path(db_path or "data/preopen.sqlite3")
+    return p.with_name(p.stem + ".web.logins.json")
 
 
 OLD_SECRET_KEY = "web_session_secret"   # where 12-07 kept the web secret: in each mode's ledger
@@ -176,7 +182,7 @@ def tighten(base: config.Settings) -> None:
     """The files of the ledgers, the saved settings and the web secret made this user's alone (0600). The umask makes
     new ones so since 12-08; those made before kept the shell's mode, readable by every user of the machine (audit
     96203d7). Regular files only; one that cannot be changed is left as it is."""
-    paths = [config.control_path(base.db_path), web_secret_path(base.db_path)]
+    paths = [config.control_path(base.db_path), web_secret_path(base.db_path), door_log_path(base.db_path)]
     paths.append(paths[0].with_name(paths[0].name + ".bad"))
     for db in {base.db_path, replace(base, live=False).ledger_path}:
         if db != ":memory:":
@@ -533,8 +539,10 @@ async def export_trades(engine: Engine, args: list[str]) -> Reply:
                  + (f"\n⚠️ 成交太多，只发了 {n} 笔：用更短的时间再导" if cut else ""), files=files)
 
 
-def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console: Console | None = None):
-    """The Telegram commands and buttons: one reply each (the pause asks first)."""
+def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console: Console | None = None,
+              web: WebServer | None = None):
+    """The Telegram commands and buttons: one reply each (the pause asks first). `web`: the console's server, whose
+    door's log is 🔐 登录记录's (None: no console running)."""
     async def handle(cmd: str, args: list[str]) -> Reply | str:
         if cmd in ("/status", "/preopen"):
             return engine.status_text()
@@ -543,6 +551,8 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
         if cmd == "/check":   # with the console's door (12-16), before the last ten minutes' problems
             head, mark, tail = engine.check_text().partition("\n【最近 10 分钟的问题】")
             door = door_text(settings.web_port, settings.web_key)
+            if door and web is not None:   # who came to it lately (12-16), the details under 🔐 登录记录
+                door += "\n" + web.door.brief(time.time())
             return head + (f"\n{door}" if door else "") + mark + tail
         if cmd == "/review":  # the work in a thread through a reader: the trading loops never wait for a review
             async with engine.heavy:   # two reports at once at most, the page's and these (Engine.heavy)
@@ -594,6 +604,12 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
             except ValueError:
                 hours = 1.0
             return await probe(engine.s, pub, hours=max(0.1, min(hours, 24.0)))   # the settings in force (the page's too)
+        if cmd == "/logins":   # who came to the console's door: the notices went by among the others (12-16)
+            if web is not None:
+                return web.door.text(time.time())
+            if settings.web_port:
+                return f"网页控制台这次没能启动（端口 {settings.web_port}），没有登录记录：看一下部署日志"
+            return "网页控制台没开，没有登录记录。\n" + WEB_HOWTO
         if cmd == "/web":
             if settings.web_url.startswith("https://") and settings.web_port:
                 return Reply("点下面的按钮在 Telegram 里打开控制台（也可以用左下角的菜单按钮）。"
@@ -734,7 +750,8 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
                             others=(settings.db_path, replace(settings, live=False).ledger_path))
         web = WebServer(settings.web_port, console, web_key=settings.web_key, bot_token=settings.telegram_token,
                         admin_id=settings.telegram_admins, session_secret=secret,
-                        alert=(lambda text: tg.send(text)) if tg else None)   # wrong keys told (audit 12-08)
+                        alert=(lambda text: tg.send(text)) if tg else None,   # wrong keys told (audit 12-08)
+                        door=DoorLog(door_log_path(settings.db_path) if settings.db_path != ":memory:" else None))
         try:
             await web.start()
         except OSError as error:
@@ -748,7 +765,7 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
                 tg.send(text)
     side_tasks = []
     if tg:
-        side_tasks.append(asyncio.create_task(tg.run(commander(settings, engine, pub, console)), name="telegram"))
+        side_tasks.append(asyncio.create_task(tg.run(commander(settings, engine, pub, console, web)), name="telegram"))
     LOG.info("启动：%s，币种 %s，每边 %s，数据库 %s%s", settings.mode(), ",".join(settings.coins), settings.levels_text(),
              settings.ledger_path, f"，网页 {settings.web_url or '端口 ' + str(settings.web_port)}" if web else "")
     if settings.live:

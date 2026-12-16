@@ -18,15 +18,21 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
+import datetime
 import hashlib
 import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
+import stat
+import threading
 import time
 import unicodedata
 import urllib.parse
+from pathlib import Path
 from typing import Any, Callable
 
 from .redact import redact
@@ -60,6 +66,18 @@ NOTICES_HOUR = 5                    # a sign-in with the key, or another Telegra
 SEEN_S = 86400                      # ...and one Bearer source, one Telegram account, once in this
 SEEN_MAX = 200                      # the sources and accounts remembered as told
 NAME_MAX = 24                       # letters of a Telegram account's own name quoted in a notice
+DOOR_DAYS = SESSION_DAYS            # the door's log (DoorLog, Telegram's 🔐 登录记录) kept this long: a session is good
+                                    # this long, so the login of every session still open is in it
+DOOR_MAX = 300                      # ...this many lines at most (a source's wrong keys within an hour are one line);
+                                    # past it the oldest wrong keys go first, the sign-ins stay
+DOOR_SHOWN = 15                     # ...the newest this many of each part in the reply (those that got in, those that
+                                    # did not): the longest lines of both within a Telegram message
+DOOR_SAVE_S = 15                    # ...written to its file (in a thread) this long after a change, and at the exit
+DOOR_FILE_MAX = 512 * 1024          # ...a file of more bytes than this is not read
+DOOR_MERGE_S = {"login": 3600, "bearer": 86400, "wrong": 3600, "closed": 600, "telegram": 86400}   # one line for
+                                    # the same kind and source (a sign-in: and device; Telegram's: account) this close
+DEVICES = ("iPhone", "iPad", "安卓", "Windows", "Mac", "Linux", "脚本或别的设备", "没报设备", "多种设备")   # device_of's
+BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 MAX_BODY = 16 * 1024
 HEADERS_MAX = 64                    # a request's header lines, and their bytes (a line longer than that is refused too)
 HEADER_BYTES_MAX = 16 * 1024
@@ -241,19 +259,368 @@ def plain_name(value: Any, limit: int = NAME_MAX) -> str:
     return kept[:limit] + ("…" if len(kept) > limit else "")
 
 
+def plain_handle(value: Any) -> str:
+    """A Telegram @username as Telegram makes them (letters, digits, "_"; without the "@"), "" for anything else."""
+    handle = str(value or "")
+    return handle if handle.isascii() and handle.replace("_", "").isalnum() and len(handle) <= 32 else ""
+
+
+def plain_source(value: Any) -> str:
+    """A source as the door's log keeps it (an address, an IPv6 network, SHARED_SOURCE, "?"), anything else "?": the
+    file's are read back through this."""
+    text = str(value or "")
+    if text in (SHARED_SOURCE, "?"):
+        return text
+    for parse in (ipaddress.ip_address, lambda t: ipaddress.ip_network(t, strict=False)):
+        try:
+            return str(parse(text))
+        except ValueError:
+            continue
+    return "?"
+
+
+def beijing(ts: float, day: bool = True) -> str:
+    return datetime.datetime.fromtimestamp(ts, BEIJING).strftime("%m-%d %H:%M" if day else "%H:%M")
+
+
+def finite(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def read_private(path: Path, limit: int) -> bytes | None:
+    """A regular file's bytes, `limit` of them at most; None for a link, what is no regular file, or a larger one.
+    Never waited on: a FIFO in its place is not opened for good. FileNotFoundError when there is none."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        raise
+    except OSError:          # a link (O_NOFOLLOW), no permission
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks, size = [], 0
+        while size <= limit:
+            chunk = os.read(fd, limit + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return b"".join(chunks) if size <= limit else None
+    finally:
+        os.close(fd)
+
+
+def write_private(path: Path, data: bytes) -> None:
+    """`data` into `path`, whole or not at all, this user's alone (0600): a file beside it, synced, put in its place."""
+    tmp = path.with_name(path.name + ".tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileNotFoundError):   # whatever is in the way (a FIFO would hold the open)
+        tmp.unlink()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+class DoorLog:
+    """Who came to the console's door, for Telegram's 🔐 登录记录 (12-16: each was told as it happened, and the
+    notices went by among the fills' and the settlements', not to be found again): a sign-in with WEB_KEY (the login
+    form's, a program's Bearer header), a wrong key and whether it shut its source out, the door shut for everyone,
+    another Telegram account at the Mini App. Never a key that was tried: when, from where, how often, and the device
+    its User-Agent names (in words of ours). Kept DOOR_DAYS days, in a file of its own beside the ledger (`path`;
+    None: in memory only), the live and the paper mode's alike, written in a thread DOOR_SAVE_S after a change and at
+    the exit: a restart (every deploy) keeps it. The operator's own ways in are not in it: the Mini App (Telegram
+    signs them in) and a browser's session (its login is)."""
+
+    def __init__(self, path: str | os.PathLike | None = None, now: float | None = None):
+        self.path = Path(path) if path else None
+        now = time.time() if now is None else now
+        self.entries: list[dict] = []      # oldest first
+        self.since = now                   # when the log began (the file's, kept across restarts)
+        self.viewed = 0.0                  # when the operator last asked for it (0: never)
+        self.dirty = False                 # changed since it was written
+        self.timer: asyncio.TimerHandle | None = None
+        self.writing: asyncio.Future | None = None
+        self.failing = False               # the last write failed (said once until one works)
+        self.lock = threading.Lock()       # a thread's write and the exit's never interleave
+        if self.path is not None:
+            self.load(now)
+
+    # -- what came ---------------------------------------------------------------------------------------------
+    def note(self, kind: str, now: float, key: dict[str, str], device: str = "", shut: bool = False) -> dict:
+        """One more of a kind at the door: merged into the line of the same kind and `key` (its source, its device,
+        its account) whose last is within DOOR_MERGE_S[kind], a line of its own otherwise. `device` apart from the key:
+        a line of one source whose devices differ says so."""
+        window = DOOR_MERGE_S[kind]
+        for e in reversed(self.entries):
+            if e["kind"] == kind and all(e.get(k) == v for k, v in key.items()) and 0 <= now - e["last"] < window:
+                e["last"], e["n"] = now, min(e["n"] + 1, 10 ** 9)
+                if device and e.get("device") != device:
+                    e["device"] = "多种设备"
+                if shut:
+                    e["shut"] = True
+                break
+        else:
+            e = {"kind": kind, "at": now, "last": now, "n": 1, **key}
+            if kind in ("login", "bearer", "wrong"):
+                device = e.get("device") or device
+                e["device"] = device if device in DEVICES else "没报设备"
+            if kind == "wrong":
+                e["shut"] = shut
+            self.entries.append(e)
+            self.trim(now)
+        self.changed()
+        return e
+
+    def login(self, how: str, source: str, device: str, now: float) -> None:
+        """A sign-in with WEB_KEY: the login form's ("login", a line for each source and device in an hour) or a
+        Bearer header's ("bearer": it comes with every request, a line for each source in a day)."""
+        if how == "bearer":
+            self.note("bearer", now, {"source": source}, device)
+        else:
+            self.note("login", now, {"source": source, "device": device})
+
+    def wrong(self, source: str, device: str, now: float, shut: bool) -> None:
+        self.note("wrong", now, {"source": source}, device, shut)
+
+    def closed(self, now: float) -> None:
+        """Too many wrong keys from everywhere: every key refused unlooked at for a while (LOGIN_FAILS_CAP)."""
+        self.note("closed", now, {})
+
+    def telegram(self, uid: str, handle: str, name: str, now: float) -> None:
+        e = self.note("telegram", now, {"uid": uid})   # a line an account a day, named as it is now
+        e["handle"], e["name"] = handle, name
+
+    def trim(self, now: float) -> None:
+        """What is older than DOOR_DAYS goes; past DOOR_MAX lines the oldest wrong keys (then the oldest of any)."""
+        keep = now - DOOR_DAYS * 86400
+        if any(e["last"] < keep for e in self.entries):
+            self.entries = [e for e in self.entries if e["last"] >= keep]
+        while len(self.entries) > DOOR_MAX:
+            pool = [e for e in self.entries if e["kind"] == "wrong"] or self.entries
+            self.entries.remove(min(pool, key=lambda e: e["last"]))
+
+    # -- the reply ---------------------------------------------------------------------------------------------
+    def recent(self, now: float) -> list[dict]:
+        return sorted((e for e in self.entries if now - e["last"] < DOOR_DAYS * 86400), key=lambda e: -e["last"])
+
+    @staticmethod
+    def counts(recent: list[dict]) -> tuple[str, str]:
+        """The two parts' sums: those that got in, those that did not."""
+        logins = sum(e["n"] for e in recent if e["kind"] == "login")
+        programs = {e["source"] for e in recent if e["kind"] == "bearer"}
+        wrong = [e for e in recent if e["kind"] == "wrong"]
+        n_wrong = sum(e["n"] for e in wrong)
+        sources = {e["source"] for e in wrong}
+        shut = {e["source"] for e in wrong if e.get("shut")}
+        others = {e["uid"] for e in recent if e["kind"] == "telegram"}
+        closed = sum(1 for e in recent if e["kind"] == "closed")
+        came_in = f"用 WEB_KEY 登录 {logins} 次" + (f"，程序带 WEB_KEY 访问 {len(programs)} 个来源" if programs else "")
+        kept_out = (f"输错 {n_wrong} 次"
+                    + (f"（{len(sources)} 个来源" + (f"，{len(shut)} 个被挡过" if shut else "") + "）" if n_wrong > 1 else "")
+                    + (f"，别的 Telegram 账号 {len(others)} 个" if others else "")
+                    + (f"，登录全关过 {closed} 次" if closed else ""))
+        return came_in, kept_out
+
+    def line(self, e: dict) -> str:
+        when = beijing(e["at"])
+        if e["n"] > 1 and int(e["last"] // 60) != int(e["at"] // 60):
+            same_day = beijing(e["at"])[:5] == beijing(e["last"])[:5]
+            when += "–" + beijing(e["last"], day=not same_day)
+        new = "🆕 " if self.viewed and e["last"] > self.viewed else ""
+        kind, n = e["kind"], e["n"]
+        if kind == "login":
+            what = "✅ 用 WEB_KEY 登录" + (f" {n} 次" if n > 1 else "") + f" · {e['source']} · {e['device']}"
+        elif kind == "bearer":
+            what = f"🤖 程序带 WEB_KEY 访问接口 {n} 次 · {e['source']} · {e['device']}"
+        elif kind == "wrong":
+            what = (("⛔" if e.get("shut") else "❌") + f" 输错 {n} 次"
+                    + (f"，被挡过 {LOGIN_WINDOW_S // 60} 分钟" if e.get("shut") else "")
+                    + f" · {e['source']} · {e['device']}")
+        elif kind == "closed":
+            what = f"🚧 {LOGIN_WINDOW_S // 60} 分钟内各处共输错 {LOGIN_FAILS_CAP} 次：登录关了一阵，输对也进不来"
+        else:
+            who = " · ".join(part for part in (f"ID {e['uid']}", f"@{e['handle']}" if e.get("handle") else "",
+                                              f"名字「{e['name']}」" if e.get("name") else "") if part)
+            what = f"👤 别的 Telegram 账号打开控制台，没放行：{who}"
+        return f"{new}{when} {what}"
+
+    def brief(self, now: float) -> str:
+        """The health check's line."""
+        came_in, kept_out = self.counts(self.recent(now))
+        return f"最近 {DOOR_DAYS} 天：{came_in}；{kept_out}（点 🔐 登录记录 看明细）"
+
+    def text(self, now: float, seen: bool = True) -> str:
+        """The 🔐 登录记录 reply: those that got in, those that did not, newest first (each part DOOR_SHOWN lines), what
+        came since the operator last asked marked 🆕; `seen`: this is the operator asking."""
+        recent = self.recent(now)
+        came_in, kept_out = self.counts(recent)
+        began = f"从 {beijing(self.since)} 开始记，" if now - self.since < DOOR_DAYS * 86400 else f"最近 {DOOR_DAYS} 天，"
+        lines = [f"🔐 网页控制台登录记录（{began}新的在上）"]
+        if self.viewed:
+            fresh = sum(1 for e in recent if e["last"] > self.viewed)
+            lines.append(f"上次查看（{beijing(self.viewed)}）以来：" + (f"{fresh} 条有新动静，标了 🆕" if fresh else "没有新的"))
+        for title, sums, kinds in (("进来的", came_in, ("login", "bearer")),
+                                   ("没进来的", kept_out, ("wrong", "closed", "telegram"))):
+            part = [e for e in recent if e["kind"] in kinds]
+            lines += ["", f"【{title}】{sums}"]
+            lines += [self.line(e) for e in part[:DOOR_SHOWN]]
+            if len(part) > DOOR_SHOWN:
+                lines.append(f"……还有 {len(part) - DOOR_SHOWN} 条更早的没列出")
+        lines += ["",
+                  "来源是对方的 IP，设备按浏览器报的认，对照一下哪条是你自己。有不认识的登录：马上到 Railway 的 Variables 里"
+                  "换 WEB_KEY，所有已登录的浏览器都会退出。",
+                  "不记的：从 Telegram 菜单按钮打开（只认你的账号，免密码）、已登录的浏览器刷新页面；试过的密码也不记。"]
+        if seen:
+            self.viewed = now
+            self.changed()
+        return "\n".join(lines)
+
+    # -- the file ----------------------------------------------------------------------------------------------
+    def dump(self) -> bytes:
+        return json.dumps({"since": self.since, "viewed": self.viewed, "entries": self.entries},
+                          ensure_ascii=False, separators=(",", ":")).encode()
+
+    @staticmethod
+    def entry(raw: Any) -> dict | None:
+        """A line read back from the file, as the log would have made it; None for anything else."""
+        if not isinstance(raw, dict) or raw.get("kind") not in DOOR_MERGE_S:
+            return None
+        at, last, n = raw.get("at"), raw.get("last"), raw.get("n")
+        if not (finite(at) and finite(last) and at <= last and isinstance(n, int) and not isinstance(n, bool) and n >= 1):
+            return None
+        e: dict = {"kind": raw["kind"], "at": float(at), "last": float(last), "n": min(n, 10 ** 9)}
+        if e["kind"] in ("login", "bearer", "wrong"):
+            e["source"] = plain_source(raw.get("source"))
+            e["device"] = raw.get("device") if raw.get("device") in DEVICES else "没报设备"
+        if e["kind"] == "wrong":
+            e["shut"] = raw.get("shut") is True
+        if e["kind"] == "telegram":
+            uid = raw.get("uid")
+            if not (isinstance(uid, str) and uid.isascii() and uid.isdigit() and len(uid) <= 20):
+                return None
+            name = str(raw.get("name") or "")
+            cut = name.endswith("…")
+            e.update(uid=uid, handle=plain_handle(raw.get("handle")),
+                     name=plain_name(name.removesuffix("…")) + ("…" if cut and name.removesuffix("…") else ""))
+        return e
+
+    def load(self, now: float) -> None:
+        """The file's log, its lines checked one by one; one that cannot be read is said and a new log begun (it is
+        written over at the next change)."""
+        try:
+            raw = read_private(self.path, DOOR_FILE_MAX)
+        except FileNotFoundError:
+            return
+        data: Any = None
+        if raw is not None:
+            try:
+                data = json.loads(raw)
+            except (ValueError, RecursionError):
+                data = None
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            LOG.warning("网页控制台的登录记录 %s 读不了（坏了、太大或不是普通文件）：重新开始记", self.path.name)
+            return
+        if finite(data.get("since")) and data["since"] <= now:
+            self.since = float(data["since"])
+        if finite(data.get("viewed")) and 0 < data["viewed"] <= now:
+            self.viewed = float(data["viewed"])
+        self.entries = sorted((e for e in map(self.entry, data["entries"]) if e is not None), key=lambda e: e["at"])
+        self.trim(now)
+
+    def changed(self) -> None:
+        """Written DOOR_SAVE_S from now, in a thread (the trading loop is not held for the disk); not on a loop (a
+        test, a command line), by save() or at close()."""
+        self.dirty = True
+        if self.path is None or self.timer is not None or self.writing is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self.timer = loop.call_later(DOOR_SAVE_S, self.flush)
+
+    def flush(self) -> None:
+        self.timer = None
+        if not self.dirty or self.path is None or self.writing is not None:
+            return
+        data, self.dirty = self.dump(), False
+        self.writing = asyncio.ensure_future(asyncio.to_thread(self.write, data))
+        self.writing.add_done_callback(self.written)
+
+    def written(self, task: asyncio.Future) -> None:
+        self.writing = None
+        error = None if task.cancelled() else task.exception()
+        if task.cancelled() or error is not None:
+            self.dirty = True      # tried again with the next change, and at the exit (not over and over on a full disk)
+            if error is not None:
+                self.said(error)
+            return
+        self.failing = False
+        if self.dirty:             # changed while it was written
+            self.changed()
+
+    def said(self, error: BaseException) -> None:
+        if not self.failing:
+            LOG.warning("网页控制台的登录记录没写进 %s：%s", self.path.name if self.path else "?", error)
+        self.failing = True
+
+    def write(self, data: bytes) -> None:
+        with self.lock:
+            write_private(self.path, data)
+
+    def save(self) -> bool:
+        """Written now (the exit's, a test's): whether it was."""
+        if self.path is None:
+            return True
+        data, self.dirty = self.dump(), False
+        try:
+            self.write(data)
+        except OSError as error:
+            self.dirty = True
+            self.said(error)
+            return False
+        self.failing = False
+        return True
+
+    async def close(self) -> None:
+        """What is not written yet is, before the process ends: the write under way waited for (CLOSE_S), then the
+        rest (CLOSE_S too: a disk that hangs does not hold the exit)."""
+        if self.writing is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(self.writing), CLOSE_S)
+        if self.timer is not None:   # (the write's end may have set one)
+            self.timer.cancel()
+            self.timer = None
+        if self.dirty and self.writing is None and self.path is not None:
+            data, self.dirty = self.dump(), False
+            try:
+                await asyncio.wait_for(asyncio.to_thread(self.write, data), CLOSE_S)
+            except Exception as error:
+                self.dirty = True
+                self.said(error)
+            else:
+                self.failing = False
+
+
 class WebServer:
     """`app` is the console back end (console.Console): report(), settings(), orders(tab, coin, limit), and the
     coroutines review(query), price_detail(query), csv(kind, query), xlsx(query) (query: the review's filter: time,
     coins, sort), change(body) and action(body). `alert(text)` tells the operator (Telegram) who is at the door: wrong
-    keys, a sign-in with the key, another Telegram account opening the console."""
+    keys, a sign-in with the key, another Telegram account opening the console. `door` keeps them for the 🔐 登录记录
+    button (DoorLog; one in memory alone when none is given)."""
 
     def __init__(self, port: int, app: Any, web_key: str = "", bot_token: str = "", admin_id: str = "", host: str = "0.0.0.0",
-                 session_secret: bytes | None = None, alert: Callable[[str], Any] | None = None):
+                 session_secret: bytes | None = None, alert: Callable[[str], Any] | None = None, door: DoorLog | None = None):
         self.port, self.host = port, host
         self.app = app
         self.web_key, self.bot_token, self.admin_id = web_key, bot_token, admin_id
         self.secret = session_secret or os.urandom(32)   # the sessions' signing secret (main keeps one in a file)
         self.alert = alert
+        self.door = door if door is not None else DoorLog()
         self.server: asyncio.base_events.Server | None = None
         self.fails: dict[str, collections.deque[float]] = {}   # source -> when its keys were wrong (a login, a Bearer
         self.fails_all: collections.deque[float] = collections.deque()   # header), oldest first; all sources' together
@@ -292,6 +659,7 @@ class WebServer:
                 await asyncio.wait_for(self.server.wait_closed(), CLOSE_S)
             except asyncio.TimeoutError:
                 LOG.warning("网页控制台：还有连接没断开，不等了")
+        await self.door.close()   # the door's log as it is now (the wrong keys of the connections just closed too)
 
     def telegram(self, headers: dict[str, str], now: float | None = None) -> dict | None:
         """The Telegram account a request's Mini App initData is signed for (telegram_user), None without one."""
@@ -361,11 +729,12 @@ class WebServer:
         key that the door is shut for everyone, not that they mistyped too often (it said so to both)."""
         return self._json(429, {"error": "too many attempts", "why": why})
 
-    def failed(self, source: str, now: float) -> None:
-        """A wrong key (a login's, a Bearer header's, a login's body that never came): counted against its source and
-        told to the operator, at once or when the wait since the last notice ends. The ones that left the window go
-        first: a login whose body never came is counted LOGIN_READ_S after locked() was asked, and what went stale
-        meanwhile made twenty of nineteen (a notice that the source was shut out, and it was not)."""
+    def failed(self, source: str, now: float, device: str = "") -> None:
+        """A wrong key (a login's, a Bearer header's, a login's body that never came): counted against its source,
+        kept in the door's log (with `device`, device_of's) and told to the operator, at once or when the wait since
+        the last notice ends. The ones that left the window go first: a login whose body never came is counted
+        LOGIN_READ_S after locked() was asked, and what went stale meanwhile made twenty of nineteen (a notice that
+        the source was shut out, and it was not)."""
         mine = self.fails.setdefault(source, collections.deque())
         for old in (mine, self.fails_all):
             while old and now - old[0] >= LOGIN_WINDOW_S:
@@ -382,6 +751,9 @@ class WebServer:
             self.alerted_at = 0.0                   # (the wrong keys since waited the step out besides their hour)
         wait = self.alerted_at + self.alert_gap() - now
         shut = len(mine) >= LOGIN_FAILS_MAX
+        self.door.wrong(source, device, now, shut)
+        if len(self.fails_all) >= LOGIN_FAILS_CAP:
+            self.door.closed(now)
         if shut and (source in self.shut_new or len(self.shut_new) < ALERT_SOURCES):
             self.shut_new[source] = None            # named in the next notice, whenever that goes
         # this one shut its source out: told at once, the first time in a run (it waited with the rest, up to an hour)
@@ -493,6 +865,7 @@ class WebServer:
         """A sign-in with WEB_KEY, told to the operator (12-16: none was, and a key someone else got hold of signed in
         unseen): every login of the form, and a Bearer header's source once a day (it comes with every request)."""
         device = device_of(headers.get("user-agent", ""))
+        self.door.login(how, source, device, now)   # every one, told or not (the notices are rationed)
         change = "不是你的话：马上换一个 WEB_KEY（Railway 的 Variables 里），已登录的会话会全部失效"
         if how == "bearer":
             if self.fresh("bearer", source, now):
@@ -509,15 +882,18 @@ class WebServer:
         for each account (12-16: not a word). The bot's menu button is set in the admin's chat alone, so this is
         mostly the operator's own other account, or a TELEGRAM_CHAT_ID that is not their user id: the notice names
         the id that came. What is not Telegram's word (anyone can send that; no `user`) is told to no one."""
-        if not (user and self.alert):
+        if not user:
             return
         uid = str(user.get("id", ""))
-        if not (uid.isascii() and uid.isdigit()) or uid in admin_ids(self.admin_id) or not self.fresh("telegram", uid, now):
+        if not (uid.isascii() and uid.isdigit() and len(uid) <= 20) or uid in admin_ids(self.admin_id):
             return
-        handle = str(user.get("username") or "")
-        handle = f"@{handle}" if handle.isascii() and handle.replace("_", "").isalnum() and len(handle) <= 32 else ""
+        handle = plain_handle(user.get("username"))
         name = plain_name(" ".join(str(user.get(k) or "") for k in ("first_name", "last_name")))
-        who = "，".join(part for part in (f"ID {uid}", handle, f"名字「{name}」（对方自己起的）" if name else "") if part)
+        self.door.telegram(uid, handle, name, now)   # kept whether or not it is told (once a day an account)
+        if not (self.alert and self.fresh("telegram", uid, now)):
+            return
+        who = "，".join(part for part in (f"ID {uid}", f"@{handle}" if handle else "", f"名字「{name}」（对方自己起的）" if name else "")
+                       if part)
         self.say(f"🔐 网页控制台：别的 Telegram 账号从机器人打开了控制台，没放行：{who}。没有 WEB_KEY 它就看不到数据、也操作不了。"
                  "是你自己的号的话：免密码只认 TELEGRAM_ADMIN_IDS（没填就是 TELEGRAM_CHAT_ID）里的用户 ID，核对一下。"
                  "同一个账号一天内不再提醒")
@@ -591,7 +967,7 @@ class WebServer:
             if why := self.lock_why(source, now):   # so it could be guessed at full speed)
                 return self.shut_out(why), ""
             if not (self.web_key and same(bearer[7:].strip(), self.web_key)):
-                self.failed(source, now)
+                self.failed(source, now, device_of(headers.get("user-agent", "")))
                 return self._json(401, {"error": "sign in", "web_key": bool(self.web_key)}), ""
         user = self.telegram(headers, now)   # read once: the sign-in, and the notice of an account that is no admin
         how = self.signed_in_as(user, headers)
@@ -619,7 +995,7 @@ class WebServer:
             if why := self.lock_why(source, now):   # locked while its body was on the way
                 return self.shut_out(why)
             if not self.web_key or not same(key, self.web_key):
-                self.failed(source, now)
+                self.failed(source, now, device_of(headers.get("user-agent", "")))
                 return self._json(401, {"error": "wrong key", "told": bool(self.alert)})
             cookie = (f"{COOKIE}={session_token(self.web_key, self.secret, int(now))}; Path=/; Max-Age={SESSION_S}; HttpOnly; "
                       "Secure; SameSite=Lax")
@@ -770,7 +1146,7 @@ class WebServer:
                     except (asyncio.TimeoutError, asyncio.IncompleteReadError):
                         # a key that never came is a wrong one: counted, refused like any (audit 12-09: 4 addresses
                         # held every login place this way, never counted nor told)
-                        self.failed(source, time.time())
+                        self.failed(source, time.time(), device_of(headers.get("user-agent", "")))
                         raise
                     status, ctype, payload, extra = await self.route(method, parts, headers, body)
             else:   # signed in (or a login with no body): the body within REQUEST_READ_S

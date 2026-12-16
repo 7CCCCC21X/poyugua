@@ -3,9 +3,10 @@
 Buttons:
     the menu button (left of the input)   opens the web console inside Telegram (a Mini App, signed in by
                                           Telegram) when the service has a public domain; the command list otherwise
-    the keyboard under the input          📊 状态  🩺 体检 / 🔎 探测  🌐 网页 / ⏸ 暂停  ▶️ 恢复
+    the keyboard under the input          📊 状态  🩺 体检  🧾 拒单 / 📈 复盘  📤 导出  🔎 探测 / 🌐 网页  ⏸ 暂停  ▶️ 恢复 /
+                                          🔐 登录记录
     ⏸ 暂停                               asks first (an inline 确认 / 取消), then withdraws every resting order
-Commands: /status /check /probe [h] /web /pause /resume /help — obeyed only in TELEGRAM_CHAT_ID and only from a user
+Commands: /status /check /probe [h] /web /logins /pause /resume /help — obeyed only in TELEGRAM_CHAT_ID and only from a user
 in TELEGRAM_ADMIN_IDS (by default the private chat's own user): in a group, a member who is not an admin is ignored.
 """
 from __future__ import annotations
@@ -35,8 +36,10 @@ BUTTONS = {  # keyboard button text -> command
     "📈 复盘": "/review",
     "📤 导出": "/export",
     "🧾 拒单": "/rejects",
+    "🔐 登录记录": "/logins",
 }
 COMMANDS = [("status", "状态"), ("check", "体检"), ("probe", "只读探测接下来的场次"), ("web", "打开网页控制台"),
+            ("logins", "网页控制台登录记录：谁登录了、谁输错了密码（最近 30 天）"),
             ("pause", "暂停并撤掉全部挂单"), ("resume", "恢复挂单"), ("review", "复盘：/review 今天、/review 昨天、/review 7（近 7 天）、/review 11-18 11-20、/review 更新（上次更新起）、/review btc"),
             ("export", "导出复盘 Excel（点按钮选时间）：/export 昨天、/export 7、/export 11-18 11-20、/export 更新（上次更新起）；/export csv = CSV 文件"),
             ("rejects", "拒单：真实原因、证据和现场检测（/rejects 1 = 最近 1 小时）"),
@@ -51,14 +54,15 @@ REPORT_BUTTONS = ("set_", "chk_", "exp_", "rev_", "day_")   # buttons under a re
 CANCEL = "cancel"
 UPDATES_AT_ONCE = 4       # commands and taps handled at once: a slow one (an export, a withdrawal) does not hold the others
 UPDATES_WAITING = 50      # ...the others waiting their turn, in order; past that one is answered busy (never waited for)
-PRIORITY = {"/pause", "/resume", "/status", "/preopen", "/" + CONFIRM_PAUSE, "/" + CONFIRM_RESUME}   # ...and these
+PRIORITY = {"/pause", "/resume", "/status", "/preopen", "/logins", "/" + CONFIRM_PAUSE, "/" + CONFIRM_RESUME}   # ...and these
                           # (and their confirmations, 取消 too) are not held by slow ones at all: they take no turn
                           # (audit 12-08: four slow taps held ⏸ back, and a resume confirmation queued behind them)
 CALLBACK_WAIT_S = 5.0     # a tap's result waited for this long before the tap is answered "处理中…" (Telegram drops an
                           # answer later than about 15 s, and the button spins till then); the result follows
 
-HELP = ("按钮：📊 状态、🩺 体检、🧾 拒单、📈 复盘、📤 导出、🔎 探测、🌐 网页、⏸ 暂停（会先确认）、▶️ 恢复；左下角菜单按钮打开网页控制台。\n"
-        "命令：/status 状态 /check 体检 /rejects [小时] 拒单原因 /probe [小时] 只读探测 /review [时间] [币种] 复盘 /export [时间] 导出复盘 Excel（/export csv = CSV 文件；对账用 /export 账本、/export 成交） /web 网页 "
+HELP = ("按钮：📊 状态、🩺 体检、🧾 拒单、📈 复盘、📤 导出、🔎 探测、🌐 网页、🔐 登录记录、⏸ 暂停（会先确认）、▶️ 恢复；"
+        "左下角菜单按钮打开网页控制台。\n"
+        "命令：/status 状态 /check 体检 /rejects [小时] 拒单原因 /probe [小时] 只读探测 /review [时间] [币种] 复盘 /export [时间] 导出复盘 Excel（/export csv = CSV 文件；对账用 /export 账本、/export 成交） /web 网页 /logins 网页控制台登录记录 "
         "/days [时间] [币种] 每日盈亏 /deposits [时间] 充值提现记录 /pause 暂停并撤单 /resume 恢复 /help 本说明\n"
         "时间可以写：今天、昨天、7（近 7 天：今天和之前 6 天）、11-20（那一天）、11-18 11-20（这几天）")
 
@@ -112,9 +116,12 @@ class Telegram:
         self.tapping: set[tuple[Any, str]] = set()   # (message, button) taps being handled: the same tap again waits
 
     def keyboard(self) -> dict:
+        # 🔐 登录记录 (12-16) on a row of its own: the other buttons stay where the hand knows them, and its four
+        # letters would not fit a quarter of a phone's width
         return {"keyboard": [[{"text": "📊 状态"}, {"text": "🩺 体检"}, {"text": "🧾 拒单"}],
                              [{"text": "📈 复盘"}, {"text": "📤 导出"}, {"text": "🔎 探测"}],
-                             [{"text": "🌐 网页"}, {"text": "⏸ 暂停"}, {"text": "▶️ 恢复"}]],
+                             [{"text": "🌐 网页"}, {"text": "⏸ 暂停"}, {"text": "▶️ 恢复"}],
+                             [{"text": "🔐 登录记录"}]],
                 "resize_keyboard": True, "is_persistent": True}
 
     def send(self, text: str, key: str = "", markup: dict | None = None) -> None:
