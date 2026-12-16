@@ -150,14 +150,34 @@ class Ledger:
                "SELECT key, start, data FROM archive WHERE (start, key) > (?, ?) AND start < ? "
                "ORDER BY start, key LIMIT ?")
         end = lo if newest_first else hi
-        while True:
-            with self.lock:
-                rows = self.conn.execute(sql, (at, key, end, batch)).fetchall()
-            for _, _, data in rows:
-                yield json.loads(data)
-            if len(rows) < batch:
-                return
-            key, at = rows[-1][0], rows[-1][1]
+        own = self.reader()
+        try:
+            while True:
+                if own is not None:
+                    rows = own.execute(sql, (at, key, end, batch)).fetchall()
+                else:
+                    with self.lock:
+                        rows = self.conn.execute(sql, (at, key, end, batch)).fetchall()
+                for _, _, data in rows:
+                    yield json.loads(data)
+                if len(rows) < batch:
+                    return
+                key, at = rows[-1][0], rows[-1][1]
+        finally:
+            if own is not None:
+                own.close()
+
+    def reader(self) -> sqlite3.Connection | None:
+        """A connection for one reading thread of its own, read-only: the file is in WAL mode, where readers and the
+        writer do not wait for each other (12-16: the review threads read under the writer's lock, and the trading
+        loop's saves waited for each batch: half a second with two exports at once, seconds with eight). None for a
+        database in memory, or where it cannot be opened: read under the lock."""
+        if self.path == ":memory:":
+            return None
+        try:
+            return sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, check_same_thread=False)
+        except sqlite3.Error:
+            return None
 
     def mark_foreign(self) -> int:
         """改绑: every archived record is the other account's — counted nowhere in this one's review, claimed nowhere

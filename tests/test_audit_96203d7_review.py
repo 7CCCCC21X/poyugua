@@ -371,7 +371,8 @@ class ReviewCacheTest(unittest.IsolatedAsyncioTestCase):
 class SendGapTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_send_keeps_a_later_sends_time(self):
         """Two files sent from the page at once: on 96203d7 the first one's failure put back the time before it over the
-        second's, and a third a second after the second went out with no gap."""
+        second's, and a third a second after the second went out with no gap. From 12-16 one is made at a time, and the
+        gap counts from the hand-over."""
         sent, t = [], [1000.0]
         c, e, clock = console_of(self, T0 + 300 * 40, send_file=lambda name, data, caption="": sent.append(name))
         release, calls = asyncio.Event(), []
@@ -386,13 +387,16 @@ class SendGapTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(console_mod, "time", types.SimpleNamespace(monotonic=lambda: t[0])):
             first = asyncio.create_task(c.send_export({"range": "all"}))
             await until(self, lambda: calls, "the first send is making its file")
-            t[0] = 1006.0                                                  # the second, 6 s later: sent
-            await c.send_export({"range": "all"})
+            t[0] = 1006.0                                                  # the second, 6 s later, the first not made yet
+            with self.assertRaisesRegex(ValueError, "上一份还在生成"):
+                await c.send_export({"range": "all"})
             release.set()
             with self.assertRaises(ValueError):
                 await first
-            t[0] = 1007.0                                                  # a third, 1 s after the second
-            with self.assertRaisesRegex(ValueError, "刚发过一份"):          # was: sent
+            t[0] = 1007.0                                                  # the first failed: no wait for the next
+            await c.send_export({"range": "all"})
+            t[0] = 1008.0                                                  # one second after that one went
+            with self.assertRaisesRegex(ValueError, "刚发过一份"):
                 await c.send_export({"range": "all"})
         self.assertEqual(sent, ["f.xlsx"])
 

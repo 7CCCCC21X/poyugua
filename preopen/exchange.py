@@ -1081,6 +1081,10 @@ class LiveExchange:
         """The FAILED trades' shares by order id, as the last trade_log of this market saw them."""
         return self.failed_seen.pop(condition_id, {})
 
+    def failed_of(self, condition_id: str) -> dict[str, D]:
+        """The same, left for the settlement (the engine's read of one order's trades: engine.trades_of)."""
+        return dict(self.failed_seen.get(condition_id) or {})
+
     async def account_trades(self, after: float | None = None, before: float | None = None) -> list[dict]:
         """This account's trades as the exchange lists them, every status (MATCHED, MINED, CONFIRMED, RETRYING, FAILED),
         matched from `after` to `before` (epoch seconds; None: no bound), the oldest first, each a plain dict without the
@@ -1330,6 +1334,9 @@ class PaperExchange:
     def failed_fills(self, condition_id: str) -> dict[str, D]:
         rows = {**self.gone, **self.book}
         return {oid: sh for oid, sh in self.failed_log.items() if oid in rows and rows[oid].market == condition_id}
+
+    def failed_of(self, condition_id: str) -> dict[str, D]:
+        return self.failed_fills(condition_id)
 
     async def balance(self) -> D:
         if self.fail_balance is not None:

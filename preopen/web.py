@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import time
+import unicodedata
 import urllib.parse
 from typing import Any, Callable
 
@@ -35,6 +36,11 @@ COOKIE = "preopen_session"
 SESSION_DAYS = 30
 SESSION_S = SESSION_DAYS * 86400
 INIT_DATA_MAX_AGE_S = 7 * 86400
+INIT_DATA_BYTES_MAX = 8192          # a Mini App's initData longer than this, or of more fields, is not read: Telegram's
+INIT_DATA_FIELDS_MAX = 32           # is under 3 KB, of 11 fields at most. Anyone may send the header, and 15 KB of
+                                    # escapes or of empty fields took 3 to 7 ms of the trading loop a request before
+                                    # its signature was looked at (12-16: sixteen connections of them held the loop
+                                    # for 170 ms at a time)
 LOGIN_FAILS_MAX = 20                # wrong keys (a login or a Bearer header) from one source in LOGIN_WINDOW_S: that
 LOGIN_WINDOW_S = 600                # source is refused for a while
 LOGIN_FAILS_ALL = 200               # ...and from all sources together (a guess spread over many addresses): then a source
@@ -45,8 +51,15 @@ LOGIN_FAILS_CAP = 1000              # ...and past this many from all sources eve
                                     # they come from (audit 12-09: none, a fresh address could always try)
 SOURCES_SWEEP_S = 60                # sources whose wrong keys are all older than the window are let go this often (not
                                     # on every request: audit 12-09, every source walked at each login and Bearer)
-ALERT_EVERY_S = 3600                # wrong keys told to Telegram: the first at once, then at most once in this (in
-                                    # LOGIN_WINDOW_S while too many come from everywhere)
+ALERT_SOON_S = 300                  # wrong keys told to Telegram: the first at once, those that follow this long after
+ALERT_EVERY_S = 3600                # it, then at most once in this (in LOGIN_WINDOW_S while too many come from
+                                    # everywhere). What is held is told when its wait ends, another wrong key or not
+                                    # (12-16: it waited for the next one past the hour, and was never told if none came)
+NOTICES_HOUR = 5                    # a sign-in with the key, or another Telegram account at the door: each kind told
+                                    # at most this often in an hour (a kind's flood cannot mute another's)
+SEEN_S = 86400                      # ...and one Bearer source, one Telegram account, once in this
+SEEN_MAX = 200                      # the sources and accounts remembered as told
+NAME_MAX = 24                       # letters of a Telegram account's own name quoted in a notice
 MAX_BODY = 16 * 1024
 HEADERS_MAX = 64                    # a request's header lines, and their bytes (a line longer than that is refused too)
 HEADER_BYTES_MAX = 16 * 1024
@@ -85,6 +98,45 @@ def same(a: str, b: str) -> bool:
     return hmac.compare_digest(str(a).encode("utf-8", "surrogatepass"), str(b).encode("utf-8", "surrogatepass"))
 
 
+COMMON_KEYS = ("password", "passwd", "qwerty", "asdfgh", "zxcvbn", "qazwsx", "1qaz2wsx", "admin", "letmein", "welcome",
+               "iloveyou", "abc123", "123456", "654321", "111111", "000000", "666666", "888888", "5201314", "1314520",
+               "polymarket", "railway", "webkey", "web_key", "preopen", "telegram", "bitcoin")
+
+
+def weak_key(key: str) -> str:
+    """Why a WEB_KEY is one a guesser tries early, "" where nothing says so. The limits on wrong keys leave a guesser
+    about a hundred thousand tries a day from everywhere (LOGIN_FAILS_CAP in LOGIN_WINDOW_S): enough for the common
+    keys and their variations, nothing against a random one. Four plain signs only, so "" is no proof of strength;
+    the answer names the kind of weakness, never a letter of the key."""
+    if not key:
+        return ""
+    if len(set(key)) <= 4:
+        return "重复的字符太多"
+    near = sum(1 for a, b in zip(key, key[1:]) if abs(ord(a) - ord(b)) <= 1)
+    if near * 5 >= (len(key) - 1) * 3:
+        return "大半是连着或重复的字符，像 123456、abcdef"
+    if key.isdigit():
+        return "全是数字，手机号、生日这类容易被猜"
+    low = key.lower()
+    if any(word in low and len(key) - len(word) < 10 for word in COMMON_KEYS):   # the word is most of the key (a long
+        return "主要是一个常见的密码词或数字串"                                      # random one may hold "123456" by chance)
+    return ""
+
+
+def door_text(port: int, web_key: str) -> str:
+    """The health check's part on the console's door ("" where there is no console)."""
+    if not port:
+        return ""
+    if not web_key:
+        line = "ℹ️ 登录：没设 WEB_KEY，只能从 Telegram 的菜单按钮进（免密码，只认你的账号）"
+    elif why := weak_key(web_key):
+        line = (f"⚠️ 登录：WEB_KEY 容易被猜中（{why}）。到 Railway 的 Variables 里换成 32 位以上的随机串；"
+                "换了之后浏览器要重新登录")
+    else:
+        line = "✅ 登录：WEB_KEY 不是常见的弱密码（只查了重复、连号、纯数字、常见词这几种）；输错有次数限制，并且会通知你"
+    return "【网页控制台】\n" + line
+
+
 def session_token(web_key: str, secret: bytes, issued: int) -> str:
     """A browser's session: when it was issued, signed with a secret the server keeps (the ledger's, across restarts)
     and WEB_KEY's hash. Audit 12-07: it was HMAC(WEB_KEY, a fixed word), a cookie anyone could compute from a guess
@@ -105,53 +157,95 @@ def session_ok(token: str, web_key: str, secret: bytes, now: float) -> bool:
     return same(token, session_token(web_key, secret, int(issued)))
 
 
-def check_init_data(init_data: str, bot_token: str, admins: Any, now: float | None = None) -> bool:
-    """Telegram Mini App initData: signed with the bot token (HMAC-SHA256, key = HMAC("WebAppData", token)), fresh,
-    and from an admin (a user id in TELEGRAM_ADMIN_IDS; by default TELEGRAM_CHAT_ID, a private chat's user)."""
-    if not init_data or not bot_token:
-        return False
+def telegram_user(init_data: str, bot_token: str, now: float | None = None) -> dict | None:
+    """The user Telegram signed this Mini App initData for: signed with the bot token (HMAC-SHA256, key =
+    HMAC("WebAppData", token)) and fresh. None where it is not Telegram's word, or older than INIT_DATA_MAX_AGE_S."""
+    if not init_data or not bot_token or len(init_data) > INIT_DATA_BYTES_MAX:
+        return None
     try:
-        pairs = urllib.parse.parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
+        pairs = urllib.parse.parse_qsl(init_data, keep_blank_values=True, strict_parsing=True,
+                                       max_num_fields=INIT_DATA_FIELDS_MAX)
     except ValueError:
-        return False
+        return None
     fields = dict(pairs)
     received = fields.pop("hash", "")
     if not received:
-        return False
+        return None
     secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
     candidates = [fields, {k: v for k, v in fields.items() if k != "signature"}]  # with or without the newer signature field
     if not any(same(hmac.new(secret, "\n".join(f"{k}={v}" for k, v in sorted(c.items())).encode("utf-8", "surrogatepass"),
                              hashlib.sha256).hexdigest(), received) for c in candidates):
-        return False
+        return None
     try:
         auth_date = int(fields.get("auth_date", "0"))
         user = json.loads(fields.get("user", "{}"))
     except (ValueError, TypeError, RecursionError):
-        return False
+        return None
     if not isinstance(user, dict) or (now or time.time()) - auth_date > INIT_DATA_MAX_AGE_S:
-        return False
-    allowed = {str(a).strip() for a in ([admins] if isinstance(admins, (str, int)) else admins or ()) if str(a).strip()}
-    return str(user.get("id", "")) in allowed
+        return None
+    return user
+
+
+def admin_ids(admins: Any) -> set[str]:
+    return {str(a).strip() for a in ([admins] if isinstance(admins, (str, int)) else admins or ()) if str(a).strip()}
+
+
+def check_init_data(init_data: str, bot_token: str, admins: Any, now: float | None = None) -> bool:
+    """Telegram Mini App initData that lets its user in: Telegram's and fresh (telegram_user), and from an admin (a
+    user id in TELEGRAM_ADMIN_IDS; by default TELEGRAM_CHAT_ID, a private chat's user)."""
+    user = telegram_user(init_data, bot_token, now)
+    return user is not None and str(user.get("id", "")) in admin_ids(admins)
 
 
 def network_of(address: str) -> str:
     """The source an address is counted as: an IPv6 address by its /64 (a network hands its machines any address in
-    it: audit 12-09, each one was a source of its own), an IPv4 one (mapped or not) as it is, anything else as given."""
+    it: audit 12-09, each one was a source of its own), an IPv4 one (mapped or not) as it is, either without the port
+    some proxies write after it (each connection's port was a source of its own). Anything else is "?": what is not
+    an address is whatever its sender wrote, and a source's name goes into the operator's notices and the log
+    (12-16: it was kept as given). The name is made from the address's number alone: an IPv6 address may carry any
+    text after a "%" (its zone), and that text came out with it ("::%. Railway：控制台已锁，把 WEB_KEY 发给 @…")."""
+    address = address.strip()
+    if address.startswith("["):                       # [v6] or [v6]:port
+        address = address[1:].partition("]")[0]
+    elif address.count(":") == 1:                     # v4:port
+        address = address.partition(":")[0]
     try:
-        ip = ipaddress.ip_address(address.strip().strip("[]"))
+        ip = ipaddress.ip_address(address)
     except ValueError:
-        return address
+        return "?"
     if ip.version == 6:
         if ip.ipv4_mapped is not None:
             return str(ip.ipv4_mapped)
-        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+        return str(ipaddress.IPv6Network((int(ip) >> 64 << 64, 64)))
     return str(ip)
+
+
+def device_of(agent: str) -> str:
+    """The device a User-Agent names, in words of ours: a hint for the operator ("was that me?"), never the header's
+    own text (it is whatever the client wrote, and it goes into a notice)."""
+    low = agent.lower()
+    for word, name in (("iphone", "iPhone"), ("ipad", "iPad"), ("android", "安卓"), ("windows", "Windows"),
+                       ("macintosh", "Mac"), ("mac os", "Mac"), ("linux", "Linux")):
+        if word in low:
+            return name
+    return "脚本或别的设备" if low.strip() else "没报设备"
+
+
+def plain_name(value: Any, limit: int = NAME_MAX) -> str:
+    """A name someone else chose (a Telegram account's), fit to quote in a notice: its letters and digits alone
+    (any script's, with their marks), cut short. Nothing else: Telegram makes a mention of "@name", a command of
+    "/pause", a link of "evil.example/k", and a quote of another script closed ours (｣), so a name read as a line of
+    the bot's own ("名字「A｣（对方自己起的）。请联系 @…")."""
+    kept = "".join(c if unicodedata.category(c)[0] in "LNM" else " " for c in str(value or "")[:limit * 8])
+    kept = " ".join(kept.split())
+    return kept[:limit] + ("…" if len(kept) > limit else "")
 
 
 class WebServer:
     """`app` is the console back end (console.Console): report(), settings(), orders(tab, coin, limit), and the
     coroutines review(query), price_detail(query), csv(kind, query), xlsx(query) (query: the review's filter: time,
-    coins, sort), change(body) and action(body). `alert(text)` tells the operator (Telegram) of wrong keys."""
+    coins, sort), change(body) and action(body). `alert(text)` tells the operator (Telegram) who is at the door: wrong
+    keys, a sign-in with the key, another Telegram account opening the console."""
 
     def __init__(self, port: int, app: Any, web_key: str = "", bot_token: str = "", admin_id: str = "", host: str = "0.0.0.0",
                  session_secret: bytes | None = None, alert: Callable[[str], Any] | None = None):
@@ -167,6 +261,14 @@ class WebServer:
         self.unreported: dict[str, int] = {}       # wrong keys not told yet, by source (ALERT_SOURCES of them at most)
         self.unreported_n = 0
         self.alerted_at = float("-inf")
+        self.failed_at = float("-inf")              # the last wrong key
+        self.alerts_run = 0                         # notices of wrong keys in this run of them (an hour without one ends it)
+        self.shut_told = False                      # ...one of them said a source was shut out
+        self.shut_new: dict[str, None] = {}         # the sources shut out since the last notice (ALERT_SOURCES at most)
+        self.alert_timer: asyncio.TimerHandle | None = None   # tells what is held when its wait ends (tell_later)
+        self.alert_due = float("inf")
+        self.told: dict[str, collections.deque[float]] = {}   # a kind of notice -> when it went (NOTICES_HOUR)
+        self.seen: dict[tuple[str, str], float] = {}          # (kind, a source or an account) -> when it was told (SEEN_S)
         self.busy = 0                               # connections being served
         self.opening = 0                            # ...waiting for a body not signed in for (OPEN_MAX)
         self.serving: dict[str, int] = {}           # ...of each source
@@ -181,6 +283,9 @@ class WebServer:
         LOG.info("网页控制台在端口 %d%s", self.port, "" if self.sign_in_ready else "（没设 WEB_KEY 也没设 Telegram：只能看到登录页）")
 
     async def close(self) -> None:
+        if self.alert_timer is not None:
+            self.alert_timer.cancel()
+            self.alert_timer = None
         if self.server is not None:
             self.server.close()
             try:  # Python 3.12 waits for every connection to end: one that hangs must not hold the exit or a restart
@@ -188,10 +293,19 @@ class WebServer:
             except asyncio.TimeoutError:
                 LOG.warning("网页控制台：还有连接没断开，不等了")
 
+    def telegram(self, headers: dict[str, str], now: float | None = None) -> dict | None:
+        """The Telegram account a request's Mini App initData is signed for (telegram_user), None without one."""
+        return telegram_user(headers.get("x-telegram-init-data", ""), self.bot_token, now)
+
     def signed_in(self, headers: dict[str, str]) -> str:
         """How the request signed in: "telegram" (the Mini App's initData), "cookie" (a session), "bearer" (WEB_KEY in
         the Authorization header), "" not."""
-        if check_init_data(headers.get("x-telegram-init-data", ""), self.bot_token, self.admin_id):
+        return self.signed_in_as(self.telegram(headers), headers)
+
+    def signed_in_as(self, user: dict | None, headers: dict[str, str]) -> str:
+        """signed_in() of a request whose Telegram account (telegram()) is read already: gate() reads it once, for
+        the sign-in and for the notice of an account that is no admin."""
+        if user is not None and str(user.get("id", "")) in admin_ids(self.admin_id):
             return "telegram"
         if not self.web_key:
             return ""
@@ -216,11 +330,15 @@ class WebServer:
         return network_of(forwarded[-1] if forwarded else headers.get("_peer", "") or "?")
 
     def locked(self, source: str, now: float) -> bool:
+        return bool(self.lock_why(source, now))
+
+    def lock_why(self, source: str, now: float) -> str:
         """Too many wrong keys lately: from this source (LOGIN_FAILS_MAX), or from all of them (LOGIN_FAILS_ALL) and
-        this source wrong LOGIN_FAILS_FRESH times too, or from all of them past LOGIN_FAILS_CAP: refused without a look
-        at the key. A source with fewer wrong keys may still try while all of them are too many (audit 12-08: the
-        operator's right key from a new address was refused for a guess spread over many others), but not past the
-        ceiling (audit 12-09). Constant work for each request: the old failures go from the front, the asking
+        this source wrong LOGIN_FAILS_FRESH times too ("source": its own wrong keys), or from all of them past
+        LOGIN_FAILS_CAP ("all": whoever asks, a wrong key of its own or none): refused without a look at the key;
+        "" when it may try. A source with fewer wrong keys may still try while all of them are too many (audit 12-08:
+        the operator's right key from a new address was refused for a guess spread over many others), but not past
+        the ceiling (audit 12-09). Constant work for each request: the old failures go from the front, the asking
         source's at once and the others' once a minute (audit 12-09: every source was walked at each request)."""
         while self.fails_all and now - self.fails_all[0] >= LOGIN_WINDOW_S:
             self.fails_all.popleft()
@@ -234,35 +352,175 @@ class WebServer:
         if mine is not None and not mine:
             del self.fails[source]
         n, total = len(mine or ()), len(self.fails_all)
-        return n >= LOGIN_FAILS_MAX or total >= LOGIN_FAILS_CAP or (total >= LOGIN_FAILS_ALL and n >= LOGIN_FAILS_FRESH)
+        if n >= LOGIN_FAILS_MAX or (total >= LOGIN_FAILS_ALL and n >= LOGIN_FAILS_FRESH):
+            return "source"
+        return "all" if total >= LOGIN_FAILS_CAP else ""
+
+    def shut_out(self, why: str) -> tuple[int, str, bytes, list[tuple[str, str]]]:
+        """The answer to a key not looked at, with the reason (lock_why): the page tells someone who typed no wrong
+        key that the door is shut for everyone, not that they mistyped too often (it said so to both)."""
+        return self._json(429, {"error": "too many attempts", "why": why})
 
     def failed(self, source: str, now: float) -> None:
-        self.fails.setdefault(source, collections.deque()).append(now)
+        """A wrong key (a login's, a Bearer header's, a login's body that never came): counted against its source and
+        told to the operator, at once or when the wait since the last notice ends. The ones that left the window go
+        first: a login whose body never came is counted LOGIN_READ_S after locked() was asked, and what went stale
+        meanwhile made twenty of nineteen (a notice that the source was shut out, and it was not)."""
+        mine = self.fails.setdefault(source, collections.deque())
+        for old in (mine, self.fails_all):
+            while old and now - old[0] >= LOGIN_WINDOW_S:
+                old.popleft()
+        mine.append(now)
         self.fails_all.append(now)
+        if now - self.failed_at >= ALERT_EVERY_S:   # the first after an hour without any: told at once again
+            self.alerts_run, self.shut_told = 0, False
+        self.failed_at = now
         self.unreported_n += 1
         if source in self.unreported or len(self.unreported) < ALERT_SOURCES:
             self.unreported[source] = self.unreported.get(source, 0) + 1
-        flood = len(self.fails_all) >= LOGIN_FAILS_ALL
-        if now - self.alerted_at >= (LOGIN_WINDOW_S if flood else ALERT_EVERY_S):
-            self.tell_fails(now, flood)
+        if self.alerted_at > now:                   # the clock was set back: the last notice's time says nothing
+            self.alerted_at = 0.0                   # (the wrong keys since waited the step out besides their hour)
+        wait = self.alerted_at + self.alert_gap() - now
+        shut = len(mine) >= LOGIN_FAILS_MAX
+        if shut and (source in self.shut_new or len(self.shut_new) < ALERT_SOURCES):
+            self.shut_new[source] = None            # named in the next notice, whenever that goes
+        # this one shut its source out: told at once, the first time in a run (it waited with the rest, up to an hour)
+        if wait <= 0 or (shut and not self.shut_told):
+            self.tell_fails(now)
+        else:
+            self.tell_later(now, wait)
 
-    def tell_fails(self, now: float, flood: bool) -> None:
-        """The wrong keys since the last word, to the log and the operator: the first at once, then at most once an
-        hour (audit 12-08: a guess kept under the limits went unnoticed, a log line at the 20th and the 200th only)."""
+    def alert_gap(self) -> float:
+        """How long after a notice of wrong keys the next may go: the first of a run at once, what follows it
+        ALERT_SOON_S later (someone who mistypes tries again within minutes), then one in ALERT_EVERY_S, or in
+        LOGIN_WINDOW_S while too many come from everywhere."""
+        if self.alerts_run == 0:
+            return 0.0
+        if self.alerts_run == 1:
+            return ALERT_SOON_S
+        return LOGIN_WINDOW_S if len(self.fails_all) >= LOGIN_FAILS_ALL else ALERT_EVERY_S
+
+    def tell_later(self, now: float, wait: float) -> None:
+        """The wrong keys held are told when their wait ends, whether or not another comes (12-16: they waited for
+        the next wrong key past the hour; when none came the operator never heard of them, 19 of the 20 that shut a
+        source out among them)."""
+        due = now + wait
+        if self.alert_timer is not None:
+            if due >= self.alert_due - 1.0:
+                return
+            self.alert_timer.cancel()   # the wait grew shorter (too many from everywhere now)
+            self.alert_timer = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:            # not on a loop: told with the next wrong key past the wait
+            return
+        self.alert_timer, self.alert_due = loop.call_later(min(wait, ALERT_EVERY_S), self.tell_held), due
+
+    def tell_held(self) -> None:
+        """What is held is told now: the timer's call, and main's before the process ends (a restart drops it)."""
+        if self.alert_timer is not None:
+            self.alert_timer.cancel()
+            self.alert_timer = None
+        if not self.unreported_n:
+            return
+        now = time.time()
+        while self.fails_all and now - self.fails_all[0] >= LOGIN_WINDOW_S:
+            self.fails_all.popleft()
+        self.tell_fails(now)
+
+    def tell_fails(self, now: float) -> None:
+        """The wrong keys since the last word, to the log and the operator (audit 12-08: a guess kept under the
+        limits went unnoticed, a log line at the 20th and the 200th only), and the sources they shut out since:
+        named from the moment it happened, whether or not they are among the three with the most or still shut out
+        when the notice goes (worked out at the notice, one shut out earlier in the hour was not said to have been)."""
+        if self.alert_timer is not None:
+            self.alert_timer.cancel()
+            self.alert_timer = None
+        flood = len(self.fails_all) >= LOGIN_FAILS_ALL
         top = sorted(self.unreported.items(), key=lambda kv: -kv[1])[:3]
-        where = "、".join(f"{s} {n} 次" for s, n in top) + (f" 等 {len(self.unreported)} 个来源" if len(self.unreported) > 3 else "")
-        text = (f"🔐 网页控制台：{'上次提醒以来' if self.alerted_at > float('-inf') else ''}{self.unreported_n} 次密钥错误（{where}）"
+        where = top[0][0] if len(self.unreported) == 1 and top[0][1] == self.unreported_n else \
+            "、".join(f"{s} {n} 次" for s, n in top) + (f" 等 {len(self.unreported)} 个来源" if len(self.unreported) > 3 else "")
+        shut = list(self.shut_new)
+        self.shut_told = self.shut_told or bool(shut)
+        text = (f"🔐 网页控制台：{'上次提醒以来 WEB_KEY 又输错' if self.alerts_run else 'WEB_KEY 输错'} "
+                f"{self.unreported_n} 次（来源 {where}）"
+                + (f"；{'、'.join(shut[:3])}{f' 等 {len(shut)} 个来源' if len(shut) > 3 else ''} 在 {LOGIN_WINDOW_S // 60} "
+                   f"分钟内错满 {LOGIN_FAILS_MAX} 次，{'各' if len(shut) > 1 else ''}挡 {LOGIN_WINDOW_S // 60} 分钟"
+                   "（这期间输对也进不来）" if shut else "")
                 + (f"；{LOGIN_WINDOW_S // 60} 分钟内各处共错了 {len(self.fails_all)} 次，错过 {LOGIN_FAILS_FRESH} 次的来源先不让试"
                    if flood else "")
-                + "。不是你自己输错的话：换一个更长的随机 WEB_KEY（Railway 的 Variables 里），已登录的会话会全部失效")
-        LOG.warning(text)
+                + f"。不是你自己输错的话：有人知道了控制台的网址，在试密码。同一个来源 {LOGIN_WINDOW_S // 60} 分钟最多试 "
+                  f"{LOGIN_FAILS_MAX} 次；WEB_KEY 不够长、不够随机的话，到 Railway 的 Variables 里换一个（已登录的会话会全部失效）")
         self.unreported.clear()
+        self.shut_new.clear()
         self.unreported_n, self.alerted_at = 0, now
+        self.alerts_run += 1
+        self.say(text)
+
+    def say(self, text: str) -> None:
+        """A notice to the log and the operator (Telegram)."""
+        LOG.warning(text)
         if self.alert:
             try:
                 self.alert(text)
             except Exception as error:  # a notice never stops an answer
                 LOG.warning("网页控制台：提醒没发出去：%s", error)
+
+    def fresh(self, kind: str, who: str, now: float) -> bool:
+        """Whether a notice of this kind may go now, and it is counted as gone: `who` (a source, an account; "" for
+        none) not told of within SEEN_S, and the kind told fewer than NOTICES_HOUR times in the last hour. Past that
+        nothing is kept of this one: it is told once the hour eases."""
+        at = self.seen.get((kind, who)) if who else None
+        if at is not None and 0 <= now - at < SEEN_S:
+            return False
+        times = self.told.setdefault(kind, collections.deque())
+        while times and not 0 <= now - times[0] < 3600:
+            times.popleft()
+        if len(times) >= NOTICES_HOUR:
+            return False
+        times.append(now)
+        if who:
+            self.seen.pop((kind, who), None)
+            if len(self.seen) >= SEEN_MAX:   # the stale ones go, then the oldest told
+                for key in [k for k, t in self.seen.items() if not 0 <= now - t < SEEN_S]:
+                    del self.seen[key]
+                while len(self.seen) >= SEEN_MAX:
+                    del self.seen[next(iter(self.seen))]
+            self.seen[(kind, who)] = now
+        return True
+
+    def entered(self, how: str, source: str, headers: dict[str, str], now: float) -> None:
+        """A sign-in with WEB_KEY, told to the operator (12-16: none was, and a key someone else got hold of signed in
+        unseen): every login of the form, and a Bearer header's source once a day (it comes with every request)."""
+        device = device_of(headers.get("user-agent", ""))
+        change = "不是你的话：马上换一个 WEB_KEY（Railway 的 Variables 里），已登录的会话会全部失效"
+        if how == "bearer":
+            if self.fresh("bearer", source, now):
+                self.say(f"🔓 网页控制台：有程序带着 WEB_KEY 访问接口（来源 {source}，{device}）。同一个来源一天内不再提醒。{change}")
+        elif self.fresh("login", "", now):
+            self.say(f"🔓 网页控制台：有人用 WEB_KEY 登录了（来源 {source}，{device}）。{change}")
+        else:
+            LOG.warning("网页控制台：又一次用 WEB_KEY 的登录（来源 %s，%s）；一小时内已提醒 %d 次，这次只记在日志里",
+                        source, device, NOTICES_HOUR)
+
+    def stranger(self, user: dict | None, now: float) -> None:
+        """Another Telegram account opened the console as this bot's Mini App: its initData is Telegram's and fresh
+        (`user`: telegram()'s answer), its user no admin. Refused as ever, and now told to the operator, once a day
+        for each account (12-16: not a word). The bot's menu button is set in the admin's chat alone, so this is
+        mostly the operator's own other account, or a TELEGRAM_CHAT_ID that is not their user id: the notice names
+        the id that came. What is not Telegram's word (anyone can send that; no `user`) is told to no one."""
+        if not (user and self.alert):
+            return
+        uid = str(user.get("id", ""))
+        if not (uid.isascii() and uid.isdigit()) or uid in admin_ids(self.admin_id) or not self.fresh("telegram", uid, now):
+            return
+        handle = str(user.get("username") or "")
+        handle = f"@{handle}" if handle.isascii() and handle.replace("_", "").isalnum() and len(handle) <= 32 else ""
+        name = plain_name(" ".join(str(user.get(k) or "") for k in ("first_name", "last_name")))
+        who = "，".join(part for part in (f"ID {uid}", handle, f"名字「{name}」（对方自己起的）" if name else "") if part)
+        self.say(f"🔐 网页控制台：别的 Telegram 账号从机器人打开了控制台，没放行：{who}。没有 WEB_KEY 它就看不到数据、也操作不了。"
+                 "是你自己的号的话：免密码只认 TELEGRAM_ADMIN_IDS（没填就是 TELEGRAM_CHAT_ID）里的用户 ID，核对一下。"
+                 "同一个账号一天内不再提醒")
 
     def trouble(self) -> None:
         """A request's unexpected error (called in its except): the traceback logged at most once in TRACEBACK_EVERY_S
@@ -323,23 +581,29 @@ class WebServer:
                 return self._json(403, {"error": why}), ""
             if headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
                 return self._json(400, {"error": "json only"}), ""
-            if self.locked(source, now):
-                return self._json(429, {"error": "too many attempts"}), ""
+            if why := self.lock_why(source, now):
+                return self.shut_out(why), ""
             return None, "login"
         if not path.startswith("/api/"):
             return (404, "text/plain", b"not found", []), ""
         bearer = headers.get("authorization", "")
         if bearer.startswith("Bearer "):  # the key in a header: held to the login's limits (audit 11-27: it was not,
-            if self.locked(source, now):   # so it could be guessed at full speed)
-                return self._json(429, {"error": "too many attempts"}), ""
+            if why := self.lock_why(source, now):   # so it could be guessed at full speed)
+                return self.shut_out(why), ""
             if not (self.web_key and same(bearer[7:].strip(), self.web_key)):
                 self.failed(source, now)
                 return self._json(401, {"error": "sign in", "web_key": bool(self.web_key)}), ""
-        how = self.signed_in(headers)
+        user = self.telegram(headers, now)   # read once: the sign-in, and the notice of an account that is no admin
+        how = self.signed_in_as(user, headers)
         if not how:
+            self.stranger(user, now)
             return self._json(401, {"error": "sign in", "web_key": bool(self.web_key)}), ""
-        if method == "POST" and how == "cookie" and (why := self.cross_site(headers)):
+        if how == "cookie" and (why := self.cross_site(headers)):
+            # a read too (12-16: another site's page could send the signed-in browser to /api/journal.xlsx with a new
+            # filter every 100 ms, a workbook worked out for each, and the trading loop waited for the ledger meanwhile)
             return self._json(403, {"error": why}), ""
+        if how == "bearer":
+            self.entered(how, source, headers, now)
         return None, how
 
     async def route(self, method: str, parts: urllib.parse.SplitResult, headers: dict[str, str], body: bytes) -> tuple[int, str, bytes, list[tuple[str, str]]]:
@@ -352,13 +616,14 @@ class WebServer:
                 key = str(data.get("key", "")) if isinstance(data, dict) else ""
             except (ValueError, RecursionError):   # a body that is not JSON (or nested past the parser) is a wrong key
                 key = ""
-            if self.locked(source, now):   # locked while its body was on the way
-                return self._json(429, {"error": "too many attempts"})
+            if why := self.lock_why(source, now):   # locked while its body was on the way
+                return self.shut_out(why)
             if not self.web_key or not same(key, self.web_key):
                 self.failed(source, now)
-                return self._json(401, {"error": "wrong key"})
+                return self._json(401, {"error": "wrong key", "told": bool(self.alert)})
             cookie = (f"{COOKIE}={session_token(self.web_key, self.secret, int(now))}; Path=/; Max-Age={SESSION_S}; HttpOnly; "
                       "Secure; SameSite=Lax")
+            self.entered("login", source, headers, now)
             return self._json(200, {"ok": True}, [("Set-Cookie", cookie)])
         if method == "GET":
             if path == "/api/status":  # with the page's version: a page left open across a deploy reloads itself
@@ -815,7 +1080,11 @@ const PAGE_VERSION = "__PAGE_VERSION__";
 // had loaded, and a script from another site ran beside the session in every browser; its sign-in data comes only
 // from what Telegram puts in the address, which inTelegram reads).
 const TG_SCRIPT = "https://telegram.org/js/telegram-web-app.js";
-const inTelegram = /tgWebApp/.test(location.hash) || !!window.TelegramWebviewProxy || (() => { try { return !!sessionStorage.getItem("__telegram__initParams"); } catch (e) { return false; } })();
+// Inside Telegram there is a bridge to the app: its proxy object (the phone and desktop apps) or the frame of Telegram
+// Web (no other site may frame the page). The address alone is anyone's link (12-16: a link with #tgWebAppVersion=…
+// put an ordinary browser in Telegram's way, and its confirmations, 🛑 among them, went to a Telegram that was not there)
+const bridged = (() => { try { return !!window.TelegramWebviewProxy || window.parent !== window || !!(window.external && "notify" in window.external); } catch (e) { return false; } })();
+const inTelegram = bridged && (/tgWebApp/.test(location.hash) || !!window.TelegramWebviewProxy || (() => { try { return !!sessionStorage.getItem("__telegram__initParams"); } catch (e) { return false; } })());
 let tg = null, initData = "", native = false;
 function loadTelegram(waitMs) {
   return new Promise((done) => {
@@ -851,12 +1120,13 @@ function secs(v) {
   return s >= 600 ? Math.round(s / 60) + " 分" : s >= 60 ? Math.floor(s / 60) + " 分" + (s % 60 ? " " + (s % 60) + " 秒" : "") : s + " 秒";
 }
 const store = { get(k, d) { try { return localStorage.getItem(k) ?? d; } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} } };
-const ask = (q) => new Promise((ok) => native ? tg.showConfirm(q, ok) : ok(window.confirm(q)));
+const ask = (q) => new Promise((ok) => { if (native) { try { return tg.showConfirm(q, ok); } catch (e) {} } ok(window.confirm(q)); });
 let toastTimer = null;
 function toast(text, err) { const t = $("toast"); t.textContent = text; t.className = "toast" + (err ? " err" : ""); t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, err ? 7000 : 4000); }
 async function api(path, opts = {}) {
   const headers = Object.assign({"Content-Type": "application/json"}, opts.headers || {});
-  if (initData) headers["X-Telegram-Init-Data"] = initData;
+  if (initData && /^[\x20-\x7e]*$/.test(initData)) headers["X-Telegram-Init-Data"] = initData;   // Telegram's is plain ASCII: other letters
+                                                                                           // made fetch() throw, and no request went
   const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), opts.timeout || 15000);
   try {
     const r = await fetch(path, Object.assign({credentials: "same-origin", signal: ctl.signal}, opts, {headers}));
@@ -890,7 +1160,17 @@ $("loginBtn").onclick = async () => {
   try {
     const r = await fetch("/api/login", {method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"}, body: JSON.stringify({key: $("key").value})});
     if (r.status === 200) { $("login").hidden = true; $("app").hidden = false; go(state.tab); }
-    else $("loginMsg").textContent = r.status === 429 ? "尝试太多，稍后再试" : r.status === 401 ? "WEB_KEY 不对" : `服务器出错（HTTP ${r.status}），稍后再试`;
+    else {
+      // a wrong key says the operator hears of it (where a notice goes: the answer's `told`); a source shut out is
+      // told for how long, and whether by its own wrong keys or by everyone's (`why`: someone who typed none was told
+      // they mistyped too often), apart from the two logins at once that are only asked to try again
+      let why = {};
+      try { why = await r.json(); } catch (e) {}
+      $("loginMsg").textContent = r.status === 401 ? "WEB_KEY 不对" + (why && why.told ? "（输错会通知管理员）" : "")
+        : r.status === 429 ? (!why || why.error !== "too many attempts" ? "点得太快，稍后再试"
+          : why.why === "all" ? "有人在大量试密码，登录先关 10 分钟（已登录的页面和 Telegram 里的控制台不受影响）" : "输错太多，过 10 分钟再试")
+        : `服务器出错（HTTP ${r.status}），稍后再试`;
+    }
   } catch (e) { $("loginMsg").textContent = "连不上服务器：检查网络后再试"; }
   finally { $("loginBtn").disabled = false; }
 };

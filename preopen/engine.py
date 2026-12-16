@@ -117,6 +117,9 @@ OFF_BOOK_WORDS = ("already", "not found", "can't be found", "cannot be found", "
                   "no such order", "expired")   # a cancel refused in these words: the order is off the book (filled,
                                                 # cancelled, gone); in any other words it may still rest
 SWEEP_EVERY_S = 5         # a hash not answered for (an unknown order, a send judged refused) is cancelled again this often
+GHOST_CANCEL_MAX = 50     # hashes of sends judged refused, cancelled at most this many a pass, the soonest windows first
+                          # (12-16: after an exchange pause of 52 min, 606 went in one call of the cancel loop: 8.5 s at
+                          # the bucket's 60 a second, and a window due meanwhile was cancelled 7 s late)
 GHOST_READS_AT_ONCE = 4   # the answered ghosts read side by side, this many at once...
 GHOST_READ_S = 5          # ...each cut off after this (a failed read is tried again later, doubling)
 GHOST_READ_KEEP_S = 86400 # an answered ghost waits for its read this long past its window's start (unanswered: dropped at
@@ -147,6 +150,7 @@ V2_HELP = ("账户的 pUSD 还没授权给 Polymarket Protocol V2 的交易所�
            "机器人自己开始挂 V2 市场。旧的（CTF）市场照常挂，不受影响")
 STALE_EXTRA_S = 15
 BALANCE_HOLD_S = 60       # the CLOB refused or cancelled an order for the balance: no new order this long
+BALANCE_RECHECK_S = 2     # an order gone for want of balance, maybe: the balance read again unless read this recently
 FUNDS_SHARED_S = 86400    # the exchange seen checking the account's open BUYs together (learn_funds): funds shared this
                           # long, then each market on its own again till the next such refusal (re-checked daily)
 FUNDS_SAY_S = 7 * 86400   # ...said on Telegram when first seen, and again only this long after
@@ -208,6 +212,13 @@ TOKEN_RETRY_PUSHED_S = 0.5  # a V2 token refused although Polymarket has announc
                           # refused again, as above. One quick try only: a try sooner than two seconds after a refusal
                           # was what went on being refused on 11-25
 PUSH_KEPT_S = 3600        # an announcement is remembered until its window started this long ago
+PUSH_AHEAD_S = 2 * 86400  # an announcement of a window starting further ahead than this is not taken (12-16: any start
+                          # was, however far, and kept as long: the feed's far end could fill the memory)
+HEAVY_AT_ONCE = 2         # reports worked out in threads at once (Engine.heavy)
+FEED_DOWN_S = 600         # the public feed down, or connected and announcing nothing, this long: said once, and its return
+PUSH_EARLY_S = 60         # an announcement heard longer than this before the window's opening was seen does not send its
+                          # first order at the opening (it comes 0.9-4 s after the CLOB opens; 12-16: one heard an hour
+                          # before cut the fixed wait all the same, and the requests went before the token was known)
 PAUSE_SAID_S = 60         # the exchange's own pause, refused for at least this long: said once it takes orders again,
 PAUSE_GAP_S = 900         # and its length shown while it lasts; a refusal this long after the last one is a new pause
 BOOK_READS_AT_ONCE = 6    # the watched books read this many at a time (the public pool is shared with the opening checks)
@@ -275,6 +286,7 @@ def off_book(said: str) -> bool:
 class Hold:
     reason: str
     retry: float | None   # None: not parked; the sweep (every poll) queues the window again when it fits
+    firm: bool = False    # a wait the exchange named for the window, or an error's: an announcement does not cut it short
 
 
 def longer(a: Hold | None, b: Hold) -> Hold:
@@ -317,7 +329,15 @@ class Engine:
         self.pause_since = 0.0                # when the exchange's own pause now on was first answered (0: none)
         self.pause_last = 0.0                 # ...and last answered
         self.feed: Any = None                 # the public feed of new markets (main.py gives it; None: the fixed wait alone)
+        # the reports worked out in threads (the page's review, cards, exports and order lists; Telegram's /review,
+        # /days, /export): HEAVY_AT_ONCE at a time, the rest wait their turn (12-16: any number ran side by side, and
+        # the event loop waited behind them for the interpreter, a third of a second with 64 at once)
+        self.heavy = asyncio.Semaphore(HEAVY_AT_ONCE)
+        self.feed_down_at: float | None = None   # since when it has not been healthy (feed_watch)
+        self.feed_said = False                # ...and that was said
         self.pushed: dict[str, float] = {}    # slug -> when Polymarket's announcement of its market was heard (on_new_market)
+        self.push_spent: set[str] = set()     # ...and a request that went after it was refused as not ready: used up
+        self.firm_until: dict[str, float] = {}   # slug -> the end of a firm wait it is parked for (Hold.firm)
         self.push_lags: collections.deque = collections.deque(maxlen=50)   # the announcement - the opening seen
         self.snapshot: dict[str, Row] = {}
         self.snapshot_at = 0.0
@@ -393,6 +413,7 @@ class Engine:
         self.write_error = ""                 # why the last write failed ("" while writes work): no new order meanwhile
         self.clock_at = 0.0                   # when the clock was last checked against the CLOB's
         self.trades: dict[str, tuple[float, dict[str, D]]] = {}   # condition id -> (read at, order id -> shares bought)
+        self.trades_failed: dict[str, dict[str, D]] = {}   # condition id -> (order id -> shares of FAILED trades), the same read
         self.blocked = ""                     # the ledger belongs to another account: nothing is taken over or placed
         self.stopping = ""                    # a withdrawal began (the exit, a switch to paper): nothing new is placed
         self.ops = asyncio.Lock()             # the operator's 🛑 and resumes one at a time: a resume never lands in the
@@ -920,8 +941,9 @@ class Engine:
             o = self.openings[listing.slug] = {"coin": listing.coin, "start": listing.start, "version": listing.version,
                                                "opened": listing.opened, "tries": [], "rested": None,
                                                "delay": self.open_delay(listing)}
-            if listing.slug in self.pushed:   # announced before its first request: how long after the opening seen
-                o["push"] = round(self.pushed[listing.slug] - listing.opened, 1)
+            pushed = self.pushed.get(listing.slug)
+            if pushed is not None and pushed >= listing.opened - PUSH_EARLY_S:   # announced before its first request:
+                o["push"] = round(pushed - listing.opened, 1)                    # how long after the opening seen
         if o["rested"] is None and len(o["tries"]) < 30:
             o["tries"].append((round(sent - opened, 1), round(done - opened, 1), outcome))
             if outcome == "挂上":
@@ -987,6 +1009,26 @@ class Engine:
                 tail += f"，挂上时同价排在前面中位 {statistics.median(ahead):.0f} 份（{len(ahead)} 边读到）"
             lines.append(head + "：" + "，".join(parts) + tail)
         return lines
+
+    def feed_watch(self) -> None:
+        """The public feed down, or connected and announcing nothing, for FEED_DOWN_S: said once (12-16: 🩺 alone
+        showed it, and a connection that only answered PINGs read as healthy), and once again when it is back. The
+        first orders meanwhile go at the fixed wait."""
+        if self.feed is None or not self.s.open_push:
+            self.feed_down_at, self.feed_said = None, False
+            return
+        now = self.now()
+        if self.feed.healthy():
+            if self.feed_said:
+                self.notify("✅ 新市场推送恢复了：第一张单又在交易所广播新市场时就发")
+            self.feed_down_at, self.feed_said = None, False
+            return
+        if self.feed_down_at is None:
+            self.feed_down_at = now
+        elif not self.feed_said and now - self.feed_down_at >= FEED_DOWN_S:
+            self.feed_said = True
+            self.notify(f"⚠️ 新市场推送已经 {mk.span(now - self.feed_down_at)}用不上：{self.feed.state_text()}。"
+                        "排队可能靠后，恢复了再说一声")
 
     def feed_text(self) -> str:
         """For 🩺 and the page: the public feed's state and how long after the opening seen its announcements came
@@ -1493,6 +1535,8 @@ class Engine:
         self.late_openings = {slug: said for slug, said in self.late_openings.items()
                               if (mk.parse_slug(slug) or ("", 0))[1] > now - 3600}
         self.pushed = {slug: at for slug, at in self.pushed.items() if (mk.parse_slug(slug) or ("", 0))[1] > now - PUSH_KEPT_S}
+        self.push_spent &= self.pushed.keys()
+        self.firm_until = {slug: until for slug, until in self.firm_until.items() if until > now}
 
     def sweep(self) -> None:
         """Every listed window in range with a level to quote and not queued is queued (a hold that cleared, a level
@@ -1680,13 +1724,15 @@ class Engine:
         """Polymarket announced a market on its public feed (feed.py). Others' orders rest on its book from that moment
         (12-15: the first 4-7 ms after it, at nearly every opening watched; the announcement itself 0.9-4 s after the
         CLOB's `ao`), so a window of ours waiting out its fixed wait after the opening goes now: queued at once, its
-        timer dropped. The feed announces every market on Polymarket: only a window of one of this bot's markets that
-        has not started is taken; each once."""
+        timer dropped, unless it waits out what the exchange said or an error (Hold.firm). The feed announces every
+        market on Polymarket: only a window of one of this bot's markets, spelt as the exchange spells it, starting
+        within PUSH_AHEAD_S and not started, is taken; each once (12-16: other spellings of one window, and starts
+        years ahead, were each kept, as long as they were ahead)."""
         parsed = mk.parse_slug(slug)
-        if not parsed or parsed[0] not in self.s.coins or slug in self.pushed:
+        if not parsed or parsed[0] not in self.s.coins or slug in self.pushed or slug != mk.slug_of(*parsed):
             return
         now = self.now()
-        if parsed[1] <= now:
+        if not now < parsed[1] <= now + PUSH_AHEAD_S:
             return
         self.pushed[slug] = now
         listing = self.listings.get(slug)
@@ -1696,11 +1742,20 @@ class Engine:
         if o is not None and "push" not in o:
             o["push"] = round(now - float(o["opened"]), 1)
         first = self.current(slug, 0)
-        if first is not None and first.get("opened") and first.get("placed") and not first.get("pushed"):
-            first["pushed"] = now   # its first level rested before the announcement: on record, for the journal
+        if first is not None and first.get("opened") and first.get("placed") and not first.get("pushed") \
+                and now - float(first["placed"]) < PUSH_EARLY_S:
+            first["pushed"] = now   # its first level rested shortly before the announcement: on record, for the journal
             self.save(first)
-        if self.s.open_push:
+        if self.s.open_push and self.firm_until.get(slug, 0.0) <= now:
             self.enqueue(slug)
+
+    def announced(self, listing: mk.Listing) -> bool:
+        """Whether Polymarket's announcement of the window's market sends its first order without the fixed wait: the
+        feed on, the announcement heard, not used up by a request that went after it and was refused as not ready,
+        and heard no earlier than PUSH_EARLY_S before the opening was seen."""
+        at = self.pushed.get(listing.slug)
+        return (self.s.open_push and at is not None and listing.slug not in self.push_spent
+                and (not listing.opened or at >= listing.opened - PUSH_EARLY_S))
 
     async def worker(self) -> None:
         while not self.stop.is_set():
@@ -1718,12 +1773,14 @@ class Engine:
         except Exception as error:
             LOG.exception("挂单出错 %s", slug)
             self.problem(f"挂单出错 {slug}：{error}", key="place-error")
-            hold = Hold(str(error), ERROR_RETRY_S)
+            hold = Hold(str(error), ERROR_RETRY_S, firm=True)
         finally:
             self.placing.discard(slug)
         if hold is not None:
             self.hold_note = hold.reason
             self.park(slug, hold.retry)
+            if hold.firm and hold.retry is not None:   # an announcement meanwhile does not send it before (12-16: one
+                self.firm_until[slug] = self.now() + hold.retry   # did, inside a backoff the exchange had named)
         return hold
 
     async def place_window(self, slug: str) -> Hold | None:
@@ -1763,7 +1820,7 @@ class Engine:
             if why := self.hold():
                 return Hold(why, self.hold_retry())
         settle = listing.opened + self.open_delay(listing) - self.now()
-        if listing.opened and settle > 0 and not (self.s.open_push and slug in self.pushed):
+        if listing.opened and settle > 0 and not self.announced(listing):
             # Polymarket has not announced the market yet (on_new_market sends it then), or the feed is off or down:
             # the fixed wait
             return Hold("市场刚开放：等交易所广播新市场（或等满固定秒数）再发第一张单", settle)
@@ -1877,8 +1934,13 @@ class Engine:
                                       r.wait, say=said, code=r.code, echo=not r.sent)
                 if r.code == "market_not_ready":
                     listing.accepting = False
-                    self.pushed.pop(slug, None)   # announced and still not ready: its fixed wait again, not a try every
-                    hold = longer(hold, Hold("市场还没开放下单", ARM_RETRY_S))   # 0.2 s (the announcement skips that wait)
+                    if (at := self.pushed.get(slug)) is not None and at <= now:
+                        # announced, and a request sent after it still not ready: the announcement is used up, its
+                        # fixed wait again, not a try every 0.2 s. Kept, not forgotten (12-16: forgotten, the same
+                        # announcement said again was taken again, a request each time; and one heard while the
+                        # request was out was lost)
+                        self.push_spent.add(slug)
+                    hold = longer(hold, Hold("市场还没开放下单", ARM_RETRY_S))
                 if r.code == "token_not_ready" and not token_counted:  # once a request: its orders were sent together
                     token_counted = True
                     again, fast = ((TOKEN_RETRY_V2_S, TOKEN_FAST_TRIES_V2) if listing.version == "v2"
@@ -1886,7 +1948,7 @@ class Engine:
                     before = self.token_refusals.get(slug, 0)
                     tries = self.token_refusals[slug] = max(before + 1, fast) if half else before + 1
                     slow = tries >= fast
-                    pushed = self.pushed.get(slug) if self.s.open_push and listing.version == "v2" else None
+                    pushed = self.pushed.get(slug) if listing.version == "v2" and self.announced(listing) else None
                     if pushed is not None and tries == 1 and not slow:   # announced: once more soon (TOKEN_RETRY_PUSHED_S)
                         again = WAIT_MARGIN_S if pushed > now else TOKEN_RETRY_PUSHED_S
                     hold = longer(hold, Hold(("交易所撮合引擎只认这一场的一个代币（另一边 invalid token id），这一场 " if half else
@@ -1977,7 +2039,8 @@ class Engine:
                     self.refuse(account[0], next((o["error"] for o in q["orders"].values() if o.get("code") == account[0]), ""))
                     hold = longer(hold, Hold(f"交易所拒单（{account[0]}）", None))
                 fallback = Hold(next((o["error"] for o in q["orders"].values() if o["error"]), "没发出"),
-                                max(waits) + WAIT_MARGIN_S if waits else HOLD_RETRY_S)  # the exchange said how long
+                                max(waits) + WAIT_MARGIN_S if waits else HOLD_RETRY_S, firm=bool(waits))  # the exchange
+                                                                                                          # said how long
                 # a wait the exchange named is kept whole; the plain retry does not lengthen a sooner one said above for
                 # this very reason (the market not open yet: again in 0.2 s; a V2 token not known yet: in 2 s)
                 hold = longer(hold, fallback) if waits else (hold or fallback)
@@ -1995,7 +2058,7 @@ class Engine:
                     self.keep_ghosts()
                 alone = [a for a in answers.values() if a is not None and a.alone and a.wait > 0]
                 if alone:   # its order "timed out" alone: the window (not the account) waits the backoff out
-                    hold = longer(hold, Hold(alone[0].message, max(a.wait for a in alone) + WAIT_MARGIN_S))
+                    hold = longer(hold, Hold(alone[0].message, max(a.wait for a in alone) + WAIT_MARGIN_S, firm=True))
                 codes = [o.get("code", "") for o in q["orders"].values() if o["state"] != "open"]
                 self.close(q, "单边没挂上：" + "；".join(f"{mk.SIDES_CN[s]} {o['state']} {o.get('code', '')} {clip(o['error'], 80)}".strip()
                                                     for s, o in q["orders"].items() if o["state"] != "open"),
@@ -2049,8 +2112,9 @@ class Engine:
         if listing is not None and listing.opened and at - listing.opened < 60:
             q["opened"] = listing.opened
             self.open_lags.append(at - listing.opened)
-            if q["slug"] in self.pushed:   # Polymarket's announcement of the market was heard: the journal tells how
-                q["pushed"] = self.pushed[q["slug"]]   # long after it the order rested (one heard later: on_new_market)
+            pushed = self.pushed.get(q["slug"])   # Polymarket's announcement of the market was heard: the journal tells
+            if pushed is not None and pushed >= listing.opened - PUSH_EARLY_S:   # how long after it the order rested
+                q["pushed"] = pushed                                             # (one heard later: on_new_market)
 
     def apply_placed(self, q: dict, side: str, r: Placed, at: float) -> None:
         o = q["orders"][side]
@@ -2260,7 +2324,8 @@ class Engine:
         if not self.ghosts or now < self.ghost_at:
             return
         self.ghost_at = now + SWEEP_EVERY_S
-        ids = [h for h, g in self.ghosts.items() if not g.get("answered")]   # an answered one waits for its read only
+        ids = sorted((h for h, g in self.ghosts.items() if not g.get("answered")),   # an answered one waits for its read
+                     key=lambda h: float(self.ghosts[h].get("start") or 0))[:GHOST_CANCEL_MAX]
         r = Cancelled(canceled=set(), not_canceled={})
         if ids:
             try:
@@ -2643,8 +2708,10 @@ class Engine:
         began = self.now()   # the copy is as of when it was asked for: a fill of an order that left the book while it
         fills = await asyncio.wait_for(self.x.fills(condition_id), READ_CUTOFF_S)   # was in flight may not be in it
         self.trades[condition_id] = (began, fills)        # (audit 96203d7: stamped on arrival, it was taken as fresh)
+        self.trades_failed[condition_id] = self.x.failed_of(condition_id) if hasattr(self.x, "failed_of") else {}
         for cid in [c for c, (t, _) in self.trades.items() if self.now() - t > 600]:
             del self.trades[cid]
+            self.trades_failed.pop(cid, None)
         return fills
 
     async def unknown_expired(self, q: dict, side: str) -> None:
@@ -2735,7 +2802,14 @@ class Engine:
                 return
             if o["state"] != "gone":  # moved on while the trades were read
                 return
-            self.note_fill(q, side, fills.get(o["id"], D(0)), at=float(o.get("gone") or self.now()))
+            # shares of its trades the chain FAILED: on NEX a FAILED trade is tried again and can still be CONFIRMED, so
+            # they are counted as bought, and taken out at the settlement if they stay FAILED (settle: FAILED_GRACE_S).
+            # 12-16: left out, an order eaten whole read as one that vanished having bought nothing, the window was
+            # quoted again, and its fill was out of PREOPEN_MAX_EXPOSURE_USD till the settlement
+            failed = self.trades_failed.get(q["condition_id"], {}).get(o["id"], D(0))
+            if failed > 0 and "FAILED" not in str(o.get("note") or ""):
+                o["note"] = (o.get("note") or "") + f"；{mk.fmt(failed)} 份成交链上暂时失败（FAILED），先按成交算"
+            self.note_fill(q, side, fills.get(o["id"], D(0)) + failed, at=float(o.get("gone") or self.now()))
             got = dnum(o.get("filled"))   # the trades or a snapshot before, whichever saw more
             size = dnum(q["shares"])
             withdraw = q["phase"] == "active" and got < size - max(size * PAIR_DUST, SHORT_DUST) \
@@ -2756,13 +2830,19 @@ class Engine:
                 # the window is withdrawn as for a cancel the record shows. It stayed open, the other side resting on
                 # its own with nothing to pair what it bought (audit 12-07). On NEX, whose order reads answer for open
                 # orders only, a cancel made elsewhere ends here: one that bought nothing is counted towards the guard
-                # like one the record shows (the website's 取消所有 is a stop), the window not charged for it. One that
+                # like one the record shows (the website's 取消所有 is a stop), and the window is charged an attempt
+                # as for a CANCELED one (12-16: not charged, a window cancelled on the website again and again was
+                # quoted again without end). Unless the balance explains it (balance_short): the exchange removing the
+                # orders a fill left the balance short of, as the old CLOB's CANCELED_NOT_ENOUGH_BALANCE. One that
                 # bought some is not: more likely eaten, its last fills not listed yet, than cancelled
                 reason = f"{mk.SIDES_CN[side]}方挂单离开盘口、交易所查不到记录（成交 {mk.fmt(got)} 份）"
                 if got > 0:
                     self.close(q, reason, free=True, save=False)
-                else:
-                    self.cancelled_elsewhere(q, side, "查不到记录", reason, charge=False)
+                elif short := await self.balance_short(q):
+                    if q["phase"] == "active":   # not closed nor paused while the balance was read
+                        await self.balance_removed(q, side, f"查不到记录；余额 {short}")
+                elif q["phase"] == "active":
+                    self.cancelled_elsewhere(q, side, "查不到记录", reason, charge=True)
             self.save(q)
             return
         self.note_fill(q, side, row.matched, at=float(o.get("gone") or self.now()))
@@ -2780,13 +2860,7 @@ class Engine:
         elif q["phase"] == "active" and row.matched < row.size and self.now() < q["start"] - self.ms(q["coin"]).cancel_s:
             state = row.state
             if state == "CANCELED_NOT_ENOUGH_BALANCE":  # fills elsewhere took the balance below this market's orders
-                self.close(q, f"{mk.SIDES_CN[side]}方挂单因余额不足被交易所撤掉", free=True, save=False)
-                try:  # the balance as it is now: each window then waits for its own market's room, nothing else waits
-                    self.balance, self.balance_at = await self.x.balance(), self.now()
-                except Exception:
-                    self.balance_at = 0.0  # unreadable: nothing is placed until it is read again
-                self.problem("余额降到了一场的挂单合计以下，交易所撤掉了这些场次的挂单；余额回来后（结算、领取）自动重挂",
-                             key="balance-cancel")
+                await self.balance_removed(q, side, "")
             elif state not in EXTERNAL_STATES:  # the exchange's own doing (the market resolved or vanished, the order
                 # timed out, expired, was rejected or invalidated): not the window's failure, nor anybody's cancel. Only a
                 # plain CANCELED is somebody's (audit 11-27: EXPIRED and REJECTED were counted, three of them paused)
@@ -2799,6 +2873,43 @@ class Engine:
                 # quoted again up to the cap
                 self.cancelled_elsewhere(q, side, row.status, f"{mk.SIDES_CN[side]}方挂单被撤（{row.status}）", charge=True)
         self.save(q)
+
+    async def balance_short(self, q: dict) -> str:
+        """NEX: an active window's order gone with no record and no fills, before its cancel time, more likely removed by
+        the exchange for want of balance than cancelled elsewhere (the old CLOB says so, CANCELED_NOT_ENOUGH_BALANCE; on
+        NEX no record does). The balance, read again (one read for the orders of one pass), below what the window's
+        orders take with the rest of its market's open BUYs (each market checked on its own), or, the account checked as
+        one (funds_shared), below what all the bot's windows and the account's other BUYs take: how short, in words. ""
+        when it is not, or the balance cannot be read (a cancel made elsewhere, as before). 12-16: a fill took the
+        balance below the other windows' orders and the exchange removed them; three windows in a minute read as the
+        website's 取消所有, the bot paused and withdrew everything, the filled window's other side with it."""
+        if self.balance is None or self.now() - self.balance_at > BALANCE_RECHECK_S:
+            try:
+                self.balance, self.balance_at = await self.x.balance(), self.now()
+            except Exception as error:
+                LOG.debug("读余额：%s", error)
+                return ""
+        shared = self.funds_shared()
+        need = sum((dnum(r["price"]) * max(D(0), dnum(r["shares"]) - dnum(o.get("filled")))
+                    for r in (self.open_quotes() if shared else self.quotes_of(q["slug"])) if r["phase"] == "active"
+                    for o in r["orders"].values()), D(0)) + self.unmanaged_usd(None if shared else q["condition_id"])
+        if self.balance is None or self.balance >= need:
+            return ""
+        return f"${self.balance:.2f}，不够{'账户上所有挂单' if shared else '这一场的挂单'}的 ${need:.2f}"
+
+    async def balance_removed(self, q: dict, side: str, how: str) -> None:
+        """An active window's order the exchange removed for want of balance (fills elsewhere took the balance below this
+        market's orders): the window withdrawn, not charged, not a cancel made elsewhere; the balance as it is now
+        (each window then waits for its own market's room, nothing else waits); said, once in ten minutes."""
+        self.close(q, f"{mk.SIDES_CN[side]}方挂单因余额不足被交易所撤掉" + (f"（{how}）" if how else ""), free=True, save=False)
+        if self.now() - self.balance_at > BALANCE_RECHECK_S:
+            try:
+                self.balance, self.balance_at = await self.x.balance(), self.now()
+            except Exception:
+                self.balance_at = 0.0  # unreadable: nothing is placed until it is read again
+        self.problem("余额降到了一场的挂单合计以下，交易所撤掉了这些场次的挂单"
+                     + ("（交易所查不到这些单的记录，按余额不够算）" if how else "") + "；余额回来后（结算、领取）自动重挂",
+                     key="balance-cancel")
 
     def cancelled_elsewhere(self, q: dict, side: str, how: str, alone: str, charge: bool) -> None:
         """An order of an active window gone from the book before its cancel time, short of its size, by no doing of the
@@ -2823,7 +2934,8 @@ class Engine:
                     r["counted"] = False
                     r["reason"] = reason.replace("挂单被撤（", "挂单被别处成批撤掉（")
                     self.save(r)
-                elif "挂单离开盘口、交易所查不到记录（" in reason:   # one gone so (no fills to explain it, on NEX): not charged
+                elif "挂单离开盘口、交易所查不到记录（" in reason:   # one gone so (no fills to explain it, on NEX): not
+                    r["counted"] = False                                  # charged once it is one of a batch
                     r["reason"] = re.sub(r"挂单离开盘口、交易所查不到记录（[^）]*）", "挂单被别处成批撤掉（查不到记录）", reason)
                     self.save(r)
         if not self.paused:
@@ -3221,6 +3333,14 @@ class Engine:
                     self.save(q)
                     continue
             filled = {side: dnum(o.get("filled")) for side, o in q["orders"].items()}   # as the trades checked them
+            if not any(filled.values()) and not any(o.get("unverified") for o in q["orders"].values()):
+                # nothing bought, the trades read again to be sure: settled at 0 without a result read or a notice, as
+                # the old CLOB's unfilled windows are at once (12-16: on NEX, where every order off the book is ended
+                # by its trades, each unfilled window read its result and said "成交 涨 0 / 跌 0，盈亏 +0.00")
+                q.pop("resettle", None)
+                q.update(phase="settled", pnl=0.0)
+                self.save(q)
+                continue
             slug = q["slug"]
             if slug not in results:
                 try:
@@ -3252,8 +3372,10 @@ class Engine:
             again = str(q.pop("resettle", None) or "")   # settled before, without a fill found since (restore_ghost)
             if again:
                 redone.add(slug)
-                if again != "none":   # owed or claimed then: that claim is the market's whole position, this fill's too
-                    redeem, why = again, ""
+                if again != "none":   # owed or claimed then: that claim is the market's whole position, this fill's too.
+                    # Where it stands now: one made since the restore (the claim loop takes the record, phase or not)
+                    # stays made (12-16: put back to "pending", the market was claimed a second time)
+                    redeem, why = str(q.get("redeem") or again), ""
             q.update(phase="settled", result=win, pnl=float(payout - cost), settled_at=now, redeem=redeem)
             if why:  # claimed after a restart that brings the key. Not said now: Polymarket claims most wallets' wins
                 q["redeem_error"] = why   # itself half a minute after the end; one the account still holds CLAIM_LATE_S
@@ -3806,6 +3928,7 @@ class Engine:
                     await self.sync_clock()
                 await self.settle_pass()
                 await self.claims_pass()
+                self.feed_watch()
                 if self.now() - archive_at > 3600:
                     archive_at = self.now()
                     self.prune_memory()

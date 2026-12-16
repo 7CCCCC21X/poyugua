@@ -39,7 +39,7 @@ from preopen.probe import probe
 from preopen.redact import clip, redact, register
 from preopen.telegram import CONFIRM_PAUSE, CONFIRM_RESUME, CONFIRM_TTL_S, HELP, Reply, Telegram, confirm_markup, web_markup
 from preopen.console import Console
-from preopen.web import WebServer
+from preopen.web import WebServer, door_text, weak_key
 
 LOG = logging.getLogger("preopen")
 
@@ -540,10 +540,13 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
             return engine.status_text()
         if cmd in ("/start", "/help", "/menu"):
             return Reply(HELP)
-        if cmd == "/check":
-            return engine.check_text()
+        if cmd == "/check":   # with the console's door (12-16), before the last ten minutes' problems
+            head, mark, tail = engine.check_text().partition("\n【最近 10 分钟的问题】")
+            door = door_text(settings.web_port, settings.web_key)
+            return head + (f"\n{door}" if door else "") + mark + tail
         if cmd == "/review":  # the work in a thread through a reader: the trading loops never wait for a review
-            return await asyncio.to_thread(review, engine, args, engine.review_reader())
+            async with engine.heavy:   # two reports at once at most, the page's and these (Engine.heavy)
+                return await asyncio.to_thread(review, engine, args, engine.review_reader())
         if cmd == "/rejects":
             try:
                 hours = float(args[0]) if args else 24.0
@@ -565,10 +568,12 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
                 return "看不懂这个撤单时间"
             return await set_cancel(engine, console, seconds, market)
         if cmd in ("/days", "/daily"):   # each day's P&L
-            return await asyncio.to_thread(days, engine, args, engine.review_reader())
+            async with engine.heavy:
+                return await asyncio.to_thread(days, engine, args, engine.review_reader())
         if cmd.startswith("/day_"):   # a time button under 📅 每日盈亏, or the one under 📈 复盘 with the review's scope
             words = [RANGE_WORDS.get(k, k) for k in cmd[5:].split(".") if k]
-            return await asyncio.to_thread(days, engine, words, engine.review_reader())
+            async with engine.heavy:
+                return await asyncio.to_thread(days, engine, words, engine.review_reader())
         if cmd in ("/deposits", "/deposit", "/exp_transfers"):   # the account's deposits and withdrawals
             return await deposits(engine, args if cmd != "/exp_transfers" else [])
         if (cmd == "/export" and args and args[0].strip().lower() in TRADE_WORDS) or cmd == "/exp_trades":
@@ -576,11 +581,13 @@ def commander(settings: config.Settings, engine: Engine, pub: PublicApi, console
         if cmd == "/export":
             if not args:
                 return export(engine, args)   # the time buttons
-            return await asyncio.to_thread(export, engine, args, engine.review_reader())
+            async with engine.heavy:
+                return await asyncio.to_thread(export, engine, args, engine.review_reader())
         if cmd.startswith(("/exp_", "/rev_")):  # a time button under 📤 导出 or 📈 复盘
             key = cmd[5:]
             words = [RANGE_WORDS.get(key, key)]
-            return await asyncio.to_thread(export if cmd.startswith("/exp_") else review, engine, words, engine.review_reader())
+            async with engine.heavy:
+                return await asyncio.to_thread(export if cmd.startswith("/exp_") else review, engine, words, engine.review_reader())
         if cmd == "/probe":
             try:
                 hours = float(args[0]) if args else 1.0
@@ -733,6 +740,12 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
         except OSError as error:
             LOG.warning("网页控制台没能启动（端口 %d）：%s", settings.web_port, error)
             web = None
+        if web and (why := weak_key(settings.web_key)):   # a key a guesser tries early: said at each start
+            text = (f"⚠️ 网页控制台的 WEB_KEY 容易被猜中（{why}）。到 Railway 的 Variables 里换成 32 位以上的随机串；"
+                    "换了之后浏览器要重新登录")
+            LOG.warning(text)
+            if tg:
+                tg.send(text)
     side_tasks = []
     if tg:
         side_tasks.append(asyncio.create_task(tg.run(commander(settings, engine, pub, console)), name="telegram"))
@@ -750,6 +763,8 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
             tg.send(f"❌ 预挂机器人异常退出：{error}")
         raise
     finally:
+        if web:
+            web.tell_held()   # wrong keys not told yet: now, a restart would drop them
         if tg:
             await asyncio.sleep(2.0)  # let the last messages out before the sender stops
         for t in side_tasks:

@@ -208,7 +208,7 @@ class SendTest(unittest.IsolatedAsyncioTestCase):
                                       for coin in ("btc", "eth", "btc,eth")), return_exceptions=True)
         self.assertEqual(len(sent), 1)
         self.assertEqual([type(a) for a in asks], [str, ValueError, ValueError])
-        self.assertRegex(str(asks[1]), r"刚发过一份，\d 秒后再点")
+        self.assertRegex(str(asks[1]), r"刚发过一份，\d 秒后再点|上一份还在生成")
         c._sent_at -= SEND_GAP_S                                             # the seconds gone by
         await c.action({"action": "send_export", "query": {"range": "all", "coins": "eth"}})
         self.assertEqual(len(sent), 2)

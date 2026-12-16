@@ -210,8 +210,8 @@ class AnnouncementTest(unittest.IsolatedAsyncioTestCase):
             x.reject[f"{slug}#0@0/{side}"] = ("rejected", "market_not_ready")
         await drain(e)
         self.assertEqual(asked, [2])
-        self.assertNotIn(slug, e.pushed)
-        clock.advance(eng.ARM_RETRY_S)
+        self.assertIn(slug, e.push_spent)                                 # used up (12-16: was forgotten, and taken
+        clock.advance(eng.ARM_RETRY_S)                                    # again each time it was said again)
         unpark(e)
         await drain(e)                                                    # seen open again: its fixed wait, from now
         self.assertEqual(asked, [2])

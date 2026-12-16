@@ -65,6 +65,10 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
     ("2026-12-16 01:16", "第一张单在交易所广播新市场（new_market）的那一刻就发，不等满固定秒数（PREOPEN_OPEN_PUSH，默认开）；"
                          "广播前被拒 invalid token id 的，广播一到马上重发；交易所暂停收新单（503 / 425）时隔 2、4、8、16、30 秒再试，"
                          "不再一律 30 秒"),
+    ("2026-12-16 08:44", "NEX 上：成交链上暂时失败（FAILED）的单按成交算，不再当成没成交、重挂这一场；因余额不足被交易所撤掉的单不再当成"
+                         "别处成批撤单而暂停；同一场的单被网页单独撤掉，和旧交易所一样算一次失败（3 次后这一场不再挂）；没成交的场直接记 0。"
+                         "交易所提前很久广播的场次照常等开放后的固定秒数，出错后的等待不被广播打断；判为没发出的单每轮最多撤 50 张；"
+                         "补找回成交重新结算时，领过的奖不再领第二次"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration

@@ -117,6 +117,8 @@ def parse_when(text: str, now: float) -> tuple[float, bool]:
         moment = dt.datetime(int(year or this_year), int(month), int(day), int(hour or 0), int(minute or 0), tzinfo=mk.BEIJING)
         if not year and moment.timestamp() > day_start(now) + 2 * 86400:
             moment = moment.replace(year=this_year - 1)
+        if not 2000 <= moment.year <= 2100:   # 9999-12-31 went on to the day after it, past what a date holds: a 500
+            raise ValueError(text)
     except ValueError:
         raise ValueError(f"没有这个时间：{text}") from None
     return moment.timestamp(), hour is not None

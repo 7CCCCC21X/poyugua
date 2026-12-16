@@ -826,12 +826,12 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
         s = web.WebServer(0, WebApp(), web_key=WEB_KEY, alert=told.append)   # c496537: no alert, a log line at 20 and 200
         s.failed("203.0.113.9", 1000.0)
         self.assertEqual(len(told), 1)
-        self.assertIn("1 次密钥错误（203.0.113.9 1 次）", told[0])
+        self.assertIn("WEB_KEY 输错 1 次（来源 203.0.113.9）", told[0])
         s.failed("203.0.113.9", 1010.0)
         self.assertEqual(len(told), 1)
         s.failed("198.51.100.1", 1000.0 + web.ALERT_EVERY_S)
         self.assertEqual(len(told), 2)
-        self.assertIn("上次提醒以来2 次密钥错误", told[1])
+        self.assertIn("上次提醒以来 WEB_KEY 又输错 2 次", told[1])
 
 
 # ---------------------------------------------------------------- Telegram

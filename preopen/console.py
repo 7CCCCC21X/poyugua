@@ -68,6 +68,7 @@ class Console:
         self.notify_cb = notify
         self.send_file_cb = send_file   # a file into the Telegram chat (the review's export, from the page)
         self._sent_at = float("-inf")   # when the page last had a file sent (SEND_GAP_S)
+        self._sending = False           # ...and one is being made for it now
         self._reviews: dict[tuple, tuple[float, Any]] = {}
         self._flights: dict[tuple, asyncio.Task] = {}   # a review being worked out: the same asked meanwhile waits for it
         self._writes_done = 0   # settings writes so far: a review begun before one is not kept after it (forget)
@@ -133,7 +134,8 @@ class Console:
         def work() -> dict[str, Any]:
             with journal.quiet_gc():
                 return {**journal.orders(read(), tab, coin.lower().strip(), now, limit), "markets": markets}
-        return await asyncio.to_thread(work)
+        async with self.engine.heavy:
+            return await asyncio.to_thread(work)
 
     def span(self, query: dict[str, str] | None) -> tuple[tuple[float, float] | None, dict[str, Any]]:
         """The review's time filter from the page: range=today|yesterday|7d|30d|all, custom with from/to, update (since
@@ -183,11 +185,13 @@ class Console:
             with journal.quiet_gc():
                 return journal.card_totals(read(float("-inf"), today), now)
         if self._older is None or self._older[0] != key or time.monotonic() - self._older[1] > CARDS_CACHE_S:
-            self._older = (key, time.monotonic(), await asyncio.to_thread(older))
+            async with self.engine.heavy:
+                self._older = (key, time.monotonic(), await asyncio.to_thread(older))
         # this call's days before today, held here: another call across midnight may put its own in their place while
         # today's are added up, and they hold this call's today (audit 96203d7: that day counted twice)
         before = self._older[2]
-        fresh = await asyncio.to_thread(journal.card_totals, read(today, float("inf")), now)
+        async with self.engine.heavy:
+            fresh = await asyncio.to_thread(journal.card_totals, read(today, float("inf")), now)
         return journal.add_cards(before, fresh)
 
     def forget(self) -> None:
@@ -215,7 +219,8 @@ class Console:
                     return work(read)
 
             async def make() -> Any:
-                result = await asyncio.to_thread(run)
+                async with self.engine.heavy:   # two at once at most, the rest wait their turn (Engine.heavy)
+                    result = await asyncio.to_thread(run)
                 if keep and written == self._writes_done:   # no settings write since it began
                     if len(self._reviews) > 32:
                         self._reviews.clear()
@@ -317,19 +322,20 @@ class Console:
         Telegram a page cannot save a file). ValueError where there is no bot, or on a filter that is not one."""
         if self.send_file_cb is None:
             raise ValueError("没配置 Telegram 机器人（TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID），发不了：用「导出 Excel」下载")
-        last, now = self._sent_at, time.monotonic()
-        if now - last < SEND_GAP_S:   # one being made counts: asks side by side are not each made and queued
-            raise ValueError(f"刚发过一份，{max(1, round(SEND_GAP_S - (now - last)))} 秒后再点")
-        self._sent_at = now
+        if self._sending:   # one at a time (12-16: the gap was counted from the ask, so asks 5 s apart each made a
+            raise ValueError("上一份还在生成，发出去以后再点")   # workbook while the ones before were still being made)
+        now = time.monotonic()
+        if now - self._sent_at < SEND_GAP_S:
+            raise ValueError(f"刚发过一份，{max(1, round(SEND_GAP_S - (now - self._sent_at)))} 秒后再点")
+        self._sending = True
         try:
             name, data = await self.xlsx(query)
             _, label, _ = self.label(query)
             if self.send_file_cb(name, data, f"📤 网页复盘导出的 {label.replace('_', ' · ')}：第一张「总览」写着每张表看什么") is False:
                 raise ValueError("Telegram 的发件队列满了，过一会儿再点")
-        except BaseException:
-            if self._sent_at == now:   # nothing went: no wait for the next try (a filter put right, a queue with room);
-                self._sent_at = last   # unless a later send took its time meanwhile (audit 96203d7)
-            raise
+            self._sent_at = time.monotonic()   # the gap from the hand-over; nothing went, no wait for the next try
+        finally:
+            self._sending = False
         return f"已交给机器人，几秒后在 Telegram 聊天里收到：{name}"
 
     async def csv(self, kind: str, query: dict[str, str] | None = None) -> tuple[str, str]:
