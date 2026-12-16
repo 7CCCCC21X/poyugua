@@ -210,7 +210,7 @@ class FailedNotHeldTest(unittest.IsolatedAsyncioTestCase):
 class TradesDownTest(unittest.IsolatedAsyncioTestCase):
     """F01c: the trades API failing at the settlement of a window whose orders only the trades tell the fills of."""
 
-    async def settle(self, down_s, by_trades=True):
+    async def settle(self, down_s, by_trades=True, bought=True):
         e, clock, pub, x = make_engine(settings(PREOPEN_MARKETS="btc"), balance="100")
         if by_trades:
             nex(x)
@@ -224,7 +224,7 @@ class TradesDownTest(unittest.IsolatedAsyncioTestCase):
         clock.t = start - e.s.cancel_s + 1
         for _ in range(6):
             await tick(e, 5)
-        if by_trades:                                      # a fill the trades listed only after the read at the cancel
+        if by_trades and bought:                           # a fill the trades listed only after the read at the cancel
             x.fill_log.setdefault(up, []).append((float(start - e.s.cancel_s - 1), D("3")))
             x.gone[up].matched = D("3")
         pub.results[m["slug"]] = {**m, "closed": True, "outcomePrices": '["1", "0"]'}
@@ -256,6 +256,18 @@ class TradesDownTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(o.get("unverified") for o in q["orders"].values()))           # was: neither
         self.assertTrue([t for t in told if "结算时成交记录读了 3 次都没读到" in t])        # was: nothing said
         self.assertEqual(journal.journal(e.all_records(), clock.t)["unverified"]["count"], 1)
+
+    async def test_nothing_bought_it_still_settles_without_a_notice_of_its_own(self):
+        """The trades unreadable for long, nothing known bought: recorded unverified and said as above, but settled at 0
+        as an unfilled window is, without a result read or its own "结算 … 成交 涨 0 / 跌 0" (one message a window for as
+        long as the trades are down; the unverified notice comes once in ten minutes for all)."""
+        e, clock, q, told = await self.settle(600, bought=False)
+        self.assertEqual((q["phase"], q["pnl"]), ("settled", 0.0))
+        self.assertTrue(all(o.get("unverified") for o in q["orders"].values()))
+        self.assertTrue([t for t in told if "结算时成交记录读了 3 次都没读到" in t])
+        self.assertEqual(journal.journal(e.all_records(), clock.t)["unverified"]["count"], 1)
+        self.assertNotIn("result", q)
+        self.assertFalse([t for t in e.notes if t.startswith(("结算", "重新结算"))])
 
     async def test_still_settled_on_its_own_record_where_it_has_one(self):
         e, clock, q, told = await self.settle(600, by_trades=False)

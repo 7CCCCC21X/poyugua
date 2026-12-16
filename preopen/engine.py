@@ -3360,13 +3360,14 @@ class Engine:
                              "差额说不清：按记的算，请到 Polymarket 核对", key="unverified")
         return False
 
-    def unchecked(self, q: dict) -> None:
+    def unchecked(self, q: dict) -> list[str]:
         """A window settled without its trades (unread FILL_LOG_TRIES times): an order only they tell the fills of
         (checkable: ended by its trades, or not verified) is recorded unverified, and that is said. Audit f5e3843: such
-        a window holding nothing was settled at 0 without a word, a fill its trades listed late dropped for good."""
+        a window holding nothing was settled at 0 without a word, a fill its trades listed late dropped for good. The
+        sides so recorded now."""
         sides = [side for side, o in q["orders"].items() if self.checkable(o) and not o.get("unverified")]
         if not sides:
-            return
+            return sides
         for side in sides:
             o = q["orders"][side]
             o.update(unverified=True, note=(o.get("note") or "") + "；结算时成交记录一直读不到，没能核对，按已知的记")
@@ -3374,6 +3375,7 @@ class Engine:
                      f"{FILL_LOG_TRIES} 次都没读到，没能核对有没有漏记的成交，按已知的记（"
                      + "、".join(f"{mk.SIDES_CN[s]} {mk.fmt(dnum(q['orders'][s].get('filled')))} 份" for s in sides)
                      + "）；请到 Polymarket 核对这一场", key="unverified")
+        return sides
 
     async def settle_pass(self) -> None:
         now = self.now()
@@ -3397,13 +3399,16 @@ class Engine:
                 if not await self.log_fill_times(q, logs):
                     self.save(q)
                     continue
-            if not q.get("fills_logged"):   # settled without its trades: not quietly (audit f5e3843)
-                self.unchecked(q)
+            # settled without its trades: not quietly (audit f5e3843), recorded unverified and said
+            marked = [] if q.get("fills_logged") else self.unchecked(q)
             filled = {side: dnum(o.get("filled")) for side, o in q["orders"].items()}   # as the trades checked them
-            if not any(filled.values()) and not any(o.get("unverified") for o in q["orders"].values()):
+            if not any(filled.values()) and all(side in marked or not o.get("unverified") for side, o in q["orders"].items()):
                 # nothing bought, the trades read again to be sure: settled at 0 without a result read or a notice, as
                 # the old CLOB's unfilled windows are at once (12-16: on NEX, where every order off the book is ended
-                # by its trades, each unfilled window read its result and said "成交 涨 0 / 跌 0，盈亏 +0.00")
+                # by its trades, each unfilled window read its result and said "成交 涨 0 / 跌 0，盈亏 +0.00"). So too
+                # when its trades could not be read, nothing known bought: unchecked() just recorded it unverified (the
+                # review lists it) and said so, once in ten minutes for all of them; a result read and that notice for
+                # each would be a message a window for as long as the trades stay unreadable
                 q.pop("resettle", None)
                 q.update(phase="settled", pnl=0.0)
                 self.save(q)
