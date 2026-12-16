@@ -2362,23 +2362,27 @@ class Engine:
         one cancelled, so it did rest, was dropped unread); none there and not cancelled, it never rested."""
         gate = asyncio.Semaphore(GHOST_READS_AT_ONCE)
 
-        async def read(h: str) -> tuple[str, Row | None, D | None, BaseException | None]:
+        async def read(h: str) -> tuple[str, Row | None, D | None, D, BaseException | None]:
             async with gate:
                 try:
                     row = await asyncio.wait_for(self.x.order(h), GHOST_READ_S)
                     if row is not None:
-                        return h, row, row.matched, None
+                        return h, row, row.matched, D(0), None
                     g = self.ghosts.get(h) or {}
                     cid = str((g.get("record") or {}).get("condition_id") or "")
                     if not cid:   # kept by an older version without its record: nothing to read the trades of
-                        return h, None, D(0), None
+                        return h, None, D(0), D(0), None
                     fills = await asyncio.wait_for(self.trades_of(cid, since=float(g.get("answered_at") or self.now())),
                                                    GHOST_READ_S)
-                    return h, None, fills.get(h, D(0)), None
+                    # its shares of trades the chain FAILED for now count as bought, as in read_final (audit f5e3843:
+                    # left out, one eaten whole while NEX still retried its trade read as one that never rested, and
+                    # the ghost was dropped: the fill in no record, and no settlement's check of the trades to find it)
+                    failed = self.trades_failed.get(cid, {}).get(h, D(0))
+                    return h, None, fills.get(h, D(0)) + failed, failed, None
                 except Exception as error:
-                    return h, None, None, error
+                    return h, None, None, D(0), error
         told = []
-        for h, row, bought, error in await asyncio.gather(*(read(h) for h in todo)):
+        for h, row, bought, failed, error in await asyncio.gather(*(read(h) for h in todo)):
             g = self.ghosts.get(h)
             if g is None:   # another pass took it while this read
                 continue
@@ -2397,16 +2401,17 @@ class Engine:
             name = f"{mk.window_name(coin, start)} {mk.SIDES_CN.get(str(g.get('side')), '')}方" if coin else h[:12]
             if bought > 0:
                 kept = self.restore_ghost(h, g, (row.id if row is not None else "") or h, bought,
-                                          by_trades=row is None)
-                told.append(f"{name}（成交 {mk.fmt(bought)} 份，" + ("已补进账本，照常结算和领取）" if kept else
-                                                                   "这部分没记进账本，请到 Polymarket 核对）"))
+                                          by_trades=row is None, failed=failed)
+                told.append(f"{name}（成交 {mk.fmt(bought)} 份，"
+                            + (f"其中 {mk.fmt(failed)} 份链上暂时失败（FAILED），先按成交算；" if failed > 0 else "")
+                            + ("已补进账本，照常结算和领取）" if kept else "这部分没记进账本，请到 Polymarket 核对）"))
             else:
                 told.append(f"{name}（没有成交）")
         self.keep_ghosts()
         if told:
             self.problem(f"有 {len(told)} 张判为没发出的单其实挂上了，已按哈希撤掉：" + "；".join(told), key="ghost")
 
-    def restore_ghost(self, h: str, g: dict, oid: str, bought: D, by_trades: bool = False) -> bool:
+    def restore_ghost(self, h: str, g: dict, oid: str, bought: D, by_trades: bool = False, failed: D = D(0)) -> bool:
         """A send judged refused whose order rested and filled after all: its record (kept with the ghost) back in the
         ledger, under a key of its own (the window may have been placed again since), with what it bought: settled,
         reviewed and claimed like any other. Both sides of one send ghosted and restored go back into one record, as
@@ -2438,7 +2443,8 @@ class Engine:
         # the moment of its first fill as the settlement's trades told it, when they did: not replaced by this read's
         o.update(state="final", id=oid, hash=h, filled=str(bought), first_fill=o.get("first_fill") or now, gone=now, final_at=now,
                  seen=[[round(now, 3), str(bought)]], by_trades=by_trades,
-                 note="判为没发出的单其实挂上了：按" + ("成交记录" if by_trades else "订单哈希") + "找回成交")
+                 note="判为没发出的单其实挂上了：按" + ("成交记录" if by_trades else "订单哈希") + "找回成交"
+                 + (f"；{mk.fmt(failed)} 份成交链上暂时失败（FAILED），先按成交算" if failed > 0 else ""))
         self.by_id[o["id"]] = (key, side)
         self.save(q)
         return True
@@ -2665,9 +2671,13 @@ class Engine:
                         return
                     if o["state"] not in UNSURE:   # moved on while the trades were read
                         return
-                    got = fills.get(h, D(0))
+                    # its shares of trades the chain FAILED for now count as bought, as in read_final (audit f5e3843:
+                    # left out, one eaten whole while NEX still retried its trade was given up as never placed, its
+                    # level quoted again 3 s later and its fill out of the exposure)
+                    failed = self.trades_failed.get(q["condition_id"], {}).get(h, D(0))
+                    got = fills.get(h, D(0)) + failed
                     if got > 0:
-                        self.gone_with_fills(q, side, h, got)
+                        self.gone_with_fills(q, side, h, got, failed)
                         return
                     self.never_placed(q, side, "交易所查无此订单哈希（订单号就是哈希），成交记录里也没有，确认没挂上")
                     o["by_trades"] = True   # its trades read again at settlement: a fill listed late is added then
@@ -2680,15 +2690,17 @@ class Engine:
             return
         await self.unknown_expired(q, side)
 
-    def gone_with_fills(self, q: dict, side: str, h: str, got: D) -> None:
-        """An order of unknown state with no record (NEX: none rests) that the trades show bought `got` under its hash:
-        placed after all, and off the book now. Its fills recorded (its window withdrawn long before: UNKNOWN_GRACE_S)."""
+    def gone_with_fills(self, q: dict, side: str, h: str, got: D, failed: D = D(0)) -> None:
+        """An order of unknown state with no record (NEX: none rests) that the trades show bought `got` under its hash
+        (`failed` of it in trades FAILED for now): placed after all, and off the book now. Its fills recorded (its
+        window withdrawn long before: UNKNOWN_GRACE_S)."""
         o, now = q["orders"][side], self.now()
         o.update(id=h)
         self.by_id[h] = (q["key"], side)
         self.learn_id_is_hash(True)
         self.note_fill(q, side, got, at=now)
-        o.update(state="final", final_at=now, by_trades=True, note="交易所查不到这张单（已不在盘口），按成交记录：有成交")
+        o.update(state="final", final_at=now, by_trades=True, note="交易所查不到这张单（已不在盘口），按成交记录：有成交"
+                 + (f"；{mk.fmt(failed)} 份成交链上暂时失败（FAILED），先按成交算" if failed > 0 else ""))
         self.save(q)
 
     def never_placed(self, q: dict, side: str, note: str) -> None:
@@ -2740,13 +2752,15 @@ class Engine:
             return
         if o["state"] not in UNSURE:  # moved on while the trades were read
             return
-        got = fills.get(h, D(0))
+        failed = self.trades_failed.get(q["condition_id"], {}).get(h, D(0))   # FAILED for now: counted as bought, as
+        got = fills.get(h, D(0)) + failed                                    # in read_final (audit f5e3843)
         if got > 0:
             o.update(id=h)
             self.by_id[h] = (q["key"], side)
             self.learn_id_is_hash(True)
             self.note_fill(q, side, got, at=float(q["start"]) - self.ms(q["coin"]).expiry_s)  # at the latest: when it expired
-            o.update(state="final", final_at=now, by_trades=True, note="状态不明，到期后按成交记录核实：有成交")
+            o.update(state="final", final_at=now, by_trades=True, note="状态不明，到期后按成交记录核实：有成交"
+                     + (f"；{mk.fmt(failed)} 份成交链上暂时失败（FAILED），先按成交算" if failed > 0 else ""))
         elif self.id_is_hash:
             o.update(state="not_found", by_trades=True, note="状态不明，到期后按成交记录核实：没有成交")
         else:  # whether the CLOB's id is the hash was never confirmed on this account: no trade under it proves little
@@ -3244,6 +3258,9 @@ class Engine:
         got = cache[cid]
         if got is None:
             q["fill_log_tries"] = int(q.get("fill_log_tries") or 0) + 1
+            if q["fill_log_tries"] < FILL_LOG_TRIES:   # read again after a wait that doubles (30 s, 60 s), not at the
+                # settle loop's next pass (audit f5e3843: 10 s apart, the tries were spent in 20 s of a failing trades API)
+                q["result_retry"] = self.now() + RESULT_RETRY_S * 2 ** (q["fill_log_tries"] - 1)
             return False
         log, failed = got
         wait = False
@@ -3298,6 +3315,11 @@ class Engine:
             o["note"] = (o.get("note") or "") + f"；{mk.fmt(held - confirmed)} 份成交在链上失败（FAILED），不算"
             self.problem(f"{name}有 {mk.fmt(held - confirmed)} 份成交在链上失败了（FAILED，结束 {FAILED_GRACE_S // 60} 分钟后"
                          f"仍没成功，没拿到份额）：已从成交里去掉，按 {mk.fmt(confirmed)} 份算", key="fills-fixed")
+        if failed.get(oid, D(0)) > 0 and self.now() < q["start"] + mk.period_of(q["coin"]) + FAILED_GRACE_S:
+            # shares FAILED for now that the record does not hold (its fills read before that trade was listed) can be
+            # CONFIRMED all the same: the window waits for them as for those it holds (audit f5e3843: only a record
+            # holding more than the trades confirmed waited; one holding none was settled at 0 for good, without them)
+            return True
         if o.get("unverified") and o.get("id"):   # its id known (or its hash found as one): the trades are its whole story
             if abs(dnum(o.get("filled")) - confirmed) <= FILLS_TOLERANCE:
                 o["unverified"] = False
@@ -3309,6 +3331,20 @@ class Engine:
                              "差额说不清：按记的算，请到 Polymarket 核对", key="unverified")
         return False
 
+    def unchecked(self, q: dict) -> None:
+        """A window settled without its trades (unread FILL_LOG_TRIES times): an order only they tell the fills of
+        (checkable: ended by its trades, or not verified) is recorded unverified, and that is said. Audit f5e3843: such
+        a window holding nothing was settled at 0 without a word, a fill its trades listed late dropped for good."""
+        sides = [side for side, o in q["orders"].items() if self.checkable(o) and not o.get("unverified")]
+        if not sides:
+            return
+        for side in sides:
+            o = q["orders"][side]
+            o.update(unverified=True, note=(o.get("note") or "") + "；结算时成交记录一直读不到，没能核对，按已知的记")
+        self.problem(f"{mk.window_name(q['coin'], q['start'])} {'、'.join(mk.SIDES_CN[s] for s in sides)}方：结算时成交记录读了 "
+                     f"{FILL_LOG_TRIES} 次都没读到，没能核对有没有漏记的成交，按已知的记（"
+                     + "、".join(f"{mk.SIDES_CN[s]} {mk.fmt(dnum(q['orders'][s].get('filled')))} 份" for s in sides)
+                     + "）；请到 Polymarket 核对这一场", key="unverified")
 
     async def settle_pass(self) -> None:
         now = self.now()
@@ -3332,6 +3368,8 @@ class Engine:
                 if not await self.log_fill_times(q, logs):
                     self.save(q)
                     continue
+            if not q.get("fills_logged"):   # settled without its trades: not quietly (audit f5e3843)
+                self.unchecked(q)
             filled = {side: dnum(o.get("filled")) for side, o in q["orders"].items()}   # as the trades checked them
             if not any(filled.values()) and not any(o.get("unverified") for o in q["orders"].values()):
                 # nothing bought, the trades read again to be sure: settled at 0 without a result read or a notice, as
@@ -4240,27 +4278,31 @@ class Engine:
 
     def today(self) -> dict[str, Any]:
         """Today's (Beijing time) windows with a fill, by window (its levels and attempts together): how many, how many
-        bought both sides, how many settled, and the settled P&L."""
+        bought both sides, how many settled, and the settled windows' P&L."""
         return self.per_version("today", self._today, self.day())
 
     def _today(self) -> dict[str, Any]:
+        """A window's P&L counts once every filled record of it is settled, as on the review's cards (11-28's rule,
+        journal.whole_windows; audit f5e3843: one settled level by level showed its settled levels' P&L here and on 📌,
+        and nothing on the review's 今天 card, while "已结算" here did not count it). The loss stop's day_pnl is not this:
+        it counts each settled record at once."""
         day = self.day()
         windows: dict[str, dict[str, Any]] = {}
-        pnl = 0.0
         for q in self.ledger.rows.values():
             if q.get("foreign") or mk.dt.datetime.fromtimestamp(q["start"], mk.BEIJING).date() != day:
                 continue
             f = {s: dnum(o.get("filled")) for s, o in q["orders"].items()}
             if not any(f.values()):
                 continue  # withdrawn with nothing filled: not a trade
-            w = windows.setdefault(q["slug"], {"sides": set(), "settled": True})
+            w = windows.setdefault(q["slug"], {"sides": set(), "settled": True, "pnl": 0.0})
             w["sides"] |= {s for s, v in f.items() if v > 0}
             if q.get("phase") == "settled":
-                pnl += float(q.get("pnl") or 0)
+                w["pnl"] += float(q.get("pnl") or 0)
             else:
                 w["settled"] = False
         return {"fills": len(windows), "both": sum(1 for w in windows.values() if len(w["sides"]) == len(mk.SIDES)),
-                "pnl": pnl, "settled": sum(1 for w in windows.values() if w["settled"])}
+                "pnl": sum((w["pnl"] for w in windows.values() if w["settled"]), 0.0),
+                "settled": sum(1 for w in windows.values() if w["settled"])}
 
     def review_reader(self) -> Callable[..., Iterator[dict]]:
         """For a review worked out in another thread. Here, on the event loop: the working records copied (a record and

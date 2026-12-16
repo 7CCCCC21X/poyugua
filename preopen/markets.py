@@ -262,20 +262,33 @@ def level_problem(listing: Listing, price: D, shares: D) -> str:
     return ""
 
 
+FINAL_STATUSES = ("resolved", "settled")   # a resolution status that says the result is final: "settled" is UMA's last
+                                           # state, its price returned to the market (the SDK's UmaResolutionStatus has
+                                           # it; audit f5e3843: refused, such a window was never settled nor claimed)
+
+
+def resolution_statuses(m: dict) -> list[str]:
+    """The resolution statuses Gamma gives for a market (umaResolutionStatus on a CTF market, resolutionStatus on a V2
+    one), lower case; an empty one is none."""
+    return [str(m.get(k)).strip().lower() for k in ("umaResolutionStatus", "resolutionStatus") if m.get(k)]
+
+
 def resolved(m: dict) -> bool:
-    """A closed market whose result is final: where Gamma gives a resolution status (umaResolutionStatus on a CTF
-    market, resolutionStatus on a V2 one) it says "resolved" ("proposed", "active" while it is not). Closed at the end
-    of its window, a market shows its last trades' prices until it is resolved (audit 96203d7: a last trade at 0.50 /
-    0.50 could have been settled 50/50)."""
+    """A closed market whose result is final: where Gamma gives a resolution status it says so (FINAL_STATUSES;
+    "proposed", "active" while it is not). Closed at the end of its window, a market shows its last trades' prices until
+    it is resolved (audit 96203d7: a last trade at 0.50 / 0.50 could have been settled 50/50)."""
     if not m.get("closed"):
         return False
-    return all(str(m.get(k)).strip().lower() == "resolved" for k in ("umaResolutionStatus", "resolutionStatus") if m.get(k))
+    return all(s in FINAL_STATUSES for s in resolution_statuses(m))
 
 
 def split(m: dict) -> bool:
     """A resolved market that paid each side half (outcomePrices 0.5 / 0.5): resolved 50/50, no winner. 11-27 audit:
-    such a market was never settled, its fills counted as unsettled risk for good."""
-    if not resolved(m):
+    such a market was never settled, its fills counted as unsettled risk for good. Only on Gamma's word that it is
+    resolved: 0.5 / 0.5 is also what a closed market's last trades can show before its result, with its status still
+    empty (audit f5e3843: a closed market without a status was settled 50/50 on them). winner() needs no status: no
+    trade is at 1 / 0."""
+    if not resolved(m) or not resolution_statuses(m):
         return False
     prices = json_list(m.get("outcomePrices")) or []
     return len(prices) == 2 and all(dec(x) == D("0.5") for x in prices)

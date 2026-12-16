@@ -27,8 +27,9 @@ def quotes(e, slug=None):
                   key=lambda q: (q["start"], q["coin"], q["level"], q["attempt"]))
 
 
-async def settle_win(e, clock, pub, x, side="up", shares="10", result=("1", "0")):
-    """One BTC window: `side` bought `shares` at 49¢, cancelled at its time, resolved to `result`."""
+async def settle_win(e, clock, pub, x, side="up", shares="10", result=("1", "0"), **status):
+    """One BTC window: `side` bought `shares` at 49¢, cancelled at its time, resolved to `result` (`status`: Gamma's
+    resolution status fields, e.g. umaResolutionStatus="resolved")."""
     start = mk.window_starts(clock.t, e.s)[0]
     m = pub.list_window("btc", start)
     await tick(e)
@@ -38,7 +39,7 @@ async def settle_win(e, clock, pub, x, side="up", shares="10", result=("1", "0")
     await tick(e)
     await tick(e, 6)
     clock.t = start + 400
-    pub.results[m["slug"]] = {**m, "closed": True, "outcomePrices": json.dumps(list(result))}
+    pub.results[m["slug"]] = {**m, "closed": True, "outcomePrices": json.dumps(list(result)), **status}
     await tick(e)
     await tick(e, 30)
     return q
@@ -219,7 +220,8 @@ class ExchangeAnswersTest(unittest.IsolatedAsyncioTestCase):
         x = PaperExchange(D("1000"), clock=Clock())
         x.live = True
         e, clock, pub, x = make_engine(exchange=x, clock=x.clock)
-        q = await settle_win(e, clock, pub, x, result=("0.5", "0.5"))
+        # resolved 50/50 on Gamma's word (audit f5e3843: 0.5 / 0.5 on a closed market without a status is no result)
+        q = await settle_win(e, clock, pub, x, result=("0.5", "0.5"), umaResolutionStatus="resolved")
         self.assertEqual((q["phase"], q["result"], q["pnl"], q["redeem"]), ("settled", "split", 0.1, "pending"))   # 10 x 0.5 - 4.90
         self.assertEqual(e.exposure(), D(0))
         review = journal.journal(e.all_records(), clock.t, 60)
