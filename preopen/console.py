@@ -614,7 +614,9 @@ class Console:
             if left:
                 e.stopping = ""
                 e.pause("切换到模拟盘没完成", f"还有 {left} 张真实挂单没确认撤掉")
-                text = (f"没切换：还有 {left} 张真实挂单没确认撤掉。已暂停新挂，撤单继续；过一两分钟在 🩺 体检里看挂单清零了再切")
+                eta = e.withdraw_eta(left)   # thousands resting: a withdrawal stops at its 30 s, the cancel loop goes on
+                text = (f"没切换：还有 {left} 张真实挂单没确认撤掉。已暂停新挂，撤单继续{eta}；"
+                        + ("撤完后" if eta else "过一两分钟") + "在 🩺 体检里看挂单清零了再切")
                 self.notify("⚠️ " + text)
                 return False, text
             if trial is not None:

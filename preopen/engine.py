@@ -3762,9 +3762,16 @@ class Engine:
             self.problem(f"紧急停止：撤单出错（{error}），撤单循环继续撤", key="emergency")
         left = self.may_rest()   # the late answers' and the sends judged refused too (audit 12-08: "all cancelled"
                                  # was said while those rested)
-        text = f"已暂停，{n} 场在撤单{extra}" + (f"；还有 {left} 张在撤/核对中，撤单循环继续" if left else "；本程序的挂单都已撤掉")
+        text = f"已暂停，{n} 场在撤单{extra}" + (f"；还有 {left} 张在撤/核对中，撤单循环继续{self.withdraw_eta(left)}" if left
+                                              else "；本程序的挂单都已撤掉")
         self.notify(f"🛑 紧急停止：{text}")
         return text
+
+    def withdraw_eta(self, left: int) -> str:
+        """How long `left` orders take to cancel at the cancel bucket's rate, said when it is more than a moment (a
+        withdrawal cancels a second of the bucket a pass, the passes a second apart: audit f5e3843)."""
+        rate = max(1.0, float(self.s.cancel_rate))
+        return f"（每秒撤约 {rate:g} 张，大约 {mk.span(left / rate)}撤完）" if left > 2 * rate else ""
 
     # ------------------------------------------------------------------ operator
     def drop_unsent(self, why: str) -> int:

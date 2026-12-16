@@ -384,6 +384,7 @@ class WithdrawalTest(unittest.IsolatedAsyncioTestCase):
             text = await e.emergency()
             self.assertLessEqual(clock.t - began, 1.5)                   # was: 17 s
             self.assertIn("撤单循环继续", text)
+            self.assertIn("撤单循环继续（每秒撤约", text)           # how long the rest take (minutes at the deployment's scale)
             while x.book and clock.t < began + 60:                       # cancel_loop's own schedule
                 await e.cancel_pass()
                 clock.advance(e.cancel_wait())
