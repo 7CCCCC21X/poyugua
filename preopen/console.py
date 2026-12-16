@@ -22,6 +22,7 @@ from . import config, export, journal
 from . import markets as mk
 from .config import ConfigError
 from .engine import STARTING
+from .telegram import FILE_MAX
 
 LOG = logging.getLogger(__name__)
 REVIEW_CACHE_S = 60       # one review (one filter) is worked out at most this often: the page refreshes it every minute
@@ -337,6 +338,8 @@ class Console:
         try:
             name, data = await self.xlsx(query)
             _, label, _ = self.label(query)
+            if len(data) > FILE_MAX:   # Telegram would refuse it (audit f5e3843)
+                raise ValueError(f"这份有 {len(data) / 2**20:.0f} MB，超过 Telegram 的 50 MB 上限：选短一点的时间段，或者点「导出 Excel（全部表）」下载")
             if self.send_file_cb(name, data, f"📤 网页复盘导出的 {label.replace('_', ' · ')}：第一张「总览」写着每张表看什么") is False:
                 raise ValueError("Telegram 的发件队列满了，过一会儿再点")
             self._sent_at = time.monotonic()   # the gap from the hand-over; nothing went, no wait for the next try

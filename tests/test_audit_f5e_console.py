@@ -338,6 +338,56 @@ class UrgentBehindFileTest(unittest.IsolatedAsyncioTestCase):
         await tg.close()
 
 
+class Refused(Uploading):
+    """Telegram that never takes the file."""
+
+    async def _send_document(self, name, data, caption):
+        raise RuntimeError("sendDocument: 502 Bad Gateway")
+
+
+class FileNotSentTest(unittest.IsolatedAsyncioTestCase):
+    """A file Telegram does not take (over its 50 MB, which the 全部报价 CSV passes after about 70 days; or refused three
+    times): dropped with a log line only, the operator left waiting for it. Now said in the chat."""
+
+    async def test_a_file_over_the_limit_is_said_not_tried(self):
+        tg = Uploading()
+        with mock.patch("preopen.telegram.FILE_MAX", 1000):
+            self.assertFalse(tg.send_file("全部报价_全部.csv", b"x" * 1001, "全部报价"))       # was: queued, tried 3 times
+        text, _, document = tg.outbox.get_nowait()
+        self.assertIsNone(document)
+        self.assertIn("全部报价_全部.csv 有 0 MB，超过 Telegram 的 50 MB 上限", text)
+        self.assertEqual((tg.files_out, tg.outbox.qsize()), (0, 0))
+        await tg.close()
+
+    async def test_a_file_refused_three_times_is_said(self):
+        tg = Refused()
+        tg.send_file("全部报价_全部.csv", b"x" * 1000, "全部报价")
+        real_sleep = asyncio.sleep
+
+        async def quick(_seconds, *args, **kwargs):
+            await real_sleep(0)
+        with mock.patch("asyncio.sleep", quick), self.assertLogs("preopen.telegram", "WARNING"):
+            sender = asyncio.create_task(tg.sender())
+            try:
+                await wait_until(lambda: tg.posts)
+            finally:
+                sender.cancel()
+                await asyncio.gather(sender, return_exceptions=True)
+        self.assertEqual(len(tg.posts), 1)                                           # was: nothing said
+        self.assertIn("文件 全部报价_全部.csv 没发出去", tg.posts[0][1]["text"])
+        self.assertEqual(tg.files_out, 0)
+        await tg.close()
+
+    async def test_the_pages_send_says_a_workbook_too_large(self):
+        e, *_ = make_engine(settings())
+        sent = []
+        c = Console(e, {}, Path(tempfile.mkdtemp()) / "c.json", {}, send_file=lambda *a: sent.append(a))
+        with mock.patch.object(console_module, "FILE_MAX", 10):
+            with self.assertRaisesRegex(ValueError, "超过 Telegram 的 50 MB 上限"):    # was: handed over, never came
+                await c.send_export({"range": "all"})
+        self.assertEqual(sent, [])
+
+
 # ---------------------------------------------------------------- 4(c): a risk limit off with one tap
 def piece(pattern: str) -> str:
     found = re.search(pattern, SCRIPT, re.S)

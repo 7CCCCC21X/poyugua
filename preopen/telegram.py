@@ -25,6 +25,7 @@ from .redact import clip, redact
 LOG = logging.getLogger(__name__)
 API = "https://api.telegram.org"
 MAX_LEN = 3900
+FILE_MAX = 50 * 2**20   # the Bot API's sendDocument takes files up to 50 MB: a larger one is refused, however often tried
 
 BUTTONS = {  # keyboard button text -> command
     "📊 状态": "/status",
@@ -137,7 +138,14 @@ class Telegram:
 
     def send_file(self, name: str, data: bytes, caption: str = "") -> bool:
         """Queue a file (a document: up to 50 MB through the Bot API), sent in turn after the messages before it.
-        False where the queue is full and the file was dropped (the page's 发到 Telegram says so)."""
+        False where the queue is full and the file was dropped (the page's 发到 Telegram says so), or the file is larger
+        than Telegram takes: said in the chat instead (audit f5e3843: tried three times and dropped, a log line only; the
+        全部报价 CSV passes 50 MB after about 70 days)."""
+        if len(data) > FILE_MAX:
+            LOG.warning("Telegram 文件太大，没发 %s（%.1f MB）", name, len(data) / 2**20)
+            self.send(f"📤 {name} 有 {len(data) / 2**20:.0f} MB，超过 Telegram 的 50 MB 上限，发不出去：选短一点的时间段，"
+                      "或者只导一个市场，再导一次")
+            return False
         try:
             self.outbox.put_nowait((redact(caption)[:1000], None, (name, data)))
             self.files_out += 1
@@ -218,6 +226,8 @@ class Telegram:
             if not sent:   # said where it can be read (audit 96203d7: one dropped after the flood waits went unsaid)
                 LOG.warning("Telegram 没发出去，丢弃%s：%s", f"文件 {document[0]}" if document is not None else "消息",
                             clip(text, 80))
+                if document is not None:   # and a file in the chat too, where it was waited for (audit f5e3843)
+                    self.send(f"⚠️ 文件 {document[0]} 没发出去（Telegram 一直没收下），过一会儿再导一次")
             if document is not None:
                 self.files_out = max(0, self.files_out - 1)
             await asyncio.sleep(1.0)
