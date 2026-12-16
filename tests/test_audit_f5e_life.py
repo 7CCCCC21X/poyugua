@@ -21,6 +21,7 @@ from preopen import markets as mk
 from preopen.console import Console
 from preopen.exchange import PaperExchange, Row
 from preopen.ledger import Ledger
+from preopen import web
 from preopen.telegram import Reply, Telegram
 
 KEY = "0x" + "11" * 32
@@ -175,6 +176,24 @@ class StartingTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         self.assertEqual((q["phase"], q["reason"]), ("closing", "暂停"))
         self.assertEqual(s.engine.blocked, "")
+
+    async def test_the_first_seconds_are_said_as_a_start_not_a_stop(self):
+        """Till the check, the page and 🩺 say it is starting (no 改绑 button offered: the account is not known to be
+        another's); once checked, the same as ever."""
+        s = await self.held_start("paper")
+        e = s.engine
+        self.assertTrue(e.report()["starting"])
+        self.assertIn("⏳ 程序正在启动，还没核对账户，过几秒再看", e.check_text())   # the verdict
+        self.assertIn("⏳ 账本账户：程序正在启动", e.check_text())
+        s.gate.set()
+        for _ in range(500):
+            if e.blocked != eng.STARTING:
+                break
+            await asyncio.sleep(0.01)
+        self.assertFalse(e.report()["starting"])
+        self.assertNotIn("程序正在启动", e.check_text())
+        self.assertIn('$("rebindBtn").hidden = !!d.starting;', web.PAGE)
+        self.assertIn('d.starting ? "启动中"', web.PAGE)
 
 
 # ---------------------------------------------------------------- P1-1 (b): a rebind while the process stops

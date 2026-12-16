@@ -1633,9 +1633,10 @@ function renderTop(d) {
   // the process running is not the same as new orders being placed: a hold (risk, cooldown) or a block says so here,
   // on every tab, and the other tabs say why under the header (the overview says it in full)
   const hold = !d.blocked && !d.paused ? (d.hold || d.cooldown || "") : "";
-  runState(d.blocked ? "不工作" : d.paused ? "已暂停" : hold ? "暂不新挂" : "运行中", d.blocked ? "stop" : d.paused ? "pause" : hold ? "hold" : "run", d.blocked || hold || "");
+  // the first seconds of a start (the account not checked yet) are not a stop: said as starting, no 改绑 offered
+  runState(d.starting ? "启动中" : d.blocked ? "不工作" : d.paused ? "已暂停" : hold ? "暂不新挂" : "运行中", d.starting ? "hold" : d.blocked ? "stop" : d.paused ? "pause" : hold ? "hold" : "run", d.blocked || hold || "");
   $("staleNote").hidden = true;
-  const why = d.blocked ? "⛔ 不工作：" + d.blocked : hold ? "⏳ 暂不新挂：" + hold : "";
+  const why = d.starting ? "⏳ " + d.blocked : d.blocked ? "⛔ 不工作：" + d.blocked : hold ? "⏳ 暂不新挂：" + hold : "";
   $("topWarn").hidden = !why || state.tab === "overview"; $("topWarn").textContent = why;
   const t = d.today || {};
   const going = d.withdrawing || 0;   // of the resting orders, those being withdrawn (on the book till the cancel is confirmed)
@@ -1658,7 +1659,8 @@ function cancelNote(t) {
 const REDEEM = {pending:"待领取", retry:"重试中", done:"已领取", failed:"领取失败", manual:"需手动领取", none:"—", "":""};
 const STATE = {open:"挂着", placing:"发送中", unknown:"状态不明", gone:"已撤/核对中", final:"已结束", rejected:"被拒", not_sent:"没发出", not_found:"没挂上"};
 function renderOverview(d) {
-  $("blocked").hidden = !d.blocked; $("blockedText").textContent = d.blocked ? "⛔ " + d.blocked : "";
+  $("blocked").hidden = !d.blocked; $("blockedText").textContent = d.blocked ? (d.starting ? "⏳ " : "⛔ ") + d.blocked : "";
+  $("rebindBtn").hidden = !!d.starting;
   const hold = d.blocked ? "" : (d.hold || d.cooldown);
   $("hold").hidden = !hold && !d.budget_note; $("hold").textContent = [hold && ("暂不新挂：" + hold), d.pause_detail && ("暂停时：" + d.pause_detail), d.budget_note && ("资金：" + d.budget_note)].filter(Boolean).join("　");
   const t = d.today || {};

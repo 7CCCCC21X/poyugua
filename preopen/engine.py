@@ -4477,6 +4477,7 @@ class Engine:
                      "listing": median(self.listing_lags)},
             "cancel_timing": self.cancel_timing(now),
             "today": t, "hold": self.hold(), "budget_note": self.budget_note, "blocked": self.blocked,
+            "starting": self.blocked == STARTING,   # the first seconds of a start: said as that, no 改绑 offered
             "pause_detail": self.pause_detail() if self.paused else "",
             "exposure": float(self.exposure()), "day_pnl": float(self.day_pnl()), "risk": self.risk_hold(),
             "limits": {"exposure": float(self.s.max_exposure_usd), "daily_loss": float(self.s.max_daily_loss_usd)},
@@ -4611,7 +4612,9 @@ class Engine:
         resting, total = n.get("resting", 0), cov["total"]
         short = n.get("stopped", 0) + n.get("budget", 0)
         pending = n.get("queued", 0) + n.get("waiting", 0)
-        if self.blocked:
+        if self.blocked == STARTING:
+            verdict = f"⏳ {STARTING}，过几秒再看"
+        elif self.blocked:
             verdict = f"⛔ 不工作：{self.blocked}"
         elif self.paused:
             verdict = f"⏸ 已暂停（{self.pause_text()}），不挂单（▶️ 恢复 或 /resume）" + (
@@ -4750,7 +4753,7 @@ class Engine:
             signer = str(getattr(getattr(self.x, "client", None), "signer", "") or "")
             lines.append(f"ℹ️ 账户：钱包 {wallet}（{getattr(self.x, 'wallet_type', '') or '?'}），签名地址 {signer}；API Key："
                          + ("Railway 里填的 POLY_API_KEY" if self.s.clob_key else "用私钥生成") + "。钱包要和网页右上角个人资料里的地址一样")
-        lines.append(f"⛔ 账本账户：{self.blocked}" if self.blocked else
+        lines.append(f"⏳ 账本账户：{STARTING}" if self.blocked == STARTING else f"⛔ 账本账户：{self.blocked}" if self.blocked else
                      "✅ 账本账户：一致；撤单范围：" + ("整个 API Key" if self.s.key_exclusive else "只撤本程序签的单"))
         if not self.snapshot_at:
             lines.append("⛔ 账户快照：还没读到")
