@@ -30,7 +30,7 @@ from typing import Any
 
 from preopen import config, export as xls, journal, refusals, region
 from preopen import markets as mk
-from preopen.engine import EXPIRED_MARGIN_S, Engine
+from preopen.engine import EXPIRED_MARGIN_S, STARTING, Engine
 from preopen.exchange import LiveExchange, PaperExchange
 from preopen.feed import MarketFeed
 from preopen.gamma import PublicApi
@@ -717,6 +717,10 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
                    admins=settings.telegram_admins)
           if settings.telegram_token and settings.telegram_chat else None)
     engine = Engine(settings, exchange, pub, ledger, notify=tg.send if tg else None)
+    # the console and Telegram take commands before engine.run() has checked whose account the key is: till then the
+    # engine is blocked (a pause is kept, nothing is closed or cancelled; audit f5e3843: a 🛑 in those seconds cancelled
+    # every order of the key's account, another's, and withdrew the ledger's records, their cancels sent under that key)
+    engine.blocked = STARTING
     # Polymarket's public feed of new markets: a market's first order goes the moment it is announced, not a fixed wait
     # after the opening was seen (PREOPEN_OPEN_PUSH; read at each use: the page switches it without a restart)
     engine.feed = MarketFeed(engine.on_new_market, clock=engine.now, enabled=lambda: engine.s.open_push)

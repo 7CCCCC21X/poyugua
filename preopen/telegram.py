@@ -368,7 +368,11 @@ class Telegram:
                     LOG.warning("Telegram 收消息失败：%s", self.scrub(error))
                     await asyncio.sleep(10)
                     continue
-                for u in updates or []:
+                if not isinstance(updates, list):   # not a list of updates (Telegram's answer is one): read again later,
+                    LOG.warning("Telegram 收消息：回的不是消息列表（%s），10 秒后再读", type(updates).__name__)   # the
+                    await asyncio.sleep(10)          # reader never ends on it (audit f5e3843: a `true` ended it for good,
+                    continue                         # unsaid, the sender going on)
+                for u in updates:
                     try:
                         self.offset = max(self.offset, int(u.get("update_id", 0)) + 1)
                         msg, cb = u.get("message"), u.get("callback_query")

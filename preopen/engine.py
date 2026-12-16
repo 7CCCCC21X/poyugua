@@ -102,11 +102,15 @@ CLAIMS_EVERY_S = 600       # the account's claimable winnings (its resolved posi
 CLAIMS_READ_S = 5.0        # often, each read given this long; the day's record reads them with the cash, at one moment,
 CLAIMS_FRESH_S = 60        # and takes a read this recent (else the records' own count, and it says so)
 CLAIM_SEEN_S = 300         # a win left to be claimed elsewhere, settled this long ago and not claimable on the account: claimed
+CLAIMS_APART_S = CLAIMS_EVERY_S // 2   # ...once a read this long after the first one that left it out leaves it out again
 CLAIM_LATE_S = 900         # ...still claimable this long after it settled: said once (the auto-claim takes half a minute)
 CLAIMED_ELSEWHERE = "已领取（账户里这一场已经没有可领的：Polymarket 自动领取，或网页上领了）"
 RESULT_LATE_S = 6 * 3600   # a window still without its result this long after its end is said (and again as long after)
 SEEN_MARGIN_S = 3         # an order accepted this long before a snapshot began should be in it
-LEDGER_FREE_WARN = 500 * 2**20   # the check warns when the ledger's disk has less than this left
+LEDGER_FREE_WARN = 500 * 2**20   # the check warns when the ledger's disk has less than this left (and Telegram, daily)
+# blocked (main.run) from the moment the console and Telegram take commands until run() has checked the account: no
+# record is closed nor any order cancelled under a key not known yet to be the ledger's account's (audit f5e3843)
+STARTING = "程序正在启动，还没核对账户"
 CLOCK_EVERY_S = 3600      # the clock checked against the CLOB's this often
 CLOCK_BELIEVED_S = 6 * 3600   # a difference larger than this is a bad reading, not a clock
 CLOCK_READINGS = 8        # the CLOB's time read up to this many times a check, CLOCK_SPACING_S apart (its answer is in
@@ -442,7 +446,7 @@ class Engine:
         self.balance_log: list[dict[str, Any]] = self.read_balance_log()   # 每天自动记余额 (note_balance)
         self.claims: dict[str, Any] | None = None   # the account's claimable winnings as last read (read_claims)
         self.claims_at = 0.0                        # when they were last asked for
-        self.claims_missing: set[str] = set()       # the markets owed that the last read did not show (reconcile_claims)
+        self.claims_missing: dict[str, float] = {}  # the markets owed that the reads leave out: since which read (reconcile_claims)
         for q in ledger.rows.values():
             self._index(q)
 
@@ -3191,8 +3195,16 @@ class Engine:
         it settled is said, once."""
         held = set((self.claims or {}).get("markets") or {})
         # a market missing from two reads in a row (ten minutes apart) was claimed: one read that left it out (an empty
-        # answer of the data API) is not taken for that (audit 96203d7: every win owed was marked claimed on one)
-        missing, before = set(), self.claims_missing
+        # answer of the data API) is not taken for that (audit 96203d7: every win owed was marked claimed on one). Nor
+        # two reads seconds apart, both inside one empty spell: the day's first account pass reads on its own, whenever
+        # the last read was, and two reads can be under way at once (audit f5e3843): the one that confirms a market
+        # missing began CLAIMS_APART_S or more after the earliest read that left it out
+        missing: dict[str, float] = {}
+        before = self.claims_missing
+
+        def confirmed(cond: str) -> bool:
+            first = missing[cond] = min(missing.get(cond, now), before.get(cond, now))
+            return now - first >= CLAIMS_APART_S
         done, late = [], []
         for q in self.ledger.rows.values():
             cond = str(q.get("condition_id") or "").lower()
@@ -3203,17 +3215,14 @@ class Engine:
                 if age >= CLAIM_LATE_S and q.get("redeem") == "manual" and q.get("redeem_error") and not q.get("claim_late_said"):
                     late.append(q)
             elif age >= CLAIM_SEEN_S:   # just settled: the account's positions may not show it resolved yet
-                missing.add(cond)
-                if cond in before:
+                if confirmed(cond):
                     q.update(redeem="done", redeem_tx=CLAIMED_ELSEWHERE, redeemed_at=now, redeem_error="")
                     done.append(q)
         gone = []
         for q in self.ledger.unclaimed_records():
             cond = str(q.get("condition_id") or "").lower()
-            if cond not in held:
-                missing.add(cond)
-                if cond in before:
-                    gone.append(q["key"])
+            if cond not in held and confirmed(cond):
+                gone.append(q["key"])
         self.claims_missing = missing
         if gone:
             self.ledger.mark_claimed(gone, CLAIMED_ELSEWHERE, now)
@@ -3473,7 +3482,12 @@ class Engine:
         again when this process can claim (a restart is when a new key comes in)."""
         if not (self.s.auto_redeem and self.x.live) or self.x.redeem_problem():
             return 0
-        for q in self.ledger.restore_unclaimed():  # archived after two days, still this bot's to claim (audit 11-27)
+        try:   # a ledger that cannot be written (a full disk) leaves them archived, tried again at the next start: the
+            back = self.ledger.restore_unclaimed()   # start goes on, held, its cancel loop running (audit f5e3843: the
+        except (sqlite3.Error, OSError) as error:    # error ended run() before it, and each restart ended so)
+            self.write_failed(error)
+            back = []
+        for q in back:  # archived after two days, still this bot's to claim (audit 11-27)
             self._index(q)
         again = [q for q in self.ledger.rows.values() if unclaimed(q)]
         for q in again:
@@ -3559,7 +3573,12 @@ class Engine:
         taken = self.open_quotes()
         for q in taken:
             for o in q["orders"].values():
-                if o["state"] in ("placing", "prepared"):
+                if o["state"] in ("placing", "prepared") and not o.get("hash") and not o.get("id"):
+                    # stopped before it was signed: its hash is written before the first byte of it goes (on_signed), so
+                    # not a byte was sent and it rests nowhere (audit f5e3843: taken for unknown, it held a switch to
+                    # paper trading and its level until its signed expiry, up to a day, and was said unverifiable then)
+                    o.update(state="not_sent", note="上次进程在签名前停止，没发出")
+                elif o["state"] in ("placing", "prepared"):
                     # the previous process stopped mid-send: it may rest; looked for by its hash (written before the send)
                     o.update(state="unknown", unknown_at=now, note="上次进程在发送中停止")
                 elif o["state"] == "unknown":
@@ -3667,6 +3686,8 @@ class Engine:
 
     def withdraw(self, key: str) -> str:
         """One window level withdrawn by hand (the console's 撤): not quoted again."""
+        if self.blocked == STARTING:   # nothing withdrawn before the account is checked; marked, the level would rest on
+            return "程序正在启动，还没核对账户：这一档没撤，过几秒再撤"   # unwithdrawn (audit f5e3843)
         q = self.ledger.rows.get(key)
         if q is None:
             return "没有这条记录"
@@ -4003,6 +4024,12 @@ class Engine:
                 self.feed_watch()
                 if self.now() - archive_at > 3600:
                     archive_at = self.now()
+                    # the archive is kept for the review (about 15 MB a day at 6 markets, 9 levels): the disk running low
+                    # is said once a day, not only in 🩺 when asked (audit f5e3843: full, new orders stop being placed)
+                    size = self.ledger.size()
+                    if size is not None and size[1] < LEDGER_FREE_WARN:
+                        self.notify(f"⚠️ 账本所在的磁盘只剩 {size[1] / 2**20:.0f} MB（账本 {size[0] / 2**20:.0f} MB）："
+                                    "满了以后新单记不下来，会暂停新挂；在 Railway 给 /data 扩容", key="disk-low", every_s=86400)
                     self.prune_memory()
                     n = self.ledger.archive_old(self.now())
                     if n:
@@ -4098,6 +4125,11 @@ class Engine:
     def rebind(self) -> str:
         """The console's 改绑当前账户: the other account's open records are closed as they stand (their orders left to
         the other account: they expire on their own), the ledger is bound to this account, and the process restarts."""
+        if self.blocked == STARTING:   # not known yet whether the key is the ledger's account's (audit f5e3843)
+            return "程序正在启动，还没核对账户：过几秒刷新页面，还显示账本属于另一个账户时再改绑"
+        if self.stop.is_set():   # the process stopping (a deploy's SIGTERM): a rebind's restart would carry it on, the
+            # stop already received lost (audit f5e3843); a second press after a rebind is answered so too
+            return "程序正在退出，这一下没改绑：重启后页面还显示账本属于另一个账户时再点改绑"
         if not self.blocked:
             return "账本和当前账户一致，不用改绑"
         try:  # the archive first: a failure leaves everything as it was

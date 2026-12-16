@@ -21,6 +21,7 @@ from typing import Any, Callable
 from . import config, export, journal
 from . import markets as mk
 from .config import ConfigError
+from .engine import STARTING
 
 LOG = logging.getLogger(__name__)
 REVIEW_CACHE_S = 60       # one review (one filter) is worked out at most this often: the page refreshes it every minute
@@ -594,6 +595,8 @@ class Console:
         The settings (trial, with LIVE=off) are saved only then; till then a pause is on record, so a restart in the
         middle comes back live and paused, its orders watched (audit 12-07)."""
         e = self.engine
+        if e.blocked == STARTING:   # the account not checked yet: nothing would be withdrawn, and "all withdrawn" said
+            return False, "没切换：程序正在启动，还没核对账户，过几秒再切"   # (audit f5e3843)
         if e.s.live and not new.live:
             was = (e.paused, dict(e.pause_note))
             e.stopping = "切换到模拟盘"
