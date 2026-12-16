@@ -1288,9 +1288,13 @@ class Engine:
         now, n = self.now(), self.open_count()
         old = self.slots()
         limit = min(n, int(self.order_limit["limit"])) if old is not None else n
-        self.order_limit = {"limit": max(limit, 2), "until": now + ORDER_LIMIT_KEEP_S, "at": now}
+        # never so low that a level (two orders) has no room above the margin with nothing resting (audit f5e3843: a
+        # refusal while the bot counted three orders or fewer on the account, NEX counting what it does not see, set 2
+        # or 3; less the margin, no room for a level, and nothing was placed anywhere for ORDER_LIMIT_KEEP_S)
+        self.order_limit = {"limit": max(limit, ORDER_LIMIT_MARGIN + 2), "until": now + ORDER_LIMIT_KEEP_S, "at": now}
         self.put("order_limit", json.dumps(self.order_limit))
-        self.problem(f"交易所说挂单数到了上限（{clip(message, 120)}）：当时账户上有 {n} 张挂单，记为上限。之后挂单数不超过它，"
+        self.problem(f"交易所说挂单数到了上限（{clip(message, 120)}）：当时账户上有 {n} 张挂单，上限记为 "
+                     f"{self.order_limit['limit']} 张。之后挂单数不超过它，"
                      "开场最近的场次先挂，前面的撤单后再挂后面的；6 小时后再试一次。想多挂：减少市场、档位或提前挂单的时间",
                      key="order-limit")
 
@@ -1331,6 +1335,12 @@ class Engine:
         if have <= 0 or need <= 0:
             return False
         order = dnum(q["price"]) * dnum(q["shares"])
+        # the request's answers applied so far (apply_placed) are not saved yet: reserved() worked out afresh, as
+        # market_rests() is (audit f5e3843: as kept from before them, it counted this order, refused, as being placed and
+        # again as `order`, and the request's refused orders before it: a window alone on the account, its second side
+        # refused, read as twice this market's, as if the exchange had other markets' orders to count; with the
+        # exchange's balance below the bot's, the funds were taken for shared on one market's refusal, for a day)
+        self.version += 1
         market = (self.market_rests(q["slug"]) + self.unmanaged_usd(q["condition_id"]) + order) / self.balance
         account = (self.reserved() + self.unmanaged_usd() + order) / self.balance
         seen = need / have   # in the exchange's own units on both sides: what it counted, in balances
@@ -1966,9 +1976,13 @@ class Engine:
                                      (f"只挂上了{'、'.join(mk.SIDES_CN[h] for h in half)}方，另一边 invalid token id：" if half
                                       else f"连续 {tries} 次 invalid token id：") + "重新读一遍这一场的市场信息再挂")
                 if r.code == "not_enough_balance" and listing.version == "v2" and \
-                        not (getattr(self.x, "v2_allowance", None) or 0) >= self.ms(listing.coin).window_usd:
+                        not (getattr(self.x, "v2_allowance", None) or 0) >= self.ms(listing.coin).window_usd and \
+                        not BALANCE_NUMBERS.search(r.message or ""):
                     # a V2 market refused while ExchangeV3's allowance is not known granted: the V2 approval, most likely
-                    # (11-22: the CTF approvals do not cover V2). Only the V2 markets wait; the others go on
+                    # (11-22: the CTF approvals do not cover V2). Only the V2 markets wait; the others go on. Not when
+                    # the words give the balance and what was needed (NEX's balance refusal): that is the balance, held
+                    # and learnt from as below (audit f5e3843: taken for the approval, the V2 markets waited ten
+                    # minutes said unapproved, and the account checked as one was never learnt from them)
                     self.v2_hold_until = max(self.v2_hold_until, self.now() + V2_HOLD_S)  # the allowances read afresh
                     # at the next account pass (account_once); the balance's age untouched, or every placement waits
                     hold = longer(hold, Hold("V2 市场还没授权：" + V2_HELP, V2_HOLD_S))
@@ -2852,7 +2866,7 @@ class Engine:
                 reason = f"{mk.SIDES_CN[side]}方挂单离开盘口、交易所查不到记录（成交 {mk.fmt(got)} 份）"
                 if got > 0:
                     self.close(q, reason, free=True, save=False)
-                elif short := await self.balance_short(q):
+                elif short := await self.balance_short(q, since=float(o.get("gone") or self.now())):
                     if q["phase"] == "active":   # not closed nor paused while the balance was read
                         await self.balance_removed(q, side, f"查不到记录；余额 {short}")
                 elif q["phase"] == "active":
@@ -2888,7 +2902,7 @@ class Engine:
                 self.cancelled_elsewhere(q, side, row.status, f"{mk.SIDES_CN[side]}方挂单被撤（{row.status}）", charge=True)
         self.save(q)
 
-    async def balance_short(self, q: dict) -> str:
+    async def balance_short(self, q: dict, since: float | None = None) -> str:
         """NEX: an active window's order gone with no record and no fills, before its cancel time, more likely removed by
         the exchange for want of balance than cancelled elsewhere (the old CLOB says so, CANCELED_NOT_ENOUGH_BALANCE; on
         NEX no record does). The balance, read again (one read for the orders of one pass), below what the window's
@@ -2896,7 +2910,8 @@ class Engine:
         one (funds_shared), below what all the bot's windows and the account's other BUYs take: how short, in words. ""
         when it is not, or the balance cannot be read (a cancel made elsewhere, as before). 12-16: a fill took the
         balance below the other windows' orders and the exchange removed them; three windows in a minute read as the
-        website's 取消所有, the bot paused and withdrew everything, the filled window's other side with it."""
+        website's 取消所有, the bot paused and withdrew everything, the filled window's other side with it. `since`:
+        when this order was seen off the book (the orders that left with it are weighed with it, below)."""
         if self.balance is None or self.now() - self.balance_at > BALANCE_RECHECK_S:
             try:
                 self.balance, self.balance_at = await self.x.balance(), self.now()
@@ -2904,9 +2919,20 @@ class Engine:
                 LOG.debug("读余额：%s", error)
                 return ""
         shared = self.funds_shared()
+        # What rested when this order left the book (audit f5e3843). The orders that left with it are weighed with it:
+        # a record closed here for the balance (balance_removed) still counts when its order was seen off the book no
+        # earlier than a list's staleness bound (stale_after) before this one (a list read across their removal sees
+        # some of them and not the others). Weighed one by one, the need fell below the balance part way through the
+        # batch, and the rest (a window's deeper levels; the other windows, the funds shared) read as cancelled
+        # elsewhere: three windows paused the bot and withdrew everything, the filled window's other side too. And an
+        # order sent since does not count: placed in the room the gone orders left (deeper levels, windows waiting for
+        # room), it made the website's 取消所有 read as the balance
+        after = None if since is None else since - self.stale_after()
         need = sum((dnum(r["price"]) * max(D(0), dnum(r["shares"]) - dnum(o.get("filled")))
-                    for r in (self.open_quotes() if shared else self.quotes_of(q["slug"])) if r["phase"] == "active"
-                    for o in r["orders"].values()), D(0)) + self.unmanaged_usd(None if shared else q["condition_id"])
+                    for r in (self.open_quotes() if shared else self.quotes_of(q["slug"]))
+                    if r["phase"] == "active" or (after is not None and float(r.get("balance_gone") or "-inf") >= after)
+                    for o in r["orders"].values() if since is None or float(o.get("sent") or 0) <= since), D(0)) \
+            + self.unmanaged_usd(None if shared else q["condition_id"])
         if self.balance is None or self.balance >= need:
             return ""
         return f"${self.balance:.2f}，不够{'账户上所有挂单' if shared else '这一场的挂单'}的 ${need:.2f}"
@@ -2915,7 +2941,10 @@ class Engine:
         """An active window's order the exchange removed for want of balance (fills elsewhere took the balance below this
         market's orders): the window withdrawn, not charged, not a cancel made elsewhere; the balance as it is now
         (each window then waits for its own market's room, nothing else waits); said, once in ten minutes."""
+        active = q["phase"] == "active"
         self.close(q, f"{mk.SIDES_CN[side]}方挂单因余额不足被交易所撤掉" + (f"（{how}）" if how else ""), free=True, save=False)
+        if active and q["phase"] == "closing":   # when its order was seen off the book: the orders that left with it are
+            q["balance_gone"] = float(q["orders"][side].get("gone") or self.now())   # weighed with it (balance_short)
         if self.now() - self.balance_at > BALANCE_RECHECK_S:
             try:
                 self.balance, self.balance_at = await self.x.balance(), self.now()

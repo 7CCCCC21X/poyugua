@@ -928,7 +928,12 @@ class LiveExchange:
                 else:
                     message = str(getattr(r, "message", ""))
                     code = str(getattr(r, "code", "unknown"))
-                    if code == "unknown":  # words the SDK does not map: the documented ones are
+                    if code in ("unknown", "not_enough_balance"):  # words the SDK does not map: the documented ones are.
+                        # The SDK's not_enough_balance is any "not enough balance / allowance", the allowance's own
+                        # words among them (polymarket-client 0.18.0, _infer_error_code): told apart by the words. Audit
+                        # f5e3843: an allowance refused per order in a 200 (NEX answers POST /orders so) was taken for the
+                        # balance: every market held a minute at a time, said as the balance, the allowances never read
+                        # afresh; a V2 one held the old markets too
                         code = refusal_code(message, code)
                     if code == "timed_out":  # "order timed out" for this order alone: off the book, its window sent
                         # again after the backoff (audit 12-07: a refusal sent again at once, the backoff reset by the
