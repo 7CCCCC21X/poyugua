@@ -554,7 +554,10 @@ def parse_levels(price_raw: str | None, shares_raw: str | None, levels_raw: str 
     return tuple(levels)
 
 
-LADDER_MAX_CHARS = 2000   # a whole ladder pasted on a market's card: 20 levels take a tenth of it, a spreadsheet's too
+LADDER_MAX_CHARS = 2000   # a whole ladder pasted (a market's card, 价格和份数): 20 levels take a tenth of it, a spreadsheet's too
+# the page's preview of a whole ladder reads it by these (ladder_levels' rules; on PREOPEN_LEVELS and on the markets' card)
+LADDER_FORM = {"max": MAX_LEVELS, "min_shares": float(MIN_SHARES), "max_shares": 100000, "max_cents": 50, "min_cents": 0.1,
+               "max_chars": LADDER_MAX_CHARS}
 
 
 def ladder_number(text: str) -> D:
@@ -565,8 +568,8 @@ def ladder_number(text: str) -> D:
 
 
 def ladder_levels(raw: str | None) -> tuple[list[tuple[D, D]], list[str]]:
-    """A whole ladder as the operator pastes it on a market's card (12-17: "我输入 47x19,46x24,45x25,… 就不用一个个
-    输入第一个档，深档了"): (price in cents, shares) of every level, the highest price first (the first level, then the
+    """A whole ladder as the operator pastes it on a market's card or on 价格和份数 (12-17: "我输入 47x19,46x24,45x25,…
+    就不用一个个输入第一个档，深档了"): (price in cents, shares) of every level, the highest price first (the first level, then the
     deeper ones), and what was read otherwise than written. A level is 价格x份数 (47x19; 47×19, 47*19, 47X19,
     47¢×19份, 47 x 19 alike) or a run 1¢ apart of the same shares (48-40x20); levels are separated by commas, 、, ; or
     new lines, and a line of two numbers alone is one level (a spreadsheet's price and shares columns: "47<tab>19").
@@ -822,13 +825,11 @@ CONTROL_FORMS: dict[str, dict] = {
                         "kinds": [[k, KIND_CN[k]] for k in KINDS], "all": list(COINS),
                         "groups": [[g, note, [k for k in KNOWN_MARKETS if ASSETS[k.partition(":")[0]].group == g]]
                                    for g, note in ASSET_GROUPS]},
-    "PREOPEN_MARKET_SETTINGS": {"kind": "markets", "group": "预挂", "keys": list(MARKET_KEYS),
-                                # the whole ladder pasted at once (ladder_levels; the page's preview reads it by these)
-                                "ladder": {"max": MAX_LEVELS, "min_shares": float(MIN_SHARES), "max_shares": 100000,
-                                           "max_cents": 50, "min_cents": 0.1, "max_chars": LADDER_MAX_CHARS}},
+    "PREOPEN_MARKET_SETTINGS": {"kind": "markets", "group": "预挂", "keys": list(MARKET_KEYS), "ladder": LADDER_FORM},
     "PREOPEN_PRICE_CENTS": {"kind": "number", "group": "预挂", "presets": ["45", "47", "48", "49", "50"], "unit": "¢"},
     "PREOPEN_SHARES": {"kind": "number", "group": "预挂", "presets": ["5", "10", "20", "50", "100"], "unit": "份"},
-    "PREOPEN_LEVELS": {"kind": "text", "group": "预挂", "presets": ["", "48x20", "48x20,47x40", "48x10,47x20,46x40", "48-44x20"], "empty": "只挂第一档"},
+    "PREOPEN_LEVELS": {"kind": "text", "group": "预挂", "presets": ["", "48x20", "48x20,47x40", "48x10,47x20,46x40", "48-44x20"], "empty": "只挂第一档",
+                       "ladder": LADDER_FORM},   # 价格和份数' whole ladder at once (12-17)
     "PREOPEN_DEEP_AHEAD_MINUTES": {"kind": "number", "group": "预挂", "presets": ["0", "60", "120", "240", "720"], "unit": "分钟", "zero": "和第一档一样"},
     "PREOPEN_AHEAD_MINUTES": {"kind": "number", "group": "预挂", "presets": ["60", "120", "240", "720", "1440"], "unit": "分钟"},
     "PREOPEN_CANCEL_SECONDS": {"kind": "number", "group": "预挂", "presets": ["45", "60", "90", "120", "240"], "unit": "秒"},

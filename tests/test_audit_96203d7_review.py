@@ -477,7 +477,7 @@ class PageScriptTest(unittest.TestCase):
     def test_a_markets_typed_value_stays_with_that_market(self):
         """The per-market inputs were all id="min-<setting>", and a redraw puts back what was typed by the input's id: on
         96203d7 a value typed for BTC and not saved showed in ETH's box once ETH was picked, and its 保存 saved it there."""
-        self.assertIn("typed[el.id] = el.value", self.page)
+        self.assertIn("typed[el.id] = [el.value, ", self.page)   # (12-17: with a whole ladder's textarea, kept by its id too)
         self.assertIn('<input id="min-${esc(m.key)}-${name}"', self.page)
         self.assertNotIn('id="min-${name}"', self.page)
         self.assertIn('value: $("min-" + state.mkt + "-" + el.dataset.msave).value', self.page)

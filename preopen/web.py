@@ -1818,7 +1818,9 @@ function wideBody(it) {   // 挂哪些市场, 按市场单独设置: the help an
 }
 function renderSettings() {
   // a redraw (after any save) keeps what was typed and not saved, the 高级 section unfolded, the helps opened
-  const typed = {}; for (const el of document.querySelectorAll("#settingsBody input")) if (el.value !== el.defaultValue) typed[el.id] = el.value;
+  // a whole ladder typed (a textarea) is kept while the levels it was typed over stand (refused, another value saved): once
+  // its own save changed them, the field shows them as saved
+  const typed = {}; for (const el of document.querySelectorAll("#settingsBody input, #settingsBody textarea")) if (el.value !== el.defaultValue) typed[el.id] = [el.value, el.tagName === "TEXTAREA" ? el.defaultValue : null];
   const advOpen = !!($("sec-adv") && $("sec-adv").open);
   const opened = new Set(Array.from(document.querySelectorAll("#settingsBody .help.clamp.open")).map((el) => el.dataset.help));
   const d = settingsData, named = new Set(SECTIONS.flatMap((x) => x[3]));
@@ -1828,12 +1830,13 @@ function renderSettings() {
     const items = names.map((n) => byName[n]).filter(Boolean)
       .concat(d.items.filter((x) => !named.has(x.name) && (GROUP_SECTION[x.form.group] || "adv") === key));
     if (!items.length) continue;
-    const body = items.length === 1 && WIDE.has(items[0].name) ? wideBody(items[0]) : `<div class="sgrid">${items.map(settingCard).join("")}</div>`;
+    const body = (key === "price" ? globalLadder(byName, d) : "") +
+      (items.length === 1 && WIDE.has(items[0].name) ? wideBody(items[0]) : `<div class="sgrid">${items.map(settingCard).join("")}</div>`);
     html += key === "adv" ? `<details id="sec-${key}" class="sec adv"><summary>${title}</summary>${body}</details>`
       : `<section id="sec-${key}" class="sec"><h2>${title}</h2>${body}</section>`;
   }
   $("settingsBody").innerHTML = html;
-  for (const [id, v] of Object.entries(typed)) if ($(id)) $(id).value = v;
+  for (const [id, [v, over]] of Object.entries(typed)) { const el = $(id); if (el && (over === null || el.defaultValue === over)) el.value = v; }
   if (advOpen && $("sec-adv")) $("sec-adv").open = true;
   for (const el of document.querySelectorAll(".help.clamp")) {
     if (opened.has(el.dataset.help)) el.classList.add("open");
@@ -1857,13 +1860,10 @@ function renderSettings() {
   for (const el of document.querySelectorAll("[data-mset]")) el.onclick = () => change({market: state.mkt, name: el.dataset.mset, value: el.dataset.value});
   for (const el of document.querySelectorAll("[data-msave]")) el.onclick = () => change({market: state.mkt, name: el.dataset.msave, value: $("min-" + state.mkt + "-" + el.dataset.msave).value});
   for (const el of document.querySelectorAll("[data-mreset]")) el.onclick = () => change({market: state.mkt, reset: el.dataset.mreset});
-  for (const el of document.querySelectorAll("[data-mladder]")) {
-    const input = $("mlad-" + state.mkt), note = $("mladNote-" + state.mkt), item = settingsData.items.find((x) => x.name === "PREOPEN_MARKET_SETTINGS");
-    const show = () => { const r = parseLadder(input.value, item && item.form.ladder); note.innerHTML = ladderNote(r); el.disabled = !!r.error; return r; };
-    input.oninput = show; show();
-    el.onclick = () => { if (!show().error) change({market: state.mkt, ladder: input.value}); };
-    input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); el.click(); } };   // Shift+Enter: a new line
-  }
+  const ladderLim = (name) => (byName[name] && byName[name].form.ladder) || null;
+  for (const el of document.querySelectorAll("[data-mladder]"))
+    bindLadder($("mlad-" + state.mkt), $("mladNote-" + state.mkt), el, ladderLim("PREOPEN_MARKET_SETTINGS"), (text) => change({market: state.mkt, ladder: text}));
+  for (const el of document.querySelectorAll("[data-gladder]")) bindLadder($("glad"), $("gladNote"), el, ladderLim("PREOPEN_LEVELS"), (text) => change({ladder: text}));
   for (const el of document.querySelectorAll("[data-mresetall]")) el.onclick = () => change({market: state.mkt, reset_market: true}, "这个市场的单独设置全部改回跟随全局？");
 }
 const kindOf = (key) => key.includes(":") ? key.split(":")[1] : "5m";
@@ -1915,6 +1915,33 @@ function parseLadder(raw, lim) {
     if (Math.abs(p * 100 - Math.round(p * 100)) > 1e-6) return fail(`价格 ${p}¢ 太细`);
   }
   return {levels: ordered, notes, error: ""};
+}
+// A whole ladder's field (价格和份数, a market's card): its preview as typed, saved by its button or Enter (Shift+Enter: a
+// new line). Saved, the field shows the levels as saved (a save that changed nothing kept what was typed till then).
+function bindLadder(input, note, button, lim, save) {
+  if (!input || !note || !button) return;
+  const show = () => { const r = parseLadder(input.value, lim); note.innerHTML = ladderNote(r); button.disabled = !!r.error; return r; };
+  input.oninput = show; show();
+  button.onclick = async () => {
+    if (show().error) return;
+    if (await save(input.value)) { const el = $(input.id); if (el) { el.value = el.defaultValue; el.dispatchEvent(new Event("input")); } }
+  };
+  input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); button.click(); } };
+}
+// 价格和份数: the whole global ladder at once (12-17), as on a market's card; the markets on that set any of the three of
+// their own are named (those values do not follow it)
+const LADDER_CN = {PREOPEN_PRICE_CENTS: "价格", PREOPEN_SHARES: "份数", PREOPEN_LEVELS: "深档"};
+function globalLadder(byName, d) {
+  const names = Object.keys(LADDER_CN);
+  if (!names.every((n) => byName[n])) return "";
+  const v = Object.fromEntries(names.map((n) => [n, byName[n].value]));
+  const own = (d.markets || []).filter((m) => m.on && names.some((n) => n in m.own))
+    .map((m) => `${m.label}（${names.filter((n) => n in m.own).map((n) => LADDER_CN[n]).join("、")}）`);
+  return `<div class="mladder"><div class="head"><span class="name">一次填好全部档位</span><span class="muted small">第一个是第一档，后面是深档；保存后下面的价格、份数、深档三项一起改</span></div>` +
+    `<div class="custom"><textarea id="glad" rows="2" autocomplete="off" spellcheck="false" aria-label="全部档位（全局）" placeholder="如 47x19,46x24,45x25,44x33；也可以从表格复制两列（价格 份数）">${esc(ladderNow(v))}</textarea>` +
+    `<button class="small" data-gladder="1" aria-label="识别并保存全部档位（全局）">识别并保存</button></div>` +
+    `<div class="small mladnote" id="gladNote" aria-live="polite"></div>` +
+    (own.length ? `<div class="small muted mladnote">单独设了的市场，那几项不跟这里：${esc(own.slice(0, 6).join("、"))}${own.length > 6 ? ` 等 ${own.length} 个` : ""}</div>` : "") + "</div>";
 }
 function ladderNote(r) {
   if (r.error) return `<span class="warn">⚠️ ${esc(r.error)}</span>`;

@@ -1,7 +1,8 @@
 """The whole ladder at once on a market's card (12-17: "加个自动识别导入的功能 … 我输入 47x19,46x24,45x25,44x33,43x32,
 42x56,41x56,40x101 就不用一个个输入第一个档，深档了"): pasted as one line (or as written elsewhere: 47×19, 47¢×19份,
 new lines, a spreadsheet's two columns, dollars, any order), read into the first level and the deeper ones, saved as the
-market's own price, shares and deeper levels in one step, with a preview on the page that reads it as the server does."""
+market's own price, shares and deeper levels in one step, with a preview on the page that reads it as the server does.
+The same on 价格和份数 for the global ones (12-17, "加")."""
 import json
 import re
 import shutil
@@ -104,6 +105,7 @@ class LadderTest(unittest.TestCase):
         lim = config.CONTROL_FORMS["PREOPEN_MARKET_SETTINGS"]["ladder"]
         self.assertEqual((lim["max"], lim["min_shares"], lim["max_cents"], lim["max_chars"]),
                          (config.MAX_LEVELS, float(config.MIN_SHARES), 50, config.LADDER_MAX_CHARS))
+        self.assertEqual(config.CONTROL_FORMS["PREOPEN_LEVELS"]["ladder"], lim)          # 价格和份数' field: the same rules
 
 
 class ConsoleLadderTest(unittest.IsolatedAsyncioTestCase):
@@ -155,6 +157,40 @@ class ConsoleLadderTest(unittest.IsolatedAsyncioTestCase):
         ok, text = await self.c.change({"market": "nope:9m", "ladder": EXAMPLE})
         self.assertFalse(ok)
 
+    async def test_the_global_ladder_is_the_price_shares_and_deeper_levels_at_once(self):
+        # 价格和份数' field: the global values, saved and applied together; a market without values of its own follows
+        ok, text = await self.c.change({"ladder": EXAMPLE})
+        self.assertTrue(ok, text)
+        self.assertTrue(text.startswith(f"已保存：全部档位={EXAMPLE}（"), text)
+        self.assertEqual({k: self.c.overrides[k] for k in ("PREOPEN_PRICE_CENTS", "PREOPEN_SHARES", "PREOPEN_LEVELS")},
+                         {"PREOPEN_PRICE_CENTS": "47", "PREOPEN_SHARES": "19",
+                          "PREOPEN_LEVELS": "46x24,45x25,44x33,43x32,42x56,41x56,40x101"})
+        want = [(D(p), D(n)) for p, n in LEVELS]
+        for s in (self.e.s, self.e.s.for_market("eth")):
+            self.assertEqual([(lv.price * 100, lv.shares) for lv in s.levels], want)
+        self.assertEqual(json.loads(self.path.read_text())["env"]["PREOPEN_PRICE_CENTS"], "47")   # kept across a restart
+        self.assertTrue(any("全部档位=" in t for t in self.sent))                                  # told as any change is
+        ok, text = await self.c.change({"ladder": "48 10"})                                          # one level: no deeper ones
+        self.assertTrue(ok, text)
+        self.assertEqual((self.c.overrides["PREOPEN_LEVELS"], len(self.e.s.levels)), ("", 1))
+
+    async def test_a_global_ladder_refused_changes_nothing_and_names_the_market_in_the_way(self):
+        ok, text = await self.c.change({"ladder": "47y19"})
+        self.assertFalse(ok)
+        self.assertTrue(text.startswith("没保存：档位：「47y19」认不出"), text)
+        self.assertFalse(self.path.exists())
+        # BTC's own deeper levels under the global first level (48¢): a new first level of 47¢ leaves them above it
+        ok, text = await self.c.change({"market": "btc", "name": "PREOPEN_LEVELS", "value": "47-40x20"})
+        self.assertTrue(ok, text)
+        before = (dict(self.c.overrides), self.e.s.levels)
+        ok, text = await self.c.change({"ladder": EXAMPLE})
+        self.assertFalse(ok)
+        self.assertTrue(text.startswith("没保存：BTC 的单独设置："), text)
+        self.assertIn("；BTC 单独设的值和新的全局档位合不上，先到「按市场单独设置」改 BTC 的", text)
+        self.assertEqual((dict(self.c.overrides), self.e.s.levels), before)
+        ok, text = await self.c.change({"ladder": "49x19,48x24"})                                    # above them: saved
+        self.assertTrue(ok, text)
+
 
 SCRIPT = web.PAGE
 
@@ -173,9 +209,18 @@ def js_line(start):
 
 class LadderPageTest(unittest.TestCase):
     def test_the_card_has_the_row_and_sends_the_text(self):
-        for text in ("一次填好全部档位", 'data-mladder="1"', "ladderNow(m.values)", "change({market: state.mkt, ladder: input.value})",
-                     "parseLadder(input.value, item && item.form.ladder)", '<textarea id="mlad-${esc(m.key)}"',
+        for text in ("一次填好全部档位", 'data-mladder="1"', "ladderNow(m.values)", "change({market: state.mkt, ladder: text})",
+                     'bindLadder($("mlad-" + state.mkt), $("mladNote-" + state.mkt), el, ladderLim("PREOPEN_MARKET_SETTINGS")',
+                     "parseLadder(input.value, lim)", '<textarea id="mlad-${esc(m.key)}"',
                      '#settingsBody input, #settingsBody textarea'):   # pasted lines kept; a draft kept from a redraw
+            self.assertIn(text, SCRIPT)
+
+    def test_price_and_shares_starts_with_the_global_ladder(self):
+        for text in ('(key === "price" ? globalLadder(byName, d) : "")', '<textarea id="glad"', 'data-gladder="1"',
+                     'bindLadder($("glad"), $("gladNote"), el, ladderLim("PREOPEN_LEVELS"), (text) => change({ladder: text}))',
+                     "ladderNow(v)", "单独设了的市场，那几项不跟这里：",
+                     # a ladder typed and refused stays to be fixed; saved, the field shows the levels as saved
+                     "(over === null || el.defaultValue === over)", "el.value = el.defaultValue;"):
             self.assertIn(text, SCRIPT)
 
     @unittest.skipUnless(NODE, "node not installed")

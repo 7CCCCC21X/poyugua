@@ -456,9 +456,11 @@ class Console:
                 LOG.warning("通知失败：%s", error)
 
     async def change(self, body: dict[str, Any]) -> tuple[bool, str]:
-        """{"name": X, "value": V} saves X=V; {"reset": X} returns X to the environment; {"reset_all": true} clears all.
+        """{"name": X, "value": V} saves X=V; {"reset": X} returns X to the environment; {"reset_all": true} clears all;
+        {"ladder": T} the first level's price and shares and the deeper levels at once (a whole ladder pasted, 12-17).
         With "market": that market's own value of X ({"market": M, "name": X, "value": V}), back to the global one
-        ({"market": M, "reset": X}), or all of its own back ({"market": M, "reset_market": true}). One write at a time."""
+        ({"market": M, "reset": X}), all of its own back ({"market": M, "reset_market": true}), or its own whole ladder
+        ({"market": M, "ladder": T}). One write at a time."""
         async with self._writes:
             return await self._change(body)
 
@@ -491,6 +493,13 @@ class Console:
                 return False, f"不能在网页上改 {name}"
             what = f"{name} 恢复环境变量"
             trial.pop(name, None)
+        elif "ladder" in body:   # the whole ladder pasted on 价格和份数 (12-17): the first level and the deeper ones at once
+            try:
+                values, ladder, notes = config.ladder_values(str(body.get("ladder") or ""))
+            except ConfigError as error:
+                return False, f"没保存：档位：{error}"
+            what = f"全部档位={ladder}" + (f"（{'；'.join(notes)}）" if notes else "")
+            trial.update(values)
         else:
             name, value = str(body.get("name") or ""), str(body.get("value") if body.get("value") is not None else "").strip()
             if name not in config.CONTROL_KEY_SET:
@@ -502,7 +511,11 @@ class Console:
         try:
             new = self.trial_settings(trial, bool(body.get("reset_all")) or str(body.get("reset") or body.get("name") or "") == "LIVE")
         except ConfigError as error:
-            return False, f"没保存：{error}"
+            why = str(error)
+            if "ladder" in body and " 的单独设置：" in why:   # a market's own levels under the new global first level
+                market = why.split(" 的单独设置：")[0]
+                why += f"；{market} 单独设的值和新的全局档位合不上，先到「按市场单独设置」改 {market} 的"
+            return False, f"没保存：{why}"
         old = self.engine.s
         diff = settings_diff(old, new)
         if new.live != old.live and (body.get("reset_all") or body.get("reset")) and not body.get("confirm_live"):
