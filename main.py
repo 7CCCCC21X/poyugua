@@ -362,18 +362,19 @@ def review(engine: Engine, args: list[str], read: Any = None) -> Reply | str:
     read = read or engine.review_reader()
     lo, hi = span or (float("-inf"), float("inf"))
     scope = "、".join(x for x in (" ".join(mk.name_of(c) for c in sorted(coins)), label, DAY_NAMES.get(day_type, "")) if x)
+    settings_now = engine.s   # what its button would change, as the settings are now
     with journal.quiet_gc():
         current = engine.current_cancel(sorted(coins))   # the markets' own cancel time (None: they differ)
         j = journal.journal((q for q in read(lo, hi) if not coins or q["coin"] in coins), now, current, span, market_limit=0,
-                            day_type=day_type, cancel_times=engine.cancel_times())
+                            day_type=day_type, cancel_times=engine.cancel_times(),
+                            cancel_refused=journal.cancel_check(settings_now, sorted(coins)))   # a time the button can apply
     whole_today = not coins and day_type == "all" and lo <= journal.day_start(now) and now < hi   # the account's day, all of it
     text = journal.review_text([], now, current, scope, float(engine.s.max_daily_loss_usd), j, account_today=whole_today)
     rec = j["cancel"]["recommend"]   # the same recommendation as the page's (none on a tie, a thin sample, a cent)
     key = scope_key(raw_args)
     rows = range_buttons("rev_", engine, (key, scope or "全部") if key else ("all", "全部"))   # another time a tap away;
                                                                                             # the same, day by day
-    own = [k for k in engine.s.coins if "PREOPEN_CANCEL_SECONDS" in engine.s.market_settings.get(k, {})]
-    target = sorted(coins)[0] if len(coins) == 1 else "" if not coins and not own else None
+    target = journal.cancel_target(settings_now, sorted(coins))   # one market's own, the global one, or none (the page's)
     if rec and target is not None and day_type == "all" and not j["cancel"].get("split"):
         # the weekend's sample, or several markets' (or markets that want different times), changes nothing
         rows = [[{"text": f"{mk.name_of(target) + ' ' if target else ''}改成开场前 {journal.secs_label(rec)}撤单",
@@ -412,7 +413,7 @@ def export(engine: Engine, args: list[str], read: Any = None) -> Reply:
     coins, bad = market_words(engine, rest)   # /export eth, /export btc:15m 7: those markets alone (one turned off too)
     if bad:
         return Reply(f"看不懂：{' '.join(bad)}。{EXPORT_USAGE}")
-    names = "".join(mk.name_of(c).replace(" ", "") for c in sorted(coins))
+    names = xls.markets_tag(sorted(coins)).replace(" ", "")   # three markets named at most, then 等N个市场 (12-17 review)
     label = "_".join(x for x in (names, label or ("全部" if day_type == "all" else ""), DAY_NAMES.get(day_type, "")) if x)
     read = read or engine.review_reader()
     if coins:
@@ -426,7 +427,8 @@ def export(engine: Engine, args: list[str], read: Any = None) -> Reply:
     stamp = time.strftime("%Y%m%d-%H%M", time.gmtime(now + 8 * 3600))
     with journal.quiet_gc():
         review = journal.journal(read(lo, hi), now, engine.current_cancel(sorted(coins)), span, day_type=day_type,
-                                 cancel_times=engine.cancel_times())
+                                 cancel_times=engine.cancel_times(),
+                                 cancel_refused=journal.cancel_check(engine.s, sorted(coins)))   # as the page's replay
         tag = f"{names}_{stamp}" if names else stamp
         files = [(f"市场盈亏_{tag}.csv", journal.markets_csv(review)), (f"每日汇总_{tag}.csv", journal.daily_csv(review)),
                  (f"成交明细_{tag}.csv", journal.detail_csv(q for q in read(lo, hi, True) if journal.day_ok(q["start"], day_type))),

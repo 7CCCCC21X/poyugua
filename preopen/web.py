@@ -1513,6 +1513,9 @@ const signed = (v) => v == null ? "—" : `<span class="${v >= 0 ? "good" : "bad
 const pct = (v) => v == null ? "—" : Number(v).toFixed(1) + "%";
 // a lead in the tables: to the second under ten minutes, then whole minutes, then hours (from one minute up it was
 // rounded to minutes: a cancel confirmed 113.5 s before the start and one 119.6 s both read 开场前 2 分, 89 s read 1 分)
+// a cancel time as the review's advice says it (journal.secs_label): 45 秒, 90 秒, 7 分 (the button read 420 秒 under
+// advice saying 7 分)
+function secsLabel(v) { return v < 120 || v % 60 ? v + " 秒" : v / 60 + " 分"; }
 function secs(v) {
   if (v == null) return "—";
   if (v >= 3600) return (v / 3600).toFixed(1) + " 小时";
@@ -2460,7 +2463,7 @@ function renderModel() {
   table("jModelCoin", ["币种", "实际盈亏", "模型 EV", "实际 − 模型", "z 值", "成交场次", "份数", "成本"], M.by_coin.concat(M.by_coin.length > 1 ? [T] : []).map((r) =>
     `<tr${r === T ? ' class="cur" data-keep="end"' : ""}><td>${esc(r.name)}</td><td>${signed(r.pnl)}</td><td>${signed(r.ev)}</td><td>${signed(r.diff)}</td><td>${sigma(r.z)}</td><td>${r.windows}</td><td>${shares(r.shares)}</td><td>${money(r.cost)}</td></tr>`));
   $("jModelNote").textContent = "模型：开场前这一场的价格基准还没定，每一边按 50% 胜率，47¢ 买到的一份预期值 50¢，所以模型 EV = 0.5 ×（涨的份数 + 跌的份数）− 成本。" +
-    "阴影是运气能解释的范围（模型 ±2σ；一场只买到一边时要么全赢要么全输，同一场各个币的结果又往往同方向，都算进去了）。" +
+    "阴影是运气能解释的范围（模型 ±2σ；一场只买到一边时要么全赢要么全输，同一场各个加密币的结果又往往同方向，都算进去了；商品、指数、美股按各自独立算）。" +
     "实际曲线在阴影里：和五五开分不出差别；掉到阴影下面（z 值低于 −2）：买到的那一边赢得比五五开少，是被知道方向的人吃了单。" +
     (M.waiting ? `另有 ${M.waiting} 场有成交还没结算，没算在内。` : "");
   const step = M.step === 300 ? "每场一个点" : M.step === 3600 ? "每小时一个点" : "每天一个点";
@@ -2686,13 +2689,13 @@ function renderReplay(C) {
   const rec = part || C.split ? null : C.recommend;   // markets that want different times are changed one by one
   const whose = target ? `${d.apply_name} 的` : "";
   $("cAdvice").innerHTML = "<b>结论：" + esc(C.advice || "—") + "</b>" +
-    (rec ? ` <button class="small" id="cApply">${esc(whose)}改成开场前 ${esc(String(rec))} 秒撤单</button>` : "") +
+    (rec ? ` <button class="small" id="cApply">${esc(whose)}改成开场前 ${esc(secsLabel(rec))}撤单</button>` : "") +
     (C.split ? '<br><span class="muted">各市场最好的撤单时间不一样（见下面「按市场分开回放」），不在这里一起改：在上面只选一个市场，再按它的按钮</span>' :
       part && C.recommend ? `<br><span class="muted">${why[0]}，不在这里改撤单时间：${why[1]}再看</span>` : "") +
     ((C.losses || []).length ? `<br>亏在哪：${esc(C.losses.map((t) => `${t.bucket} ${t.pnl >= 0 ? "+" : ""}${t.pnl.toFixed(2)}（赢 ${(t.win_rate * 100).toFixed(0)}%，保本 ${(t.breakeven * 100).toFixed(0)}%）`).join("；"))}` : "") +
     (C.after_start || C.after_cancel ? `<br><span class="warn">⚠️ ${C.after_start} 笔开场后成交、${C.after_cancel} 笔撤单确认后成交：撤单或到期没及时生效</span>` : "") +
     punctualLine(C.punctual);
-  if (rec) $("cApply").onclick = () => act("set_cancel", `把${whose}撤单改成开场前 ${rec} 秒？距开场不足的时间和订单自己的到期时间会一起调整（和 Telegram 复盘的按钮一样），立即生效。`, {seconds: rec, market: target}).then((ok) => { if (ok) loadJournal({}, true); });
+  if (rec) $("cApply").onclick = () => act("set_cancel", `把${whose}撤单改成开场前 ${secsLabel(rec)}？距开场不足的时间和订单自己的到期时间会一起调整（和 Telegram 复盘的按钮一样），立即生效。`, {seconds: rec, market: target}).then((ok) => { if (ok) loadJournal({}, true); });
   const conf = C.confidence || {level: "低", notes: []};
   $("cConf").innerHTML = `可信度：<b class="${conf.level === "高" ? "good" : conf.level === "中" ? "" : "warn"}">${esc(conf.level)}</b>　<span class="muted">${esc(conf.notes.join("；"))}</span>`;
   const A = C.actual, base = C.baseline;
@@ -2709,7 +2712,7 @@ function renderReplay(C) {
     `<td>${m.current != null ? m.current + " 秒" + (m.current_pnl != null ? " " + signed(m.current_pnl) : '<span class="muted small">（算不出）</span>') : "—"}</td>` +
     `<td>${signed(m.actual)}</td><td>${m.best != null ? m.best + " 秒" : "—"}</td><td>${m.best_pnl != null ? signed(m.best_pnl) : "—"}</td>` +
     `<td>${plus(m.gain)}${m.current_pnl == null ? '<span class="muted small">（比实际）</span>' : ""}</td><td>${m.best_filled != null ? m.best_filled : "—"} / ${m.filled}</td></tr>`), "");
-  how("cNote", C.groups && C.groups.length ? `同一批 ${C.windows} 场按「如果开场前 X 秒撤单」重算（X 秒之后的成交当作没发生），结果相同的相邻秒数合成一行，★ 是最好的一行；` +
+  how("cNote", C.groups && C.groups.length ? `同一批 ${C.windows} 场按「如果开场前 X 秒撤单」重算（X 秒之后的成交当作没发生），结果相同的相邻秒数合成一行，★ 是${C.limit && C.state !== "blocked" ? "现在的设置允许的里" : ""}最好的一行${C.state === "blocked" ? "（现在的设置改不了，见上面）" : ""}；` +
     `「比…」一列是和${base ? base.name : "实际"}在这批场次上的差。比开场前 ${C.base} 秒更晚撤算不出来：那时单子已经撤了。` +
     (C.current != null && C.base != null && C.current < C.base ? `现在设的 ${C.current} 秒比这些场次当时撤得晚，算不出来，所以和实际比。` : "") : "");
   table("cTimes", ["成交时距开场", "份数", "成本", "盈亏", "那一边赢的比例", "保本线"], (C.by_fill_time || []).map((x) =>

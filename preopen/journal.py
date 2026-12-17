@@ -1806,7 +1806,8 @@ class Replay:
             notes.append(f"{self.after_start} 笔开场后成交、{self.after_cancel} 笔撤单确认后成交")
         level = ("低" if filled_n < CANCEL_SAMPLE or share > APPROX_MAX else
                  "高" if filled_n >= 100 and share <= 0.1 and not self.after_cancel and not self.after_start else "中")
-        # which of its cases the advice is (`state`): thin, approx, losing, change, keep, none
+        # which of its cases the advice is (`state`): thin, approx, losing, blocked (the best time is one the settings
+        # refuse, and none they take is better than now), change, keep, none
         if filled_n < CANCEL_SAMPLE:
             state = "thin"
             advice = f"样本还少（{len(common)} 场里只有 {filled_n} 场有成交），先别改，攒到 {CANCEL_SAMPLE} 场以上再看"
@@ -1963,7 +1964,8 @@ def detail_row(q: dict, whole: bool = True) -> dict[str, Any]:
     price = num(q["price"])
     firsts = [t for t in map(first_fill_at, q["orders"].values()) if t is not None]
     return {
-        "when": mk.hm(q["start"]), "day": day_of(q["start"]), "coin": mk.name_of(q["coin"]), "level": int(q["level"]) + 1,
+        "slug": q.get("slug"), "when": mk.hm(q["start"]), "day": day_of(q["start"]), "coin": mk.name_of(q["coin"]),
+        "level": int(q["level"]) + 1,
         "price": float(price * 100), "shares": float(num(q["shares"])), "attempt": int(q.get("attempt") or 0) + 1,
         "up": float(f.get("up", 0)), "down": float(f.get("down", 0)), "cost": float(sum((v * price for v in f.values()), D(0))),
         "result": mk.RESULT_CN.get(str(q.get("result") or ""), "待结算") if whole else "待结算",

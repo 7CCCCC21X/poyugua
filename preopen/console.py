@@ -349,8 +349,8 @@ class Console:
         day = self.day_type(query)
         now, cancel_s, times = self.engine.now(), self.engine.current_cancel(coins), self.engine.cancel_times()
         refused = journal.cancel_check(self.engine.s, coins)
-        tag = export.clip_name("".join(ch for ch in label if ch.isalnum() or ch in "-_"),   # the longest name's room
-                               export.NAME_BYTES - len("preopen-cancel-review-.csv"))
+        tag = export.clip_name("".join(ch for ch in label.replace("～", "至") if ch.isalnum() or ch in "-_"),   # as file_name;
+                               export.NAME_BYTES - len("preopen-cancel-review-.csv"))      # the longest name's room
         lo, hi = span or (float("-inf"), float("inf"))
 
         def work(read: Callable[..., Any]) -> tuple[str, str]:
