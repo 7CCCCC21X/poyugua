@@ -1065,6 +1065,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
     by_push = {name: _speed_blank(name) for name in [n for _, n in PUSH_SPEED] + [PUSH_LATE]}
     takes = Takes()
     by_price: dict[D, dict[str, Any]] = {}
+    by_price_mk: dict[str, dict[D, dict[str, Any]]] = {}   # the same, a market on its own (12-17: "这里可以各个市场单独看")
     sides, replay, model, weekend = Sides(), Replay(now, current, cancel_times), Model(), Weekend(now)
     markets: list[tuple] = []   # compact (market_tuple): months of windows are many
     detail: collections.deque = collections.deque(maxlen=DETAIL_SHOWN)
@@ -1125,18 +1126,19 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         if price is None:
             price = prices[raw] = num(raw)
         level = int(q["level"])
-        pb = sb = xb = None
+        pb = pm = sb = xb = None
         seen: set[str] = set()
         timed = None
         if inside:
-            pb = by_price.setdefault(price, {"quotes": 0, "upcoming": 0, "filled": 0, "filled_started": 0, "both": 0,
-                                             "shares": D(0), "volume": D(0), "cost": D(0), "payout": D(0), "won": D(0),
-                                             "settled": D(0), "settled_filled": 0, "levels": set()})
+            pb = by_price.setdefault(price, _price_blank())
+            pm = by_price_mk.setdefault(q["coin"], {}).setdefault(price, _price_blank())   # a window is one market's
             seen = w["priced"].get(price)   # the sides the window bought at this price so far
             if seen is None:  # a window counts once at a price, a quote placed again with it (12-09 review)
                 seen = w["priced"][price] = set()
-                pb["quotes" if started else "upcoming"] += 1
-            pb["levels"].add(level + 1)
+                for b in (pb, pm):
+                    b["quotes" if started else "upcoming"] += 1
+            for b in (pb, pm):
+                b["levels"].add(level + 1)
             if level == 0 and started and q.get("placed"):  # the race for the queue is the first level's
                 lag = float(q["placed"]) - float(q["opened"]) if q.get("opened") else None
                 sb = by_speed[next((name for limit, name in SPEED if lag is not None and lag < limit), SPEED_LATE)]
@@ -1155,20 +1157,22 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
             return
         shares = sum(f.values(), D(0))
         bought = {side for side, v in f.items() if v > 0}
-        if not seen:
-            pb["filled"] += 1
-            pb["filled_started"] += 1 if started else 0
-            pb["settled_filled"] += 1 if settled else 0
-        if len(seen) < len(mk.SIDES) <= len(seen | bought):
-            pb["both"] += 1
+        both = len(seen) < len(mk.SIDES) <= len(seen | bought)
+        won = sum((v * mk.paid(result, s) for s, v in f.items()), D(0)) if settled else D(0)
+        for b in (pb, pm):
+            if not seen:
+                b["filled"] += 1
+                b["filled_started"] += 1 if started else 0
+                b["settled_filled"] += 1 if settled else 0
+            b["both"] += 1 if both else 0
+            b["shares"] += shares
+            b["volume"] += cost
+            if settled:
+                b["cost"] += cost
+                b["payout"] += payout
+                b["won"] += won
+                b["settled"] += shares
         seen |= bought
-        pb["shares"] += shares
-        pb["volume"] += cost
-        if settled:
-            pb["cost"] += cost
-            pb["payout"] += payout
-            pb["won"] += sum((v * mk.paid(result, s) for s, v in f.items()), D(0))
-            pb["settled"] += shares
         for b in (sb, xb):
             if b is not None:
                 b["filled"] += 1
@@ -1248,6 +1252,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         "market_worst": [market_dict(t) for t in sort_markets([t for t in markets if t[-1] is not None and t[-1] < 0], "loss")[:MARKETS_IN_TEXT]],
         "market_best": [market_dict(t) for t in sort_markets([t for t in markets if t[-1] is not None and t[-1] > 0], "gain")[:MARKETS_IN_TEXT]],
         "by_price": [price_row(p, b) for p, b in sorted(by_price.items(), reverse=True)],
+        "by_price_market": {k: [price_row(p, b) for p, b in sorted(v.items(), reverse=True)] for k, v in by_price_mk.items()},
         "detail": list(reversed(detail)),
         "cancel": replay.finish(),
         "model": model.finish(),
@@ -1258,6 +1263,11 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
     }
     out["summary"] = summary(out)
     return out
+
+
+def _price_blank() -> dict[str, Any]:
+    return {"quotes": 0, "upcoming": 0, "filled": 0, "filled_started": 0, "both": 0, "shares": D(0), "volume": D(0),
+            "cost": D(0), "payout": D(0), "won": D(0), "settled": D(0), "settled_filled": 0, "levels": set()}
 
 
 def price_row(price: D, b: dict[str, Any]) -> dict[str, Any]:

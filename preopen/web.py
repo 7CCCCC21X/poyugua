@@ -1431,8 +1431,8 @@ p.more { margin:6px 0 0; }
         <div class="scroll"><table id="jModelCoin"></table></div>
         <details><summary>曲线每个点的数字</summary><div class="scroll tall"><table id="jModelPoints"></table></div></details>
         <details class="how"><summary>怎么看</summary><p class="muted small" id="jModelNote"></p></details></section>
-      <section class="sec" id="s-price"><h2>按挂价：哪个价格赚钱</h2><div class="scroll"><table id="jPrice"></table></div>
-        <details class="how"><summary>怎么看</summary><p class="muted small">「买到的那一边赢的比例」低于「保本比例」（= 价格）的价格在亏钱。点价格列出这个价格成交的每一场，亏得最多的在前。成交率只算已经开场的场次。</p></details>
+      <section class="sec" id="s-price"><h2>按挂价：哪个价格赚钱</h2><div class="chips" id="pMkts" hidden></div><div class="scroll"><table id="jPrice"></table></div>
+        <details class="how"><summary>怎么看</summary><p class="muted small">「买到的那一边赢的比例」低于「保本比例」（= 价格）的价格在亏钱。点价格列出这个价格成交的每一场，亏得最多的在前。成交率只算已经开场的场次。表上面那排按钮只看一个市场：只换这张表，不改整页的筛选；「看场次」也只列那个市场的。</p></details>
         <div id="jPriceDetail"></div></section>
       <section class="sec" id="s-take"><h2>按被吃的份数：挂多了是不是被针对</h2><p id="jTakeVerdict"></p><div class="scroll"><table id="jTake"></table></div>
         <details class="how"><summary>怎么看</summary><p class="muted small">一场里单边多出来的份数（配成对的不算）按多少分组。知道方向的人会把挂着的全扫掉，不知道的只吃一点：所以被吃得越多、赢的比例越低，就是大单在针对这个市场，把这个市场的份数降下来、去掉更深的档位，或者不挂。先在上面选一个币种再看。</p></details></section>
@@ -2161,6 +2161,13 @@ function jWant(next) {   // a second chip clicked while the first is worked out 
   const f = jFilter();
   return Object.assign({range: f.range, from: f.from, to: f.to, coins: f.coins.slice(), sort: f.sort, day: f.day}, next || {});
 }
+// the markets by name, in the order the overview lists them (those no longer quoted after): the coin filter, 按挂价
+function marketNames() {
+  const named = {};
+  for (const m of (state.report && state.report.markets) || []) named[m.key] = m.name;
+  for (const m of (state.journal && state.journal.markets) || []) if (!(m.key in named)) named[m.key] = m.name + (m.on ? "" : "（已不挂）");
+  return named;
+}
 function jQuery(f) {
   f = f || jWant();
   const p = new URLSearchParams({range: f.range});
@@ -2303,9 +2310,7 @@ function renderFilters(info) {
   };
   $("jDays").innerHTML = DAYS.map(([k, label, tip]) => `<button type="button" class="chip ${k === F.day ? "on" : ""}" aria-pressed="${k === F.day}" data-jd="${k}"${tip ? ` title="${tip}"` : ""}>${label}</button>`).join("");
   for (const el of document.querySelectorAll("[data-jd]")) el.onclick = () => loadJournal({day: el.dataset.jd});
-  const named = {};
-  for (const m of (state.report && state.report.markets) || []) named[m.key] = m.name;
-  for (const m of (state.journal && state.journal.markets) || []) if (!(m.key in named)) named[m.key] = m.name + (m.on ? "" : "（已不挂）");
+  const named = marketNames();
   const coins = Object.keys(named);
   for (const c of F.coins) if (!coins.includes(c)) coins.push(c);
   $("jCoins").innerHTML = `<button type="button" class="chip ${F.coins.length ? "" : "on"}" aria-pressed="${!F.coins.length}" data-jc="">全部</button>` +
@@ -2524,12 +2529,36 @@ function renderMarkets() {
   $("mNote").textContent = (d.market_count ? `${d.market_count} 场有成交` + (idle > 0 ? `，另有 ${idle} 场报价了但没成交（盈亏为 0，不列出）` : "") : "") +
     (d.market_more ? `；按「${(MSORT.find((m) => m[0] === state.mSort) || MSORT[0])[1]}」排在全部 ${d.market_count} 场里，页面列前 ${d.by_market.length} 场，全部的在「导出」的市场盈亏 CSV` : "");
 }
+// 按挂价: every market in the filter, or one of them alone (12-17: "这里可以各个市场单独看"). The chips switch this table
+// only, not the page's filter; 看场次 lists that market's windows then. Shown when the filter has two markets or more.
+function renderPrice() {
+  const d = state.journal; if (!d) return;
+  const per = d.by_price_market || {}, named = marketNames(), order = Object.keys(named);
+  const rank = (k) => { const i = order.indexOf(k); return i < 0 ? order.length : i; };
+  const keys = Object.keys(per).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  if (state.pMkt && !per[state.pMkt]) state.pMkt = "";   // not in this filter: all of them
+  const box = $("pMkts"); box.hidden = keys.length < 2;
+  box.innerHTML = keys.length < 2 ? "" : `<button type="button" class="chip ${state.pMkt ? "" : "on"}" aria-pressed="${!state.pMkt}" data-pm="">全部市场</button>` +
+    keys.map((k) => `<button type="button" class="chip ${k === state.pMkt ? "on" : ""}" aria-pressed="${k === state.pMkt}" data-pm="${esc(k)}">${esc(named[k] || k.toUpperCase())}</button>`).join("");
+  for (const el of box.querySelectorAll("[data-pm]")) el.onclick = () => {
+    state.pMkt = el.dataset.pm; priceSeq++; $("jPriceDetail").innerHTML = "";   // a price opened for the other choice closed
+    renderPrice(); edges();
+  };
+  const rows = (state.pMkt && keys.length > 1 ? per[state.pMkt] : d.by_price) || [];
+  table("jPrice", ["挂价", "盈亏", "赢的比例 / 保本", "成交率", "报价次数", "双边", "成交份数", "第几档"], rows.map((x) =>
+    `<tr><td>${x.filled ? `<button type="button" class="link" data-price="${x.price}">${x.price}¢ 看场次</button>` : x.price + "¢"}</td><td>${signed(x.pnl)}</td>` +
+    `<td class="${x.win_rate == null ? "" : x.win_rate >= x.breakeven ? "good" : "bad"}">${x.win_rate == null ? "—" : x.win_rate + "%"} / ${x.breakeven}%</td>` +
+    `<td>${pct(x.fill_rate)}</td><td>${x.quotes}${x.upcoming ? `<span class="muted">（+${x.upcoming} 未开场）</span>` : ""}</td><td>${x.both}</td><td>${shares(x.shares)}</td><td>${esc(x.levels)}</td></tr>`));
+  $("jPrice").onclick = (ev) => { const b = ev.target.closest && ev.target.closest("[data-price]"); if (b) openPrice(b.dataset.price); };   // on the table: a sort writes its rows again
+}
 let priceSeq = 0;
 async function openPrice(price) {
   const seq = ++priceSeq, box = $("jPriceDetail"); box.innerHTML = '<p class="muted small">读取中…</p>';
   opened.delete("jPriceRows");   // another price: its first rows, not the last one's whole list
   let r;
-  try { r = await api("/api/journal/price?" + shownQuery() + "&price=" + encodeURIComponent(price), {timeout: 60000}); }
+  const query = new URLSearchParams(shownQuery()), one = state.pMkt || "";
+  if (one) query.set("coins", one);   // one market chosen on 按挂价: its windows only
+  try { r = await api("/api/journal/price?" + query.toString() + "&price=" + encodeURIComponent(price), {timeout: 60000}); }
   catch (e) {   // the network dropped, or the 60 s ran out: the box stayed on 读取中… with nothing said
     if (seq === priceSeq) box.innerHTML = String(e.message) === "sign in" ? "" : '<p class="warn small">没读到（断网或超时），再点一次这个价格重试</p>';
     return;
@@ -2537,7 +2566,7 @@ async function openPrice(price) {
   if (seq !== priceSeq) return;   // another price (or another filter) was asked meanwhile
   if (r.status !== 200 || !r.data || !Array.isArray(r.data.rows)) { box.innerHTML = ""; return toast((r.data && r.data.error) || `读不到（HTTP ${r.status}）`, true); }
   const d = r.data;
-  box.innerHTML = `<h3 class="small">${d.price}¢ 成交的 ${d.count} 次（已结算的合计 ${signed(d.pnl)}，${d.losing} 次亏）<button type="button" class="link" id="jPriceClose">收起</button></h3><div class="scroll"><table id="jPriceRows"></table></div>` +
+  box.innerHTML = `<h3 class="small">${one ? esc(marketNames()[one] || one.toUpperCase()) + " · " : ""}${d.price}¢ 成交的 ${d.count} 次（已结算的合计 ${signed(d.pnl)}，${d.losing} 次亏）<button type="button" class="link" id="jPriceClose">收起</button></h3><div class="scroll"><table id="jPriceRows"></table></div>` +
     (d.more ? `<p class="muted small">只列亏得最多的 ${d.rows.length} 次，另有 ${d.more} 次在导出的成交明细里</p>` : "");
   table("jPriceRows", ["市场（开场）", "第几档", "涨（份）", "跌（份）", "成本", "结果", "盈亏", "首次成交距开场"], d.rows.map((x) =>
     `<tr><td>${marketLink(x.slug, x.coin + " " + x.when)}</td><td>${x.level}</td><td>${x.up || ""}</td><td>${x.down || ""}</td><td>${money(x.cost)}</td>` +
@@ -2668,11 +2697,7 @@ function renderJournal() {
   renderModel();
   renderWeekend();
   renderReplay(d.cancel || {});
-  table("jPrice", ["挂价", "盈亏", "赢的比例 / 保本", "成交率", "报价次数", "双边", "成交份数", "第几档"], d.by_price.map((x) =>
-    `<tr><td>${x.filled ? `<button type="button" class="link" data-price="${x.price}">${x.price}¢ 看场次</button>` : x.price + "¢"}</td><td>${signed(x.pnl)}</td>` +
-    `<td class="${x.win_rate == null ? "" : x.win_rate >= x.breakeven ? "good" : "bad"}">${x.win_rate == null ? "—" : x.win_rate + "%"} / ${x.breakeven}%</td>` +
-    `<td>${pct(x.fill_rate)}</td><td>${x.quotes}${x.upcoming ? `<span class="muted">（+${x.upcoming} 未开场）</span>` : ""}</td><td>${x.both}</td><td>${shares(x.shares)}</td><td>${esc(x.levels)}</td></tr>`));
-  $("jPrice").onclick = (ev) => { const b = ev.target.closest && ev.target.closest("[data-price]"); if (b) openPrice(b.dataset.price); };   // on the table: a sort writes its rows again
+  renderPrice();
   renderChanges(d.changes, d.labels);
   // settled: the windows settled, won and lost; waiting: filled and not settled yet, at what their fills cost
   const settledOf = (x) => x.wins + x.losses + x.evens;
