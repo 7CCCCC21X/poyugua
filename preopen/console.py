@@ -179,14 +179,20 @@ class Console:
 
     def known_markets(self) -> list[dict[str, Any]]:
         """The markets quoted now and those with records (one turned off keeps its history: 11-29 audit, a market with
-        fills could not be chosen once it was off): for the review's and the orders' filters, the quoted ones first."""
+        fills could not be chosen once it was off): for the review's and the orders' filters, the quoted ones first.
+        Each with its group (加密 / 商品 / 指数 / 美股) and length (5m / 15m / 1h), "" where config.ASSETS does not
+        list it: the review's quick chips choose a group's or a length's markets at once (12-17 review: 59 chips)."""
         now = time.monotonic()
         if self._markets is None or now - self._markets[0] > MARKETS_CACHE_S:
             self._markets = (now, self.engine.ledger.markets_seen())
         quoted = list(self.engine.s.coins)
         rest = sorted((k for k in self._markets[1] if k not in quoted),
                       key=lambda k: (config.KNOWN_MARKETS.index(k) if k in config.KNOWN_MARKETS else len(config.KNOWN_MARKETS), k))
-        return [{"key": k, "name": mk.name_of(k), "on": k in quoted} for k in quoted + rest]
+
+        def kinds(key: str) -> dict[str, str]:
+            asset = config.ASSETS.get(mk.coin_of(key))
+            return {"group": asset.group if asset else "", "kind": mk.kind_of(key) if asset and mk.kind_of(key) in asset.kinds else ""}
+        return [{"key": k, "name": mk.name_of(k), "on": k in quoted, **kinds(k)} for k in quoted + rest]
 
     def coins(self, query: dict[str, str] | None) -> list[str]:
         """The coin filter: coins=btc,eth (none or unknown ones: every coin). Every known market, and any other traded."""

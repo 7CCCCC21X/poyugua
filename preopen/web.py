@@ -1463,7 +1463,7 @@ details.sec.adv[open] { padding-bottom:12px; } details.sec.adv > summary { font-
 #jUpdateRow { flex-wrap:nowrap; } #jUpdates { flex:1 1 0; min-width:0; max-width:100%; text-overflow:ellipsis; }
 .tall { max-height:min(72vh, 560px); overflow:auto; } .tall th { position:sticky; top:0; background:var(--card); }
 #jBody.busy { opacity:.55; transition:opacity .2s; }
-.chart { position:relative; outline:none; } .chart:focus-visible { box-shadow:0 0 0 2px var(--accent); border-radius:8px; }
+.chart { position:relative; outline:none; touch-action:pan-y; } .chart:focus-visible { box-shadow:0 0 0 2px var(--accent); border-radius:8px; }   /* pan-y: on a phone a swipe up or down over a chart scrolls the page, a sideways drag moves the crosshair */
 .chart .grid { stroke:var(--line); stroke-width:1; } .chart .axis0 { stroke:var(--muted); stroke-width:1; opacity:.6; }
 .chart .tick { fill:var(--muted); font-size:11px; } .chart .plabel { fill:var(--text); font-size:12px; font-weight:600; }
 .chart .pline { fill:none; stroke:var(--accent); stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }
@@ -1510,6 +1510,20 @@ p.more { margin:6px 0 0; }
 #tab-journal .tall th { z-index:2; } #tab-journal .tall th:first-child { z-index:3; }
 #tab-journal .scroll.left th:first-child, #tab-journal .scroll.left td:first-child { box-shadow:1px 0 0 var(--line); }
 .scroll.more { -webkit-mask-image:linear-gradient(to right, #000 calc(100% - 28px), transparent); mask-image:linear-gradient(to right, #000 calc(100% - 28px), transparent); }
+/* the market filter: the label beside its chips (they wrap under each other, not under the label); the list of every
+   market folded under 选市场, each group on a line of its own, its chips in line with the row's */
+#jCoinRow { align-items:baseline; } #jCoinRow > .chips { flex:1 1 0; min-width:0; }
+#jCoinsAll { margin-top:2px; } .mgrp { display:flex; align-items:baseline; gap:6px 10px; margin-top:6px; }
+.mgrp .gname { flex:none; width:28px; font-size:12px; color:var(--muted); } .mgrp .chips { flex:1 1 0; min-width:0; margin:0; }
+#jCoins .csel { align-self:center; margin-left:4px; }
+section h2 .hint { font-size:12px; font-weight:400; color:var(--muted); margin-right:auto; }
+#tab-journal td button.link[data-mkey] { font-size:inherit; text-align:left; }   /* a market's name that looks at it alone */
+#jBody { scroll-margin-top:calc(var(--stick, 96px) + 52px); }
+#jModelVerdict { margin:6px 0 0; }
+/* 按挂价's market chips, many of them, on a phone: one row that swipes sideways (59 were most of a phone screen), .scroll
+   fading its right edge; a desktop wraps them (a mouse does not swipe, and the row's scrollbar is hidden) */
+#pMkts { position:relative; }
+@media (max-width:640px) { #pMkts.line { flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; } #pMkts.line::-webkit-scrollbar { display:none; } #pMkts.line .chip { flex:none; } }
 @media (max-width:640px) {
   .top { display:contents; } .head { padding-top:10px; }
   .stick { position:sticky; top:0; z-index:5; background:var(--bg); padding-bottom:6px; border-bottom:1px solid var(--line); margin-bottom:12px; }
@@ -1581,7 +1595,8 @@ p.more { margin:6px 0 0; }
         <div class="frow"><b>时间</b><span class="chips" id="jRanges"></span></div>
         <div class="frow" id="jCustom" hidden><input type="datetime-local" id="jFrom" aria-label="开始"><span>～</span><input type="datetime-local" id="jTo" aria-label="结束"><button class="small" id="jApply">筛选</button></div>
         <div class="frow" id="jUpdateRow" style="margin-top:6px"><b>更新</b><select id="jUpdates" aria-label="从哪一次更新开始看" disabled><option value="">从某一次更新开始看…</option></select></div>
-        <div class="frow" style="margin-top:6px"><b>币种</b><span class="chips" id="jCoins"></span></div>
+        <div class="frow" id="jCoinRow" style="margin-top:6px"><b>币种</b><span class="chips" id="jCoins"></span></div>
+        <div id="jCoinsAll" hidden></div>
         <div class="frow" style="margin-top:6px"><b>时段</b><span class="chips" id="jDays"></span></div>
         <details class="how"><summary>筛选说明</summary><p class="muted small">按开场时间（北京时间）、币种和时段筛选：下面所有内容和导出的文件都只算这些场次；最上面四张卡片（今天 / 昨天 / 近 7 天 / 累计）是全部记录，不受筛选影响（点一张 = 选那段时间）。「上次更新起」= 最近一次改参数或交易逻辑更新到现在，想从更早的某一次看起就在「更新」里选。周末 = 北京时间周六 00:00 ～ 周一 08:00 开场的场次。</p></details>
       </section>
@@ -1594,16 +1609,16 @@ p.more { margin:6px 0 0; }
       <div class="grp sec" id="g-result" role="heading" aria-level="2">结果</div>
       <section class="sec" id="s-day"><h2>每日汇总：每天的盈亏（北京时间，按开场日）</h2><p id="jDayHead"></p><div class="scroll"><table id="jDay"></table></div>
         <details class="how"><summary>怎么看</summary><p class="muted small" id="jDayNote"></p></details></section>
-      <section id="jChartBox" hidden><h2>累计盈亏（已结算，按开场日）</h2><div id="jChart" class="chart" tabindex="0" aria-label="累计盈亏图，左右方向键看每一天"></div></section>
-      <section class="sec" id="s-coin"><h2>按币种</h2><div class="scroll"><table id="jCoin"></table></div></section>
+      <section class="sec" id="jChartBox" hidden><h2>累计盈亏（已结算）<button type="button" class="chip" id="jChartMode" aria-pressed="false" hidden>叠加模型 EV 和运气范围</button></h2>
+        <div class="legend" id="jModelLegend" hidden></div>
+        <div id="jChart" class="chart" tabindex="0" aria-label="累计盈亏图，左右方向键看每一天"></div>
+        <p class="small" id="jModelVerdict" hidden></p>
+        <details class="how" id="jModelMore" hidden><summary>曲线每个点的数字</summary><div class="scroll tall"><table id="jModelPoints"></table></div></details>
+        <details class="how"><summary>怎么看</summary><p class="muted small" id="jModelNote"></p></details></section>
+      <section class="sec" id="s-coin"><h2>按市场<span class="hint" id="jCoinHint" hidden>点市场名只看那个市场</span></h2><div class="scroll"><table id="jCoin"></table></div>
+        <details class="how"><summary>怎么看</summary><p class="muted small" id="jCoinNote"></p></details></section>
 
       <div class="grp sec" id="g-why" role="heading" aria-level="2">原因<span>钱是怎么赚的、在哪亏的</span></div>
-      <section id="jModelBox" class="sec" hidden><h2>模型 EV 对实际盈亏（已结算，按开场时间累计）</h2><p id="jModelVerdict"></p>
-        <div class="legend" id="jModelLegend"></div>
-        <div id="jModel" class="chart" tabindex="0" aria-label="模型 EV 对实际盈亏图，左右方向键看每个点"></div>
-        <div class="scroll"><table id="jModelCoin"></table></div>
-        <details><summary>曲线每个点的数字</summary><div class="scroll tall"><table id="jModelPoints"></table></div></details>
-        <details class="how"><summary>怎么看</summary><p class="muted small" id="jModelNote"></p></details></section>
       <section class="sec" id="s-price"><h2>按挂价：哪个价格赚钱</h2><div class="chips" id="pMkts" hidden></div><div class="scroll"><table id="jPrice"></table></div>
         <details class="how"><summary>怎么看</summary><p class="muted small">「买到的那一边赢的比例」低于「保本比例」（= 价格）的价格在亏钱。点价格列出这个价格成交的每一场，亏得最多的在前。成交率只算已经开场的场次。表上面那排按钮只看一个市场：只换这张表，不改整页的筛选；「看场次」也只列那个市场的。</p></details>
         <div id="jPriceDetail"></div></section>
@@ -1622,7 +1637,7 @@ p.more { margin:6px 0 0; }
 
       <div class="grp sec" id="g-tune" role="heading" aria-level="2">调参<span>撤单时间、排队、改完有没有变好</span></div>
       <section class="sec" id="s-cancel"><h2>撤单时间回放：开场前几秒撤单最好</h2><p id="cAdvice"></p><p class="small" id="cConf"></p><div id="cLate" hidden></div><div class="scroll"><table id="cRows"></table></div>
-        <div id="cByMarket" hidden><p class="small"><b>按市场分开回放</b>：每个市场按它自己的场次各算一遍，和它现在设的撤单时间比（那个时间算不出来时，和当时实际比）</p><div class="scroll"><table id="cMarkets"></table></div></div>
+        <details class="how" id="cByMarket" hidden><summary>各市场回放的数字</summary><p class="muted small">按市场分开回放：每个市场按它自己的场次各算一遍，和它现在设的撤单时间比（那个时间算不出来时，和当时实际比）。每个市场的建议也在「结果」的「按市场」表里（撤单建议一列）。</p><div class="scroll"><table id="cMarkets"></table></div></details>
         <details class="how"><summary>怎么看</summary><p class="muted small" id="cNote"></p></details></section>
       <section class="sec" id="s-times"><h2>什么时候成交的（按成交时刻）</h2><div class="scroll"><table id="cTimes"></table></div>
         <details class="how"><summary>怎么看</summary><p class="muted small">买的那一边最后赢的比例低于保本线（=买价），这个时段的成交就是亏的：撤单时间应该提前到它之前。</p></details></section>
@@ -2647,10 +2662,13 @@ const shares = (v) => v == null ? "—" : String(Math.round(Number(v) * 100) / 1
 const plus = (v) => v == null ? "—" : `<span class="${v >= 0 ? "good" : "bad"}">${v >= 0 ? "+" : "-"}${Math.abs(Number(v)).toFixed(2)}</span>`;
 state.jCoins = String(store.get("jCoins", "") || "").split(",").filter(Boolean);
 state.mSort = state.mSort || "time";
+state.jModelOn = store.get("jModelOn", "") === "1";     // 累计盈亏 with the model laid over it (each viewer's own)
+state.jCoinsOpen = store.get("jCoinsOpen", "") === "1"; // the list of every market unfolded under 选市场
 // the filter the chips show: the one being worked out (a chip lights up when it is clicked, not seconds later when the
-// answer is back), else the last one the server took
+// answer is back), else the last one the server took; with the markets tapped and not asked yet (tapCoins) over it
 function jFilter() {
-  return state.jPending || {range: state.jRange, from: state.jRange === "since" ? state.jSince : state.jFrom, to: state.jTo, coins: state.jCoins, sort: state.mSort, day: state.jDay};
+  const f = state.jPending || {range: state.jRange, from: state.jRange === "since" ? state.jSince : state.jFrom, to: state.jTo, coins: state.jCoins, sort: state.mSort, day: state.jDay};
+  return state.jCoinWait ? Object.assign({}, f, {coins: state.jCoinWait}) : f;
 }
 function jWant(next) {   // a second chip clicked while the first is worked out adds to it (it was dropped)
   const f = jFilter();
@@ -2686,7 +2704,8 @@ const shownQuery = () => {
 };
 // A long table shows its first rows; 展开 puts all of them in a box of its own with the header in sight. (The boxes
 // were there from the start: on a phone a swipe over one moved the table and not the page, 500 rows deep.)
-const CAPS = {jDay: 10, jMarket: 12, jDetail: 12, jWeekendEach: 6, jPriceRows: 12};
+const CAPS = {jDay: 10, jCoin: 12, jMarket: 12, jDetail: 12, jWeekendEach: 6, jPriceRows: 12};   // jCoin: 按市场, 59 markets
+const keptEnd = (row) => /^<tr[^>]*\sdata-keep="end"/.test(row);   // a total: in sight under the first rows too
 const opened = new Set(), tables = {};
 // The P&L columns sort (12-17: "复盘里面的盈亏可以升降序"): a click on 盈亏 (已结算盈亏, 单场均, 收益率 …) sorts the rows
 // by it, the most first (▼), again the least first (▲), a third time back as they came. A row without a figure (—,
@@ -2721,7 +2740,7 @@ function table(id, head, rows, empty) {
   const server = SERVER_SORT[id];
   const [col, dir] = server ? [head.findIndex((h) => SORTABLE.test(headText(h))), server.get()] : (sorts[id] || [-1, 0]);
   const list = !server && dir && col >= 0 && col < head.length ? sortRows(rows, col, dir) : rows;
-  t.innerHTML = "<tr>" + head.map((h, i) => headCell(h, i, i === col ? dir : 0)).join("") + "</tr>" + ((long && !open ? list.slice(0, cap) : list).join("") || `<tr><td colspan="${head.length}" class="muted">${empty || "这段时间没有记录"}</td></tr>`);
+  t.innerHTML = "<tr>" + head.map((h, i) => headCell(h, i, i === col ? dir : 0)).join("") + "</tr>" + ((long && !open ? list.slice(0, cap).concat(list.slice(cap).filter(keptEnd)) : list).join("") || `<tr><td colspan="${head.length}" class="muted">${empty || "这段时间没有记录"}</td></tr>`);
   for (const b of t.querySelectorAll("button[data-sort]")) b.onclick = () => {
     const i = Number(b.dataset.sort), now = i === col ? dir : 0, next = now > 0 ? -1 : now < 0 ? 0 : 1;   // ▼, then ▲, then as they came
     if (server) return server.set(next);
@@ -2821,16 +2840,75 @@ function renderFilters(info) {
   };
   $("jDays").innerHTML = DAYS.map(([k, label, tip]) => `<button type="button" class="chip ${k === F.day ? "on" : ""}" aria-pressed="${k === F.day}" data-jd="${k}"${tip ? ` title="${tip}"` : ""}>${label}</button>`).join("");
   for (const el of document.querySelectorAll("[data-jd]")) el.onclick = () => loadJournal({day: el.dataset.jd});
-  const named = marketNames();
-  const coins = Object.keys(named);
-  for (const c of F.coins) if (!coins.includes(c)) coins.push(c);
+  renderCoins(F);
+}
+// The market filter (12-17 review: 59 markets were 59 chips, a phone screen of them). 全部; quick chips that choose a
+// group's or a length's markets at once (tapped again with all of them chosen: they go); every market under 选市场 ▾,
+// by group, and while that is folded the markets chosen one by one stay in sight beside it (a lit quick chip says
+// its own). A short list, or one of a single group and length, shows its markets as chips as before.
+const GROUPS = ["加密", "商品", "指数", "美股"];
+const LENGTHS = [["5m", "5分钟"], ["15m", "15分钟"], ["1h", "1小时"]];
+const EXTRA_SHOWN = 6;   // markets chosen one by one named beside the folded list; more: how many
+function marketMeta() {   // key -> {group, kind}, as the review's list says them (Console.known_markets)
+  const meta = {};
+  for (const m of (state.journal && state.journal.markets) || []) meta[m.key] = {group: m.group || "", kind: m.kind || ""};
+  return meta;
+}
+function renderCoins(F) {
+  const named = marketNames(), meta = marketMeta(), keys = Object.keys(named);
+  for (const c of F.coins) if (!keys.includes(c)) keys.push(c);
+  const group = (k) => (meta[k] || {}).group || "", kind = (k) => (meta[k] || {}).kind || "";
+  // the quick chips: once the review's list says each market's group and length, for a list of five or more that
+  // spans two groups or two lengths (a shorter one needs none: its own chips are as quick)
+  const quick = [], many = keys.length > 4 && Object.keys(meta).length > 0;
+  const groups = GROUPS.filter((g) => keys.some((k) => group(k) === g)), lengths = LENGTHS.filter(([x]) => keys.some((k) => kind(k) === x));
+  if (many && groups.length > 1) for (const g of groups) quick.push(["g:" + g, g, keys.filter((k) => group(k) === g)]);
+  if (many && lengths.length > 1) for (const [x, label] of lengths) quick.push(["k:" + x, label, keys.filter((k) => kind(k) === x)]);
+  const chosen = new Set(F.coins), all = (list) => list.length > 0 && list.every((k) => chosen.has(k));
+  const fold = quick.length > 0, open = fold && !!state.jCoinsOpen;
+  const chip = (k) => `<button type="button" class="chip ${chosen.has(k) ? "on" : ""}" aria-pressed="${chosen.has(k)}" data-jc="${esc(k)}">${esc(named[k] || k.toUpperCase())}</button>`;
+  const covered = new Set(quick.filter((q) => all(q[2])).flatMap((q) => q[2]));
+  const extra = F.coins.filter((k) => !covered.has(k));
+  // the chips rebuilt under the keyboard: it stays on the one it was on
+  const was = document.activeElement, inside = !!(was && was.closest && was.closest("#jCoins, #jCoinsAll"));
+  const again = !inside ? "" : was.id === "jCoinsMore" ? "#jCoinsMore" : was.dataset.jq != null ? `[data-jq="${was.dataset.jq}"]` : `[data-jc="${was.dataset.jc}"]`;
   $("jCoins").innerHTML = `<button type="button" class="chip ${F.coins.length ? "" : "on"}" aria-pressed="${!F.coins.length}" data-jc="">全部</button>` +
-    coins.map((c) => `<button type="button" class="chip ${F.coins.includes(c) ? "on" : ""}" aria-pressed="${F.coins.includes(c)}" data-jc="${esc(c)}">${esc(named[c] || c.toUpperCase())}</button>`).join("");
+    quick.map(([id, label, list]) => `<button type="button" class="chip ${all(list) ? "on" : ""}" aria-pressed="${all(list)}" data-jq="${esc(id)}" title="选全部 ${list.length} 个${esc(label)}市场，再点一次去掉">${esc(label)}</button>`).join("") +
+    (!fold ? keys.map(chip).join("") : `<button type="button" class="chip" id="jCoinsMore" aria-expanded="${open}" aria-controls="jCoinsAll">${open ? "收起 ▴" : "选市场 ▾"}</button>` +
+      (open || !extra.length ? "" : '<span class="muted small csel">已选</span>' + extra.slice(0, EXTRA_SHOWN).map((k) =>
+        `<button type="button" class="chip on" aria-pressed="true" data-jc="${esc(k)}" title="去掉">${esc(named[k] || k.toUpperCase())}<span aria-hidden="true"> ×</span></button>`).join("") +
+        (extra.length > EXTRA_SHOWN ? `<span class="muted small csel">等 ${extra.length} 个</span>` : "")));
+  const box = $("jCoinsAll");
+  box.hidden = !open;
+  box.innerHTML = !open ? "" : GROUPS.concat([""]).map((g) => [g, keys.filter((k) => group(k) === g)]).filter(([, list]) => list.length).map(([g, list]) =>
+    `<div class="mgrp"><span class="gname">${esc(g || "其他")}</span><span class="chips">${list.map(chip).join("")}</span></div>`).join("");
   for (const el of document.querySelectorAll("[data-jc]")) el.onclick = () => {
-    const c = el.dataset.jc, now = jFilter().coins.slice();
-    const next = !c ? [] : now.includes(c) ? now.filter((x) => x !== c) : now.concat([c]);
-    loadJournal({coins: next});
+    const c = el.dataset.jc, now = jFilter().coins;
+    tapCoins(!c ? [] : now.includes(c) ? now.filter((x) => x !== c) : now.concat([c]));
   };
+  for (const el of document.querySelectorAll("[data-jq]")) el.onclick = () => {
+    const q = quick.find((x) => x[0] === el.dataset.jq), now = jFilter().coins;
+    if (!q) return;
+    const list = q[2], every = list.every((k) => now.includes(k));
+    tapCoins(every ? now.filter((k) => !list.includes(k)) : now.concat(list.filter((k) => !now.includes(k))));
+  };
+  const more = $("jCoinsMore");
+  if (more) more.onclick = () => { state.jCoinsOpen = !state.jCoinsOpen; store.set("jCoinsOpen", state.jCoinsOpen ? "1" : ""); renderCoins(jFilter()); };
+  if (again) { const el = document.querySelector(again); if (el) el.focus(); }
+}
+// A market or quick chip: lit at once, the review asked 300 ms after the last such tap (three quick taps, one review:
+// each tap asked for one, and the server worked out every one of them). loadJournal takes the markets waiting with
+// whatever it asks next (a time chip meanwhile, the minute's refresh). Tapped back to the markets shown, with nothing
+// asked meanwhile: nothing to ask (a long ledger dimmed the page seconds for the same review).
+const COIN_WAIT_MS = 300;
+function tapCoins(coins) {
+  state.jCoinWait = coins; clearTimeout(state.jCoinTimer);
+  state.jCoinTimer = setTimeout(() => {
+    const wait = state.jCoinWait; if (!wait) return;
+    if (!jLoading && !state.jPending && jQuery(jWant({coins: wait})) === state.jShown) { state.jCoinWait = null; renderCoins(jFilter()); return; }
+    loadJournal({coins: wait});
+  }, COIN_WAIT_MS);
+  renderCoins(jFilter());
 }
 // The two inputs show the custom range asked for, wherever it was asked: typed in them, a weekend's row clicked, or
 // remembered from the last visit. They were filled only by the 自定义 chip, and only when empty: after a weekend's row
@@ -2857,17 +2935,56 @@ document.addEventListener("click", (ev) => {  // a market opens on Polymarket (i
   if (a && tg && tg.openLink) { ev.preventDefault(); tg.openLink(a.dataset.url); }
 });
 
-// the cumulative P&L: one series, one axis; the crosshair snaps to a day (keyboard: ← →)
+// The cumulative P&L (结果), one chart (12-17 review: the curve by day and the model's were the same money twice, a
+// screen apart): by the windows' day, one series; with 叠加模型 EV 和运气范围 on (each viewer's choice, kept), the plan
+// against what happened, two lines on one axis (dollars) and the range luck explains around the plan as a band.
+// Identity is never the colour alone: a legend, the lines' ends labelled, every number in the table under it. Fewer
+// than two days with a window started while the model has points: the actual line by the model's steps stands in.
 function niceStep(raw) { const p = Math.pow(10, Math.floor(Math.log10(raw))), n = raw / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }
 function tickText(v) { const a = Math.abs(v); return (v < 0 ? "-$" : "$") + (a >= 10000 ? (a / 1000).toFixed(a % 1000 ? 1 : 0) + "K" : a.toFixed(a < 10 && a % 1 ? 1 : 0)); }
-function renderChart() {
-  const days = (state.journal && state.journal.by_day) || [], box = $("jChart");
-  // up to the newest day with a window that has started, as the line over 每日汇总: with windows quoted a day ahead the
-  // newest is tomorrow's, all zeros, and the curve ran on flat to it (12-17 audit)
+const usd = (v) => (v >= 0 ? "+$" : "-$") + Math.abs(v).toFixed(2);
+// the days the curve runs over, the oldest first: up to the newest day with a window that has started, as the line
+// over 每日汇总 (with windows quoted a day ahead the newest is tomorrow's, all zeros, and the curve ran on flat to it:
+// 12-17 audit)
+function chartDays(d) {
+  const days = (d && d.by_day) || [];
   const newest = days.findIndex((x) => x.quoted);
-  const pts = (newest < 0 ? [] : days.slice(newest)).reverse();
-  $("jChartBox").hidden = pts.length < 2;
-  if (pts.length < 2) return;
+  return (newest < 0 ? [] : days.slice(newest)).reverse();
+}
+const modelHas = (M) => !!(M && M.total && M.total.windows && (M.points || []).length);
+function renderChart() {
+  const d = state.journal || {}, M = d.model, pts = chartDays(d), model = modelHas(M);
+  $("jChartBox").hidden = pts.length < 2 && !model;
+  if (pts.length < 2 && !model) return;
+  const on = model && !!state.jModelOn, mode = $("jChartMode"), legend = $("jModelLegend");
+  mode.hidden = !model; mode.classList.toggle("on", on); mode.setAttribute("aria-pressed", String(on));
+  legend.hidden = !on; legend.replaceChildren();
+  if (on) for (const [cls, text] of [["key", "实际盈亏"], ["key m", "模型 EV（每边按 50% 胜率）"], ["key band", "运气范围（模型 ±2σ）"]]) {
+    const item = document.createElement("span"), k = document.createElement("i"); k.className = cls;
+    item.appendChild(k); item.appendChild(document.createTextNode(text)); legend.appendChild(item);
+  }
+  if (on || pts.length < 2) drawModel($("jChart"), M, on); else drawDays($("jChart"), pts);
+}
+$("jChartMode").onclick = () => { state.jModelOn = !state.jModelOn; store.set("jModelOn", state.jModelOn ? "1" : ""); renderChart(); };
+// The crosshair, on a point: the one under the pointer, the keyboard's ← → once the chart has the focus. A phone has no
+// hover: a tap puts it there (and a sideways drag moves it: the charts let the page take only up-and-down swipes); it
+// stays when the finger lifts, till a tap anywhere else, and goes when the finger scrolls the page instead.
+let chartAway = null;   // [the chart, its hide] a finger left the crosshair on
+document.addEventListener("pointerdown", (ev) => { if (chartAway && !chartAway[0].contains(ev.target)) { chartAway[1](); chartAway = null; } }, true);
+function crosshair(box, svg, hit, n, W, L, R, show, hide) {
+  let at = -1;
+  const put = (i) => { at = Math.max(0, Math.min(n - 1, i)); show(at); };
+  const pick = (ev) => { const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) / r.width * W; put(Math.round((px - L) / ((W - L - R) / (n - 1)))); };
+  hit.addEventListener("pointermove", pick);
+  hit.addEventListener("pointerdown", (ev) => { pick(ev); if (ev.pointerType === "touch") chartAway = [box, hide]; });
+  hit.addEventListener("pointerleave", (ev) => { if (ev.pointerType !== "touch") hide(); });   // a finger leaves when it lifts
+  hit.addEventListener("pointercancel", hide);
+  box.onfocus = () => put(at < 0 ? n - 1 : at);
+  box.onblur = hide;
+  box.onkeydown = (ev) => { if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") { ev.preventDefault(); put((at < 0 ? n - 1 : at) + (ev.key === "ArrowLeft" ? -1 : 1)); } };
+}
+// by the windows' day: one series, one axis; the crosshair snaps to a day
+function drawDays(box, pts) {
   let cum = 0;
   const data = pts.map((d) => ({day: d.day, pnl: d.pnl, volume: d.volume, cum: (cum += d.pnl)}));
   const endText = (cum >= 0 ? "+$" : "-$") + Math.abs(cum).toFixed(2);
@@ -2894,10 +3011,10 @@ function renderChart() {
   const mark = el("circle", {cx: 0, cy: 0, r: 4, class: "pdot", visibility: "hidden"});
   const hit = el("rect", {x: L, y: T, width: W - L - R, height: H - T - B, fill: "transparent"});
   box.replaceChildren(svg);
+  box.setAttribute("aria-label", "累计盈亏图（按开场日），左右方向键看每一天");
   const tip = document.createElement("div"); tip.className = "ctip"; tip.hidden = true; box.appendChild(tip);
-  let at = -1;
-  const show = (i) => {
-    at = Math.max(0, Math.min(data.length - 1, i)); const p = data[at];
+  const show = (at) => {
+    const p = data[at];
     cross.setAttribute("x1", x(at)); cross.setAttribute("x2", x(at)); cross.setAttribute("visibility", "visible");
     mark.setAttribute("cx", x(at)); mark.setAttribute("cy", y(p.cum)); mark.setAttribute("visibility", "visible");
     tip.replaceChildren();
@@ -2909,43 +3026,15 @@ function renderChart() {
     tip.style.left = left + "px";
   };
   const hide = () => { cross.setAttribute("visibility", "hidden"); mark.setAttribute("visibility", "hidden"); tip.hidden = true; };
-  hit.addEventListener("pointermove", (ev) => {
-    const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) / r.width * W;
-    show(Math.round((px - L) / ((W - L - R) / (data.length - 1))));
-  });
-  hit.addEventListener("pointerleave", hide);
-  box.onfocus = () => show(at < 0 ? data.length - 1 : at);
-  box.onblur = hide;
-  box.onkeydown = (ev) => { if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") { ev.preventDefault(); show((at < 0 ? data.length - 1 : at) + (ev.key === "ArrowLeft" ? -1 : 1)); } };
+  crosshair(box, svg, hit, data.length, W, L, R, show, hide);
 }
-// the plan against what happened: two lines on one axis (dollars), the range luck explains around the plan as a wash.
-// Identity is never the colour alone: a legend, the lines' ends labelled, every number in the tables under it.
-const usd = (v) => (v >= 0 ? "+$" : "-$") + Math.abs(v).toFixed(2);
-function renderModel() {
-  const M = state.journal && state.journal.model, box = $("jModel");
-  const has = !!(M && M.total && M.total.windows);
-  $("jModelBox").hidden = !has;
-  if (!has) return;
-  const T = M.total, sigma = (z) => z == null ? "—" : `<span class="${z <= -2 ? "bad" : z >= 2 ? "good" : ""}">${z >= 0 ? "+" : "-"}${Math.abs(z).toFixed(1)}σ</span>`;
-  $("jModelVerdict").innerHTML = "<b>结论：" + esc(M.verdict) + "</b>";
-  table("jModelCoin", ["币种", "实际盈亏", "模型 EV", "实际 − 模型", "z 值", "成交场次", "份数", "成本"], M.by_coin.concat(M.by_coin.length > 1 ? [T] : []).map((r) =>
-    `<tr${r === T ? ' class="cur" data-keep="end"' : ""}><td>${esc(r.name)}</td><td>${signed(r.pnl)}</td><td>${signed(r.ev)}</td><td>${signed(r.diff)}</td><td>${sigma(r.z)}</td><td>${r.windows}</td><td>${shares(r.shares)}</td><td>${money(r.cost)}</td></tr>`));
-  $("jModelNote").textContent = "模型：开场前这一场的价格基准还没定，每一边按 50% 胜率，47¢ 买到的一份预期值 50¢，所以模型 EV = 0.5 ×（涨的份数 + 跌的份数）− 成本。" +
-    "阴影是运气能解释的范围（模型 ±2σ；一场只买到一边时要么全赢要么全输，同一场各个加密币的结果又往往同方向，都算进去了；商品、指数、美股按各自独立算）。" +
-    "实际曲线在阴影里：和五五开分不出差别；掉到阴影下面（z 值低于 −2）：买到的那一边赢得比五五开少，是被知道方向的人吃了单。" +
-    (M.waiting ? `另有 ${M.waiting} 场有成交还没结算，没算在内。` : "");
-  const step = M.step === 300 ? "每场一个点" : M.step === 3600 ? "每小时一个点" : "每天一个点";
-  table("jModelPoints", ["开场时间（" + step + "）", "累计实际", "累计模型 EV", "运气范围（模型 ±2σ）"], M.points.map((p) =>
-    `<tr><td>${esc(p.label)}</td><td>${signed(p.pnl)}</td><td>${signed(p.ev)}</td><td>${money(p.ev - 2 * p.sd)} ～ ${money(p.ev + 2 * p.sd)}</td></tr>`));
-  const legend = $("jModelLegend"); legend.replaceChildren();
-  for (const [cls, text] of [["key", "实际盈亏"], ["key m", "模型 EV（每边按 50% 胜率）"], ["key band", "运气范围（模型 ±2σ）"]]) {
-    const item = document.createElement("span"), k = document.createElement("i"); k.className = cls;
-    item.appendChild(k); item.appendChild(document.createTextNode(text)); legend.appendChild(item);
-  }
+// by the windows' start, at the model's steps (a window, an hour or a day: by how long the filter spans); overlay: the
+// plan (its line, its band of luck) beside what happened, else what happened alone
+function drawModel(box, M, overlay) {
   const data = [{label: "开始", pnl: 0, ev: 0, sd: 0}].concat(M.points);
   const last = data[data.length - 1], endA = usd(last.pnl), endE = usd(last.ev);
-  const W = Math.max(280, box.clientWidth || 600), H = 220, L = 52, R = 16 + Math.max(endA.length, endE.length) * 7.5, Tp = 12, B = 26;
-  const ys = data.flatMap((p) => [p.pnl, p.ev - 2 * p.sd, p.ev + 2 * p.sd]).concat([0]);
+  const W = Math.max(280, box.clientWidth || 600), H = 220, L = 52, R = 16 + (overlay ? Math.max(endA.length, endE.length) : endA.length) * 7.5, Tp = 12, B = 26;
+  const ys = data.flatMap((p) => overlay ? [p.pnl, p.ev - 2 * p.sd, p.ev + 2 * p.sd] : [p.pnl]).concat([0]);
   let lo = Math.min(...ys), hi = Math.max(...ys);
   const tick = niceStep((hi - lo) / 4 || 1);
   lo = Math.floor(lo / tick) * tick; hi = Math.ceil(hi / tick) * tick; if (hi === lo) hi = lo + tick;
@@ -2960,26 +3049,29 @@ function renderModel() {
   const ticks = data.length > 3 ? [1, Math.floor(data.length / 2), data.length - 1] : [data.length - 1];
   for (const i of ticks) el("text", {x: x(i), y: H - 6, "text-anchor": i === data.length - 1 ? "end" : i === 1 ? "start" : "middle", class: "tick"}, data[i].label);
   const path = (f) => data.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(f(p)).toFixed(1)}`).join("");
-  el("path", {d: path((p) => p.ev + 2 * p.sd) + data.slice().reverse().map((p, i) => `L${x(data.length - 1 - i).toFixed(1)},${y(p.ev - 2 * p.sd).toFixed(1)}`).join("") + "Z", class: "mband"});
-  el("path", {d: path((p) => p.ev), class: "mline"});
+  if (overlay) {
+    el("path", {d: path((p) => p.ev + 2 * p.sd) + data.slice().reverse().map((p, i) => `L${x(data.length - 1 - i).toFixed(1)},${y(p.ev - 2 * p.sd).toFixed(1)}`).join("") + "Z", class: "mband"});
+    el("path", {d: path((p) => p.ev), class: "mline"});
+  }
   el("path", {d: path((p) => p.pnl), class: "pline"});
   const xe = x(data.length - 1), apart = Math.abs(y(last.pnl) - y(last.ev)) >= 14;   // ends too close: the legend and the table name the plan's
-  el("circle", {cx: xe, cy: y(last.ev), r: 4, class: "mdot"});
+  if (overlay) el("circle", {cx: xe, cy: y(last.ev), r: 4, class: "mdot"});
   el("circle", {cx: xe, cy: y(last.pnl), r: 4, class: "pdot"});
-  if (apart) el("text", {x: xe + 8, y: y(last.ev) + 4, class: "plabel"}, endE);
+  if (overlay && apart) el("text", {x: xe + 8, y: y(last.ev) + 4, class: "plabel"}, endE);
   el("text", {x: xe + 8, y: y(last.pnl) + 4, class: "plabel"}, endA);
   const cross = el("line", {x1: 0, x2: 0, y1: Tp, y2: H - B, class: "cross", visibility: "hidden"});
-  const markE = el("circle", {cx: 0, cy: 0, r: 4, class: "mdot", visibility: "hidden"});
+  const markE = overlay ? el("circle", {cx: 0, cy: 0, r: 4, class: "mdot", visibility: "hidden"}) : null;
   const markA = el("circle", {cx: 0, cy: 0, r: 4, class: "pdot", visibility: "hidden"});
   const hit = el("rect", {x: L, y: Tp, width: W - L - R, height: H - Tp - B, fill: "transparent"});
   box.replaceChildren(svg);
+  box.setAttribute("aria-label", overlay ? "累计盈亏和模型 EV 图，左右方向键看每个点" : "累计盈亏图（按开场时间），左右方向键看每个点");
   const tip = document.createElement("div"); tip.className = "ctip"; tip.hidden = true; box.appendChild(tip);
-  let at = -1;
-  const show = (i) => {
-    at = Math.max(0, Math.min(data.length - 1, i)); const p = data[at];
+  const unit = M.step === 300 ? "这一场" : M.step === 3600 ? "这一小时" : "这一天";
+  const show = (at) => {
+    const p = data[at];
     cross.setAttribute("x1", x(at)); cross.setAttribute("x2", x(at)); cross.setAttribute("visibility", "visible");
     markA.setAttribute("cx", x(at)); markA.setAttribute("cy", y(p.pnl)); markA.setAttribute("visibility", "visible");
-    markE.setAttribute("cx", x(at)); markE.setAttribute("cy", y(p.ev)); markE.setAttribute("visibility", "visible");
+    if (markE) { markE.setAttribute("cx", x(at)); markE.setAttribute("cy", y(p.ev)); markE.setAttribute("visibility", "visible"); }
     tip.replaceChildren();
     const row = (cls, value, name) => {
       const d = document.createElement("div"); d.className = "tr";
@@ -2987,23 +3079,39 @@ function renderModel() {
       const b = document.createElement("b"); b.textContent = value; d.appendChild(b);
       const n = document.createElement("span"); n.className = "tl"; n.textContent = name; d.appendChild(n); tip.appendChild(d);
     };
-    row("key", usd(p.pnl), "实际");
-    row("key m", usd(p.ev), "模型 EV");
-    row("", usd(p.pnl - p.ev), "实际 − 模型" + (p.sd > 0 ? `（${((p.pnl - p.ev) / p.sd).toFixed(1)}σ）` : ""));
     const foot = document.createElement("div"); foot.className = "tl";
-    foot.textContent = `到 ${p.label}；运气范围 ${money(p.ev - 2 * p.sd)} ～ ${money(p.ev + 2 * p.sd)}`; tip.appendChild(foot);
+    if (overlay) {
+      row("key", usd(p.pnl), "实际");
+      row("key m", usd(p.ev), "模型 EV");
+      row("", usd(p.pnl - p.ev), "实际 − 模型" + (p.sd > 0 ? `（${((p.pnl - p.ev) / p.sd).toFixed(1)}σ）` : ""));
+      foot.textContent = `到 ${p.label}；运气范围 ${money(p.ev - 2 * p.sd)} ～ ${money(p.ev + 2 * p.sd)}`;
+    } else {
+      row("", usd(p.pnl), "累计");
+      foot.textContent = at ? `到 ${p.label}；${unit} ${usd(p.pnl - data[at - 1].pnl)}` : "开始";
+    }
+    tip.appendChild(foot);
     tip.hidden = false;
     tip.style.left = Math.min(Math.max(0, x(at) / W * box.clientWidth - 100), Math.max(0, box.clientWidth - 230)) + "px";
   };
-  const hide = () => { for (const m of [cross, markA, markE]) m.setAttribute("visibility", "hidden"); tip.hidden = true; };
-  hit.addEventListener("pointermove", (ev) => {
-    const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) / r.width * W;
-    show(Math.round((px - L) / ((W - L - R) / (data.length - 1))));
-  });
-  hit.addEventListener("pointerleave", hide);
-  box.onfocus = () => show(at < 0 ? data.length - 1 : at);
-  box.onblur = hide;
-  box.onkeydown = (ev) => { if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") { ev.preventDefault(); show((at < 0 ? data.length - 1 : at) + (ev.key === "ArrowLeft" ? -1 : 1)); } };
+  const hide = () => { for (const m of [cross, markA, markE]) if (m) m.setAttribute("visibility", "hidden"); tip.hidden = true; };
+  crosshair(box, svg, hit, data.length, W, L, R, show, hide);
+}
+// the model's words under the chart: its verdict always (luck or not), its points and how to read it folded
+function renderModel() {
+  const d = state.journal || {}, M = d.model;
+  const has = !!(M && M.total && M.total.windows);
+  $("jModelVerdict").hidden = $("jModelMore").hidden = !has;
+  if (!has) return how("jModelNote", "");
+  $("jModelVerdict").innerHTML = "<b>运气还是策略：</b>" + esc(M.verdict);
+  const step = M.step === 300 ? "每场一个点" : M.step === 3600 ? "每小时一个点" : "每天一个点";
+  table("jModelPoints", ["开场时间（" + step + "）", "累计实际", "累计模型 EV", "运气范围（模型 ±2σ）"], M.points.map((p) =>
+    `<tr><td>${esc(p.label)}</td><td>${signed(p.pnl)}</td><td>${signed(p.ev)}</td><td>${money(p.ev - 2 * p.sd)} ～ ${money(p.ev + 2 * p.sd)}</td></tr>`));
+  how("jModelNote", (chartDays(d).length >= 2 ? `点「叠加模型 EV 和运气范围」，图换成按开场时间累计（${step}），叠上模型 EV 和运气范围；再点一次回到按开场日。`
+      : `只有一天的记录，图按开场时间累计（${step}）；点「叠加模型 EV 和运气范围」叠上模型 EV 和运气范围。`) + "各市场的模型 EV 和 z 值在下面「按市场」表里。" +
+    "模型：开场前这一场的价格基准还没定，每一边按 50% 胜率，47¢ 买到的一份预期值 50¢，所以模型 EV = 0.5 ×（涨的份数 + 跌的份数）− 成本。" +
+    "阴影是运气能解释的范围（模型 ±2σ；一场只买到一边时要么全赢要么全输，同一场各个加密币的结果又往往同方向，都算进去了；商品、指数、美股按各自独立算）。" +
+    "实际曲线在阴影里：和五五开分不出差别；掉到阴影下面（z 值低于 −2）：买到的那一边赢得比五五开少，是被知道方向的人吃了单。" +
+    (M.waiting ? `另有 ${M.waiting} 场有成交还没结算，没算在内。` : ""));
 }
 // 周末 vs 工作日: the windows in the time and coins chosen, whatever the 时段 chip, side by side; the weekend's stretches;
 // each weekend, a click away from being the time filter
@@ -3038,7 +3146,7 @@ function renderWeekend() {
 // The charts take their width from the page. One whose answer came while another tab was shown had none to take and
 // was drawn 600 wide (on a desktop in the middle of its box, the crosshair naming another day than the one under the
 // pointer; on a phone squeezed to half size), and stayed so until the data changed: drawn again when 复盘 is shown.
-function redrawCharts() { if (!state.journal) return; renderChart(); renderModel(); edges(); }
+function redrawCharts() { if (!state.journal) return; renderChart(); edges(); }
 let chartTimer = null;
 window.addEventListener("resize", () => { clearTimeout(chartTimer); chartTimer = setTimeout(() => { if (state.tab === "journal") redrawCharts(); }, 200); });
 
@@ -3049,11 +3157,34 @@ function renderMSort() {
   $("mSort").innerHTML = MSORT.map(([k, label]) => `<button type="button" class="chip ${k === now ? "on" : ""}" aria-pressed="${k === now}" data-ms="${k}">${label}</button>`).join("");
   for (const el of document.querySelectorAll("[data-ms]")) el.onclick = () => loadJournal({sort: el.dataset.ms});  // sorted on the server, over every market
 }
+// A market's name (in 按市场, 每一场的盈亏 and 各市场回放) looks at that market alone: the whole page, as its chip in 币种
+// would, from the top of the results. Its key from the review's list by the name every part gives a market
+// (markets.name_of; marketNames() adds 已不挂 to some: not those). Plain where the key is not known, or the page shows
+// that market alone already.
+function marketKeys() {
+  const keys = {};
+  for (const m of (state.journal && state.journal.markets) || []) keys[m.name] = m.key;
+  return keys;
+}
+function marketButton(name, keys) {
+  const key = keys[name];
+  if (!key || (state.jCoins.length === 1 && state.jCoins[0] === key)) return esc(name);
+  return `<button type="button" class="link" data-mkey="${esc(key)}" title="只看${esc(name)}">${esc(name)}</button>`;
+}
+document.addEventListener("click", (ev) => {
+  const b = ev.target.closest && ev.target.closest("#tab-journal button[data-mkey]");
+  if (!b) return;
+  loadJournal({coins: [b.dataset.mkey]});
+  const top = $("jBody"), far = Math.abs(top.getBoundingClientRect().top) > 2 * window.innerHeight;
+  top.scrollIntoView({behavior: calm() || far ? "auto" : "smooth", block: "start"});
+});
 function renderMarkets() {
   const d = state.journal; if (!d) return;
   renderMSort();
+  const keys = marketKeys();
+  // the market's name looks at it alone; the window's time opens it on Polymarket
   table("jMarket", ["市场（开场）", "盈亏", "结果", "成交额", "涨（份）", "跌（份）", "成交的档"], d.by_market.map((x) =>
-    `<tr><td>${marketLink(x.slug, x.coin + " " + x.when)}</td><td>${x.pnl == null ? "—" : signed(x.pnl)}</td><td>${x.result ? esc(x.result) : '<span class="muted">待结算</span>'}</td>` +
+    `<tr><td>${marketButton(x.coin, keys)} ${marketLink(x.slug, x.when)}</td><td>${x.pnl == null ? "—" : signed(x.pnl)}</td><td>${x.result ? esc(x.result) : '<span class="muted">待结算</span>'}</td>` +
     `<td>${money(x.volume)}</td><td>${x.up ? shares(x.up) : ""}</td><td>${x.down ? shares(x.down) : ""}</td><td>${esc(x.levels)}</td></tr>`), "这段时间没有成交的场次");
   const R = d.totals.range, idle = R.quoted + R.upcoming - R.filled;
   $("mNote").textContent = (d.market_count ? `${d.market_count} 场有成交` + (idle > 0 ? `，另有 ${idle} 场报价了但没成交（盈亏为 0，不列出）` : "") : "") +
@@ -3061,6 +3192,7 @@ function renderMarkets() {
 }
 // 按挂价: every market in the filter, or one of them alone (12-17: "这里可以各个市场单独看"). The chips switch this table
 // only, not the page's filter; 看场次 lists that market's windows then. Shown when the filter has two markets or more.
+const PRICE_CHIPS_WRAP = 8;   // more markets than this: one row
 function renderPrice() {
   const d = state.journal; if (!d) return;
   const per = d.by_price_market || {}, named = marketNames(), order = Object.keys(named);
@@ -3074,6 +3206,12 @@ function renderPrice() {
     state.pMkt = el.dataset.pm; priceSeq++; $("jPriceDetail").innerHTML = "";   // a price opened for the other choice closed
     renderPrice(); edges();
   };
+  // many markets: one row on a phone (CSS #pMkts.line); the one chosen brought into it when it is out of sight
+  const line = keys.length > PRICE_CHIPS_WRAP, lit = box.querySelector(".chip.on");
+  box.classList.toggle("line", line); box.classList.toggle("scroll", line);
+  if (line && lit && (lit.offsetLeft < box.scrollLeft || lit.offsetLeft + lit.offsetWidth > box.scrollLeft + box.clientWidth)) {
+    box.scrollLeft = Math.max(0, lit.offsetLeft - box.clientWidth / 2 + lit.offsetWidth / 2);
+  }
   const rows = (state.pMkt && keys.length > 1 ? per[state.pMkt] : d.by_price) || [];
   table("jPrice", ["挂价", "盈亏", "赢的比例 / 保本", "成交率", "报价次数", "双边", "成交份数", "第几档"], rows.map((x) =>
     `<tr><td>${x.filled ? `<button type="button" class="link" data-price="${x.price}">${x.price}¢ 看场次</button>` : x.price + "¢"}</td><td>${signed(x.pnl)}</td>` +
@@ -3169,9 +3307,13 @@ function renderReplay(C) {
   const part = replayPart(d), why = replayWhy(d);
   const rec = part || C.split ? null : C.recommend;   // markets that want different times are changed one by one
   const whose = target ? `${d.apply_name} 的` : "";
-  $("cAdvice").innerHTML = "<b>结论：" + esc(C.advice || "—") + "</b>" +
+  // markets that want different times: the whole's answer here, each market's in 按市场 (撤单建议) and its numbers under
+  // 各市场回放的数字 (12-17 review: 59 markets' sentences ran three phone screens; Telegram and the files keep them)
+  const tail = C.split && C.market_advice ? "。各市场分开看不一样：" + C.market_advice : "";
+  const advice = tail && (C.advice || "").endsWith(tail) ? C.advice.slice(0, -tail.length) + "。" : C.advice;
+  $("cAdvice").innerHTML = "<b>结论：" + esc(advice || "—") + "</b>" +
     (rec ? ` <button class="small" id="cApply">${esc(whose)}改成开场前 ${esc(secsLabel(rec))}撤单</button>` : "") +
-    (C.split ? '<br><span class="muted">各市场最好的撤单时间不一样（见下面「按市场分开回放」），不在这里一起改：在上面只选一个市场，再按它的按钮</span>' :
+    (C.split ? '<br><span class="muted">各市场最好的撤单时间不一样（见「按市场」表的撤单建议，数字在下面「各市场回放的数字」），不在这里一起改：点市场名只看一个市场，再按它的按钮</span>' :
       part && C.recommend ? `<br><span class="muted">${why[0]}，不在这里改撤单时间：${why[1]}再看</span>` : "") +
     ((C.losses || []).length ? `<br>亏在哪：${esc(C.losses.map((t) => `${t.bucket} ${t.pnl >= 0 ? "+" : ""}${t.pnl.toFixed(2)}（赢 ${(t.win_rate * 100).toFixed(0)}%，保本 ${(t.breakeven * 100).toFixed(0)}%）`).join("；"))}` : "") +
     (C.after_start || C.after_cancel ? `<br><span class="warn">⚠️ ${C.after_start} 笔开场后成交、${C.after_cancel} 笔撤单确认后成交：撤单或到期没及时生效</span>` : "") +
@@ -3188,11 +3330,11 @@ function renderReplay(C) {
     (A ? [`<tr data-keep="start"><td><b>实际发生的</b><br><span class="muted small">当时的撤单</span></td><td>${signed(A.pnl)}</td><td>${base ? plus(A.pnl - base.pnl) : ""}</td><td>${A.filled}</td><td>${A.both}</td><td>${shares(A.shares)}</td><td>${A.windows}</td></tr>`] : [])
       .concat((C.groups || []).map((g) => `<tr${g.current ? ' class="cur"' : ""}><td>${span(g)}${g.best ? " ★" : ""}</td><td>${signed(g.pnl)}</td>` +
         `<td>${g.current ? '<span class="muted">基准</span>' : plus(g.delta)}</td><td>${g.filled}</td><td>${g.both}</td><td>${shares(g.shares)}</td><td>${C.windows}</td></tr>`)), "还没有结束的场次");
-  const M = C.by_market || [];
+  const M = C.by_market || [], keys = marketKeys();
   $("cByMarket").hidden = !M.length;
   // the advice next to the market's name: on a phone the columns past the first two are a swipe away
   table("cMarkets", ["市场", "建议", "现在的撤单（回放）", "实际（当时的撤单）", "最好的", "那样的盈亏", "比现在", "有成交（那样 / 实际）"], M.map((m) =>
-    `<tr><td>${esc(m.market)}</td><td class="${m.state === "change" ? "warn" : m.state === "losing" ? "bad" : m.state === "keep" ? "good" : "muted"}">${esc(m.verdict)}</td>` +
+    `<tr><td>${marketButton(m.market, keys)}</td><td class="${REPLAY_CLASS[m.state] || "muted"}">${esc(m.verdict)}</td>` +
     `<td>${m.current != null ? m.current + " 秒" + (m.current_pnl != null ? " " + signed(m.current_pnl) : '<span class="muted small">（算不出）</span>') : "—"}</td>` +
     `<td>${signed(m.actual)}</td><td>${m.best != null ? m.best + " 秒" : "—"}</td><td>${m.best_pnl != null ? signed(m.best_pnl) : "—"}</td>` +
     `<td>${plus(m.gain)}${m.current_pnl == null ? '<span class="muted small">（比实际）</span>' : ""}</td><td>${m.best_filled != null ? m.best_filled : "—"} / ${m.filled}</td></tr>`), "");
@@ -3201,6 +3343,48 @@ function renderReplay(C) {
     (C.current != null && C.base != null && C.current < C.base ? `现在设的 ${C.current} 秒比这些场次当时撤得晚，算不出来，所以和实际比。` : "") : "");
   table("cTimes", ["成交时距开场", "份数", "成本", "盈亏", "那一边赢的比例", "保本线"], (C.by_fill_time || []).map((x) =>
     `<tr><td>${esc(x.bucket)}</td><td>${shares(x.shares)}</td><td>${money(x.cost)}</td><td>${signed(x.pnl)}</td><td class="${x.win_rate >= x.breakeven ? "good" : "bad"}">${(x.win_rate * 100).toFixed(0)}%</td><td>${(x.breakeven * 100).toFixed(0)}%</td></tr>`), "还没有成交");
+}
+// settled: the windows settled, won and lost
+const settledOf = (x) => x.wins + x.losses + x.evens;
+const settledText = (x) => settledOf(x) ? `${settledOf(x)}（赢 ${x.wins} 输 ${x.losses}${x.evens ? " 平 " + x.evens : ""}）` : "—";
+const sigma = (z) => z == null ? "—" : `<span class="${z <= -2 ? "bad" : z >= 2 ? "good" : ""}">${z >= 0 ? "+" : "-"}${Math.abs(z).toFixed(1)}σ</span>`;
+// the cancel-time replay's word on a market, coloured by its case (journal's Replay: thin, approx, losing, blocked,
+// change, keep; the whole's also none: no time beat what happened)
+const REPLAY_CLASS = {change: "warn", losing: "bad", keep: "good", none: "good"};
+const REPLAY_WORDS = {thin: "成交还少，先不看", approx: "成交时刻多是推算的，先不改", losing: "什么时候撤都不赚", blocked: "现在的设置改不了", keep: "不用改", none: "不用改"};
+function adviceCell(m) {   // a change with what it gains
+  if (!m || !m.verdict) return '<td class="muted">—</td>';
+  return `<td class="${REPLAY_CLASS[m.state] || "muted"}">${esc(m.verdict)}${m.state === "change" && m.gain != null ? "（" + usd(m.gain) + "）" : ""}</td>`;
+}
+// the whole replay's case in the words a market's own would say (one market reviewed: the whole is its own)
+function replayWord(C) {
+  if (!C || !C.windows) return null;
+  return {state: C.state, gain: C.gain, verdict: C.state === "change" && C.recommend != null ? `改成开场前 ${secsLabel(C.recommend)}` : REPLAY_WORDS[C.state] || ""};
+}
+// 按市场 (结果): each market's settled result, its model EV and z, and what the cancel-time replay says for it, one row a
+// market (12-17 review: 按币种, the model's table and the replay's rows were the same markets three times, screens
+// apart). The parts joined by the market's name (each gives it as markets.name_of does); a part without it: —.
+function renderByMarket() {
+  const d = state.journal, M = d.model || {}, C = d.cancel || {}, keys = marketKeys();
+  const coin = {}, model = {}, replay = {};
+  for (const x of d.by_coin) coin[x.coin] = x;
+  for (const r of M.by_coin || []) model[r.name] = r;
+  for (const m of C.by_market || []) replay[m.market] = m;
+  const names = d.by_coin.map((x) => x.coin);
+  for (const n of Object.keys(model).concat(Object.keys(replay))) if (!names.includes(n)) names.push(n);
+  const whole = replayWord(C), one = names.length === 1;
+  const cells = (x, m) => `<td>${x ? signed(x.pnl) : "—"}</td><td>${x ? settledText(x) : "—"}</td><td>${x ? x.filled : "—"}</td><td>${x ? pct(x.fill_rate) : "—"}</td>` +
+    `<td>${x && x.avg_pnl != null ? signed(x.avg_pnl) : "—"}</td><td>${x ? pct(x.roi) : "—"}</td><td>${m && m.windows ? signed(m.ev) : "—"}</td><td>${m && m.windows ? sigma(m.z) : "—"}</td>`;
+  const rows = names.map((n) => `<tr><td>${marketButton(n, keys)}</td>${cells(coin[n], model[n])}${adviceCell(replay[n] || (one ? whole : null))}</tr>`);
+  // the total: the windows in the filter, the model's total, the whole replay's word (not one for every market when
+  // the markets want different times)
+  if (names.length > 1) rows.push(`<tr class="cur" data-keep="end"><td>合计</td>${cells(d.totals.range, M.total)}${C.split ? '<td class="muted">各市场不一样</td>' : adviceCell(whole)}</tr>`);
+  table("jCoin", ["市场", "已结算盈亏", "已结算（赢/输）", "成交场次", "成交率", "单场均", "收益率", "模型 EV", "z 值", "撤单建议"], rows);
+  $("jCoinHint").hidden = !rows.some((r) => r.includes("data-mkey"));
+  how("jCoinNote", "已结算盈亏、赢输、单场均、收益率只算已经结算的场次，成交率只算已经开场的场次。模型 EV：每一边按 50% 胜率算的预期盈亏；" +
+    "z 值 =（实际 − 模型）÷ 运气的标准差，低于 −2 说明这个市场买到的一边赢得明显比五五开少（被知道方向的人吃单）。" +
+    "撤单建议：撤单时间回放对这个市场的结论" + ((C.by_market || []).length ? "（每个市场按它自己的场次各算一遍，数字在「调参」的「各市场回放的数字」）" : "") + "。" +
+    "点市场名只看那个市场（整页一起筛选，在「币种」点「全部」回来）。成交额、成交份数、待结算、报价场次、双边、双边率在「每日汇总」和导出的文件里。");
 }
 // the four cards over the filter (today, yesterday, 7 days, all): every record, whatever is chosen under them (the line
 // under them says so); a click on one makes its time the filter. One row on a desktop; on a phone two by two, the P&L
@@ -3227,7 +3411,10 @@ function renderJournal() {
   const info = d.span || {range: "all", label: "全部"};
   renderFilters(info);
   renderTrio(T);
-  const scope = info.label + (d.coins && d.coins.length ? " · " + d.coins.join("、") : "") +
+  // the markets chosen: three by name at most, else the first three and how many (a quick chip chooses twenty and
+  // more: said as an export's name says them, export.markets_tag)
+  const names = d.coins || [], picked = names.length > 3 ? names.slice(0, 3).join("、") + ` 等 ${names.length} 个市场` : names.join("、");
+  const scope = info.label + (names.length ? " · " + picked : "") +
     (d.day_type === "weekend" ? " · 仅周末" : d.day_type === "weekday" ? " · 仅工作日" : "");
   $("jRange").innerHTML = card(`已结算盈亏（${scope}）`, signed(R.pnl), `收益率 ${pct(R.roi)}；单场均 ${R.avg_pnl == null ? "—" : signed(R.avg_pnl)}`) +
     card("已结算成本", money(R.cost), `回款 ${money(R.payout)}`) +
@@ -3240,9 +3427,7 @@ function renderJournal() {
   renderReplay(d.cancel || {});
   renderPrice();
   renderChanges(d.changes, d.labels);
-  // settled: the windows settled, won and lost; waiting: filled and not settled yet, at what their fills cost
-  const settledOf = (x) => x.wins + x.losses + x.evens;
-  const settledText = (x) => settledOf(x) ? `${settledOf(x)}（赢 ${x.wins} 输 ${x.losses}${x.evens ? " 平 " + x.evens : ""}）` : "—";
+  // waiting: filled and not settled yet, at what their fills cost (settled: settledText)
   const waitingText = (x) => x.open ? `${x.open}（${money(x.open_cost)}）` : "—";
   const row = (label, x) => `<tr><td>${esc(label)}</td><td>${signed(x.pnl)}</td><td>${settledText(x)}</td><td>${money(x.volume)}</td><td>${shares(x.shares)}</td><td>${x.filled}</td><td>${waitingText(x)}</td>` +
     `<td>${x.quoted ?? ""}${x.upcoming ? `<span class="muted">+${x.upcoming}</span>` : ""}</td><td>${pct(x.fill_rate)}</td><td>${x.both}</td><td>${pct(x.both_rate)}</td><td>${x.avg_pnl == null ? "—" : signed(x.avg_pnl)}</td><td>${pct(x.roi)}</td></tr>`;
@@ -3256,7 +3441,7 @@ function renderJournal() {
   table("jDay", ["日期"].concat(head), days.map((x) => row(shortDay(x.day, x.weekday, x.cut), x)));
   how("jDayNote", "成交额 = 买到的份数 × 买价（还没结算的也算）；盈亏、收益率、单场均盈亏只算已经结算的场次；成交率只算已经开场的场次（报价场次后面的 +N 是还没开场的）。" +
     (d.by_day.length > days.length ? `页面列最近 ${days.length} 天，共 ${d.by_day.length} 天，全部在「导出」的每日汇总 CSV。` : ""));
-  table("jCoin", ["币种"].concat(head), d.by_coin.map((x) => row(x.coin, x)));
+  renderByMarket();
   table("jHour", ["开场"].concat(head), d.by_hour.map((x) => row(String(x.hour).padStart(2, "0") + ":00", x)));
   $("jHourNote").textContent = d.day_type === "weekend" ? "周末包括周一 00–08 点，所以每个周末 00–07 点有 3 天、08–23 点只有 2 天：比较哪个钟点好坏看「单场均」和「收益率」，别看总盈亏。" : "";
   $("jHourNote").hidden = !$("jHourNote").textContent;
@@ -3302,6 +3487,7 @@ async function loadJournal(next, force) {
   // of the review that is shown is quiet: nothing dims under the reader, and a miss is tried again without a word
   // (the top of the page says when the server is not answering).
   const want = jWant(next);
+  clearTimeout(state.jCoinTimer); state.jCoinWait = null;   // the markets tapped and waiting (tapCoins) go with this ask
   const query = jQuery(want);
   if (jLoading === query && !force) return;
   const seq = ++jSeq;   // the newest ask wins, even one for the same filter (a refresh after a change)

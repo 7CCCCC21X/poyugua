@@ -214,7 +214,7 @@ class PageTest(unittest.TestCase):
         self.assertIn('for (const id of ["runstate", "navState"])', self.script)            # the run state in both places
         self.assertIn("#tab-journal .scroll th:first-child, #tab-journal .scroll td:first-child { position:sticky; left:0;", self.page)
         self.assertIn(".scroll.more {", self.page)
-        self.assertIn("const CAPS = {jDay: 10, jMarket: 12, jDetail: 12, jWeekendEach: 6, jPriceRows: 12};", self.script)
+        self.assertIn("const CAPS = {jDay: 10, jCoin: 12, jMarket: 12, jDetail: 12, jWeekendEach: 6, jPriceRows: 12};", self.script)
 
 
 if __name__ == "__main__":

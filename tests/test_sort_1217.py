@@ -47,7 +47,7 @@ class SortPageTest(unittest.TestCase):
     def test_the_tables_sort_by_their_pnl_headers(self):
         for text in ("const list = !server && dir && col >= 0 && col < head.length ? sortRows(rows, col, dir) : rows;",
                      "head.map((h, i) => headCell(h, i, i === col ? dir : 0))",
-                     "(long && !open ? list.slice(0, cap) : list)",          # sorted first, then the first rows shown
+                     "(long && !open ? list.slice(0, cap).concat(list.slice(cap).filter(keptEnd)) : list)",   # sorted, the first rows (and a total)
                      "next = now > 0 ? -1 : now < 0 ? 0 : 1",                   # ▼, then ▲, then as they came
                      "if (again) again.focus();"):                              # the keyboard stays on the header
             self.assertIn(text, SCRIPT)
@@ -63,7 +63,7 @@ class SortPageTest(unittest.TestCase):
         self.assertEqual([m["pnl"] for m in journal.sort_markets(rows, "loss")], [-7.0, 3.0, 9.0, None])   # ▲
 
     def test_the_rows_kept_at_their_end_and_the_price_buttons(self):
-        self.assertIn('<tr${r === T ? \' class="cur" data-keep="end"\' : ""}>', SCRIPT)       # the model's total
+        self.assertIn('<tr class="cur" data-keep="end"><td>合计</td>', SCRIPT)                    # 按市场's total (the model's, 12-17)
         self.assertIn('(A ? [`<tr data-keep="start"><td><b>实际发生的</b>', SCRIPT)               # the replay's actual
         # 看场次 bound on the table: a sort writes the rows again, and buttons bound one by one lost their clicks
         self.assertIn('$("jPrice").onclick = (ev) => { const b = ev.target.closest && ev.target.closest("[data-price]")', SCRIPT)

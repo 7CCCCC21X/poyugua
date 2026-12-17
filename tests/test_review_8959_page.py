@@ -124,20 +124,25 @@ const made = [];
 function fakeEl(tag) {
   const e = {tag, attrs: {}, children: [], hidden: false, style: {}, textContent: "", clientWidth: 600,
     setAttribute(k, v) { this.attrs[k] = v; }, appendChild(c) { this.children.push(c); return c; },
-    replaceChildren(...c) { this.children = c; }, addEventListener() {}};
+    replaceChildren(...c) { this.children = c; }, addEventListener() {}, classList: {toggle() {}}};
   made.push(e); return e;
 }
-const document = {createElementNS: (ns, tag) => fakeEl(tag), createElement: (tag) => fakeEl(tag)};
-const els = {jChart: fakeEl("div"), jChartBox: fakeEl("section")};
+const document = {createElementNS: (ns, tag) => fakeEl(tag), createElement: (tag) => fakeEl(tag), createTextNode: (t) => ({t})};
+// the chip that lays the model over it, and its legend (12-17: one chart)
+const els = {jChart: fakeEl("div"), jChartBox: fakeEl("section"), jChartMode: fakeEl("button"), jModelLegend: fakeEl("div")};
 const $ = (id) => els[id];
-const state = {journal: null};
+const state = {journal: null, jModelOn: false};
 """
+# what draws the curve by day (12-17: renderChart picks it, or the model's, and the crosshair is shared); the one-line
+# helpers by their line (a function read to its closing brace ran on into the next ones, a const twice over)
+CHART_LINES = ("function niceStep(", "function tickText(", "const usd = ", "const modelHas = ")
+CHART_FUNCTIONS = ("chartDays", "renderChart", "crosshair", "drawDays", "drawModel")
 
 
 class ChartTest(unittest.TestCase):
     @unittest.skipUnless(NODE, "node not installed")
     def test_the_curve_stops_at_the_newest_day_with_a_window_started(self):
-        js = CHART_SHIM + "\n".join([js_function("niceStep"), js_function("tickText"), js_function("renderChart")]) + r"""
+        js = CHART_SHIM + "\n".join([js_line(x) for x in CHART_LINES] + [js_function(f) for f in CHART_FUNCTIONS]) + r"""
 const day = (d, quoted, pnl, upcoming) => ({day: d, quoted, upcoming: upcoming || 0, pnl, volume: Math.abs(pnl) * 10});
 function run(days) {
   made.length = 0; state.journal = {by_day: days}; els.jChartBox.hidden = false; renderChart();
@@ -168,7 +173,7 @@ function fakeSelect() {
     appendChild(o) { this.options.push(o); if (this.options.length === 1) this._v = o.value; return o; },
     get value() { return this._v; }, set value(v) { this._v = this.options.some((o) => o.value === v) ? v : ""; }};
 }
-const els = {jRanges: fake(), jCustom: fake(), jUpdateRow: fake(), jUpdates: fakeSelect(), jDays: fake(), jCoins: fake(), jFrom: fake(), jTo: fake()};
+const els = {jRanges: fake(), jCustom: fake(), jUpdateRow: fake(), jUpdates: fakeSelect(), jDays: fake(), jCoins: fake(), jCoinsAll: fake(), jFrom: fake(), jTo: fake()};
 const $ = (id) => els[id];
 let chips = [];
 const document = {createElement: () => ({value: "", textContent: ""}), querySelectorAll: (sel) => sel === "[data-jr]" ? chips : []};
@@ -189,7 +194,9 @@ class FilterTest(unittest.TestCase):
     def setUp(self):
         self.js = FILTER_SHIM + "\n".join([BASICS, js_line("const RANGES = "), js_line("const DAYS = "), js_function("jFilter"),
                                             js_function("marketNames"), js_function("showCustom"), js_function("pickerTime"),
-                                            js_function("renderFilters")]) + "\nconst INFO = " + json.dumps(INFO, ensure_ascii=False) + ";\n"
+                                            js_function("renderFilters"), js_line("const GROUPS = "), js_line("const LENGTHS = "),
+                                            js_line("const EXTRA_SHOWN = "), js_function("marketMeta"), js_function("renderCoins")]) + \
+            "\nconst INFO = " + json.dumps(INFO, ensure_ascii=False) + ";\n"   # the market chips (12-17: renderCoins)
 
     @unittest.skipUnless(NODE, "node not installed")
     def test_the_update_chosen_and_a_start_none_of_them(self):

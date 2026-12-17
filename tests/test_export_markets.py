@@ -60,8 +60,11 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
     async def test_the_filters_offer_a_market_no_longer_quoted(self):
         e = engine()
         c = Console(e, {"PREOPEN_MARKETS": "btc,sol"}, Path(tempfile.mkdtemp()) / "c.json", {})
-        self.assertEqual(c.known_markets(), [{"key": "btc", "name": "BTC", "on": True}, {"key": "sol", "name": "SOL", "on": True},
-                                             {"key": "eth", "name": "ETH", "on": False}, {"key": "btc:15m", "name": "BTC 15分钟", "on": False}])
+        # with its group and length: the review's quick chips (12-17)
+        self.assertEqual(c.known_markets(), [{"key": "btc", "name": "BTC", "on": True, "group": "加密", "kind": "5m"},
+                                             {"key": "sol", "name": "SOL", "on": True, "group": "加密", "kind": "5m"},
+                                             {"key": "eth", "name": "ETH", "on": False, "group": "加密", "kind": "5m"},
+                                             {"key": "btc:15m", "name": "BTC 15分钟", "on": False, "group": "加密", "kind": "15m"}])
         review = await c.review({"range": "all", "coins": "eth"})
         self.assertEqual([m["key"] for m in review["markets"]], ["btc", "sol", "eth", "btc:15m"])
         self.assertEqual(review["totals"]["range"]["filled"], 3)                          # ETH's alone

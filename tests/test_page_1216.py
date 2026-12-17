@@ -92,7 +92,7 @@ class ReviewPageTest(PageCase):
     def test_the_charts_are_drawn_again_when_the_tab_is_shown(self):
         """Drawn while another tab was shown they took the 600 of no width at all, and kept it until the data changed."""
         self.has('if (tab === "journal") redrawCharts();')
-        self.has("function redrawCharts() { if (!state.journal) return; renderChart(); renderModel(); edges(); }")
+        self.has("function redrawCharts() { if (!state.journal) return; renderChart(); edges(); }")   # 12-17: one chart, the model in it
 
     def test_the_bold_day_is_one_that_has_started(self):
         self.has("const latest = d.by_day.find((x) => x.quoted) || d.by_day[0];")   # was: tomorrow's row of zeros
