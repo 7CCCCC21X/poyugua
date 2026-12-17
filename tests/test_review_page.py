@@ -4,7 +4,6 @@ sign, no way to get a file inside Telegram. What the server does for the page's 
 (结论), the replay saying plainly when "the best cancel time" is not to trade, the settings' Chinese names for the
 changes table, and the Excel file sent into the Telegram chat."""
 import asyncio
-import inspect
 import json
 import re
 import tempfile
@@ -25,79 +24,8 @@ WEB_KEY = "correct-horse-battery"
 JSON = {"authorization": "Bearer " + WEB_KEY, "content-type": "application/json"}
 
 
-def lines(j):
-    return {x["key"]: x for x in j["summary"]}
-
-
 def by_start(records):
     return sorted(records, key=lambda q: (q["start"], q["coin"], q["level"]))
-
-
-class SummaryTest(unittest.TestCase):
-    def test_nothing_traded_is_one_line(self):
-        self.assertEqual(journal.journal([], NOW, 60)["summary"], [{"key": "day", "tone": "", "head": "这段时间没有成交", "text": ""}])
-        quoted = journal.journal([rec("btc", T0 + 300 * i, 0, "up", {}) for i in range(5)], NOW, 60)["summary"]
-        self.assertEqual([(x["head"], x["text"]) for x in quoted], [("这段时间没有成交", "报价 5 场")])
-        waiting = journal.journal([rec("btc", T0 + 300 * i, 0, "up", {"up": [(100, 10)]}, phase="filled") for i in range(3)], NOW, 60)
-        self.assertEqual([(x["key"], x["tone"], x["head"]) for x in waiting["summary"]], [("day", "", "3 场有成交，都还没结算")])
-
-    def test_a_losing_ledger_names_what_loses_in_the_tables_order(self):
-        j = journal.journal(picked_off(), NOW, 60)
-        self.assertEqual([x["key"] for x in j["summary"]], ["day", "model", "cancel", "price", "take"])   # one market: no 币种 line
-        s = lines(j)
-        self.assertEqual((s["day"]["tone"], s["day"]["head"]), ("bad", "亏了 $512.40"))
-        self.assertEqual(s["day"]["text"], "收益率 -50.6%，76 场有成交，成交率 100.0%")
-        self.assertEqual((s["model"]["tone"], s["model"]["head"]), ("bad", "被知道方向的人吃单"))
-        self.assertIn("实际比模型少 $600.00（-3.9σ）", s["model"]["text"])
-        self.assertEqual((s["price"]["head"], s["price"]["text"]),
-                         ("47¢、44¢ 在亏", "47¢ 亏 $315.60（赢 25.7%，保本要 47%）；44¢ 亏 $196.80（赢 16.7%，保本要 44%）"))
-        self.assertEqual((s["take"]["tone"], s["take"]["head"]), ("bad", "大单在针对：被吃得多的亏得多"))
-        self.assertIn("30 份以内每份 +3.0¢，30 份以上每份 -29.1¢", s["take"]["text"])
-        self.assertEqual(j["summary"], journal.summary(j))                  # the review carries it: the same on any device
-        for x in j["summary"]:
-            self.assertEqual(set(x), {"key", "tone", "head", "text"})
-            self.assertIn(x["tone"], ("", "good", "bad", "warn"))
-
-    def test_too_few_settled_windows_are_not_called_luck_or_skill(self):
-        records = [rec(c, T0 + 300 * i, 0, "up", {"up": [(400, 10)]}, cancel_lead=10.0) for i in range(10) for c in ("btc", "eth")]
-        s = lines(journal.journal(by_start(records), T0 + 300 * 30, 60))
-        self.assertEqual((s["day"]["tone"], s["day"]["head"]), ("good", "赚了 $106.00"))
-        self.assertEqual((s["model"]["tone"], s["model"]["head"]), ("", "是运气还是被吃单，还看不出"))   # +3.5σ, on 20 windows
-        self.assertIn("只有 20 场已结算的成交", s["model"]["text"])
-
-    def test_markets_losing_are_named_and_a_thin_one_is_not(self):
-        records = []
-        for i in range(30):   # BTC wins two of three, ETH loses two of three; SOL lost all of its six
-            records.append(rec("btc", T0 + 300 * i, 0, "up" if i % 3 else "down", {"up": [(100, 10)]}))
-            records.append(rec("eth", T0 + 300 * i, 0, "down" if i % 3 else "up", {"up": [(100, 10)]}))
-        records += [rec("sol", T0 + 300 * i, 0, "down", {"up": [(100, 10)]}) for i in range(6)]
-        s = lines(journal.journal(by_start(records), NOW, 60))
-        self.assertEqual((s["coin"]["tone"], s["coin"]["head"]), ("bad", "ETH 在亏"))              # SOL: 6 windows say little
-        self.assertEqual(s["coin"]["text"], "ETH -$41.00；其余 2 个市场合计 +$30.80")
-        self.assertEqual((s["model"]["tone"], s["model"]["head"]), ("", "输赢在运气范围内"))
-        self.assertNotIn("take", s)                                                             # nothing over 30 shares
-
-    def test_prices_losing_are_the_worst_three_with_enough_fills(self):
-        records, k = [], 0
-        for price, n, wins in (("0.48", 20, 4), ("0.45", 20, 6), ("0.40", 20, 5), ("0.35", 20, 2), ("0.30", 19, 0)):
-            for i in range(n):
-                records.append(rec("btc", T0 + 300 * k, 0, "up" if i < wins else "down", {"up": [(100, 10)]}, price=price))
-                k += 1
-        s = lines(journal.journal(records, T0 + 300 * (k + 2), 60))
-        self.assertEqual(s["price"]["head"], "48¢、35¢、45¢ 在亏")      # 30¢ lost the most, on 19 fills: not called
-        self.assertTrue(s["price"]["text"].startswith("48¢ 亏 $56.00（赢 20%，保本要 48%）；35¢ 亏 $50.00（赢 10%，保本要 35%）"))
-        self.assertEqual(journal.SUMMARY_NAMED, 3)
-
-    def test_the_weekend_is_said_over_all_days_on_enough_windows(self):
-        weekend = T0 + 14 * 3600                                            # T0 is Friday 10:30 in Beijing
-        records = [rec("btc", T0 + 300 * i, 0, "up" if i % 2 else "down", {"up": [(100, 10)]}) for i in range(40)]
-        records += [rec("btc", weekend + 300 * i, 0, "up" if i % 8 == 0 else "down", {"up": [(100, 10)]}) for i in range(40)]
-        now = weekend + 86400
-        s = lines(journal.journal(records, now, 60))
-        self.assertEqual((s["weekend"]["tone"], s["weekend"]["head"]), ("bad", "周末被知道方向的人吃单"))
-        self.assertEqual(s["weekend"]["text"], "周末 40 场实际 -$138.00，比模型少 $150.00（-4.7σ）：可以考虑周末不挂")
-        self.assertNotIn("weekend", lines(journal.journal(records, now, 60, day_type="weekend")))   # that is the whole review then
-        self.assertNotIn("weekend", lines(journal.journal(records[:60], now, 60)))                 # 20 weekend windows: too few
 
 
 class CancelLineTest(unittest.TestCase):
@@ -107,47 +35,38 @@ class CancelLineTest(unittest.TestCase):
         tie = [rec(c, T0 + 300 * i, 0, "up", {"up": [(400, 10)]}, cancel_lead=10.0) for i in range(10) for c in ("btc", "eth")]
         j = journal.journal(by_start(tie), self.NOW, 60)
         self.assertEqual((j["cancel"]["state"], j["cancel"]["gain"], j["cancel"]["recommend"]), ("keep", 0.0, None))
-        self.assertEqual((lines(j)["cancel"]["tone"], lines(j)["cancel"]["head"]), ("good", "撤单时间不用改"))
-        self.assertEqual(lines(j)["cancel"]["text"], "现在的开场前 60 秒已经是这些记录里最好的")
+        self.assertTrue(j["cancel"]["advice"].startswith("现在的撤单时间（开场前 60 秒）已经是这些记录里最好的"))
         late = [rec(c, T0 + 300 * i, 0, "down", {"up": [(20, 10)]}, cancel_lead=10.0) for i in range(10) for c in ("btc", "eth")]
         early = [rec(c, T0 + 300 * i, 1, "up", {"up": [(400, 10)]}, price="0.40", cancel_lead=10.0) for i in range(10) for c in ("btc", "eth")]
         j = journal.journal(by_start(late + early), self.NOW, 10)
         self.assertEqual((j["cancel"]["state"], j["cancel"]["gain"], j["cancel"]["recommend"]), ("change", 94.0, 30))
-        s = lines(j)["cancel"]
-        self.assertEqual((s["tone"], s["head"], s["text"]), ("warn", "撤单建议改成开场前 30 秒", "这 20 场会多 $94.00（可信度中）"))
+        self.assertTrue(j["cancel"]["advice"].startswith("改成开场前 30 秒撤单最好：这 20 场会是"))
 
     def test_a_change_says_the_fills_it_costs(self):
         """Half the windows filled 20 s ahead and lost, half 400 s ahead and won: cancelling 30 s ahead keeps ten of
-        the twenty. The line says so (the gain alone read as free money)."""
+        the twenty. The advice says so (the gain alone read as free money): the page's 结论 line did, gone 12-17."""
         records = [rec("btc", T0 + 300 * i, 0, "down", {"up": [(20, 10)]}, cancel_lead=10.0) for i in range(10)]
         records += [rec("eth", T0 + 300 * i, 0, "up", {"up": [(400, 10)]}, cancel_lead=10.0) for i in range(10)]
         j = journal.journal(by_start(records), self.NOW, 10)
         self.assertEqual((j["cancel"]["state"], j["cancel"]["recommend"]), ("change", 30))
-        self.assertEqual(lines(j)["cancel"]["text"], "这 20 场会多 $47.00，有成交的从 20 场变成 10 场（可信度中）")
+        self.assertEqual(j["cancel"]["advice"], "改成开场前 30 秒撤单最好：这 20 场会是 +53.00 美元，比现在的开场前 10 秒（+6.00）多 47.00，"
+                                             "有成交的从 20 场变成 10 场")
 
     def test_the_best_time_that_fills_nothing_is_not_offered_as_a_change(self):
         """Every fill lost: the replay's best was to cancel before any of them, said as 改成开场前 2 分撤单最好 with a
-        button to apply it, on the page and on Telegram (and now first in the page's 结论)."""
+        button to apply it, on the page and on Telegram."""
         lost = [rec(c, T0 + 300 * i, 0, "down", {"up": [(100, 10)]}, cancel_lead=10.0) for i in range(10) for c in ("btc", "eth")]
         j = journal.journal(by_start(lost), self.NOW, 60)
         c = j["cancel"]
         self.assertEqual((c["state"], c["recommend"], c["best"], c["gain"]), ("losing", None, 120, 94.0))
         self.assertTrue(c["advice"].startswith("这些记录里什么时候撤都不赚：最好的是开场前 2 分就撤，那样一场都不成交"))
         self.assertIn("少亏 94.00", c["advice"])
-        s = lines(j)["cancel"]
-        self.assertEqual((s["tone"], s["head"]), ("bad", "什么时候撤都不赚"))
-        self.assertIn("那样一场都不成交", s["text"])
         e, clock, pub, x = make_engine(settings(**ENV, PREOPEN_CANCEL_SECONDS="60"), clock=Clock(self.NOW))
         for q in by_start(lost):
             e.save(q)
         reply = main.review(e, [])
         self.assertNotIn("set_cancel", json.dumps(reply.markup))             # was: a button 改成开场前 2 分撤单
         self.assertIn("什么时候撤都不赚", reply.text)
-
-    def test_fills_after_the_start_come_first(self):
-        late = [rec("btc", T0 + 300 * i, 0, "down", {"up": [(-3, 10)]}, cancel_lead=10.0) for i in range(3)]
-        s = [x for x in journal.journal(late, self.NOW, 60)["summary"] if x["key"] == "cancel"]
-        self.assertEqual((s[0]["tone"], s[0]["head"], s[0]["text"]), ("bad", "撤单或到期没及时生效", "有 3 笔在开场后成交、3 笔在撤单确认后成交"))
 
 
 class TakesTest(unittest.TestCase):
@@ -233,7 +152,7 @@ class SendTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(d["telegram"], False)
         names = {k: label for k, label, _ in config.CONTROL_KEYS}
         self.assertEqual(d["labels"], {"PREOPEN_CANCEL_SECONDS": names["PREOPEN_CANCEL_SECONDS"]})   # the changed ones only
-        self.assertEqual([x["key"] for x in d["summary"]][0], "day")
+        self.assertNotIn("summary", d)                                    # 12-17: the 结论 lines went (no use to the operator)
         with_bot, _ = await self.console(lambda *a: True)
         self.assertIs((await with_bot.review({"range": "all"}))["telegram"], True)
 
@@ -252,20 +171,20 @@ class PageTest(unittest.TestCase):
     script = page[page.index("<script>"):]
     ids = set(re.findall(r'id="([A-Za-z][\w-]*)"', page))
 
-    def test_every_part_and_every_line_of_the_summary_has_its_place(self):
+    def test_every_part_has_its_place(self):
         parts = re.findall(r'\["([\w-]+)", "[^"]+"\]', re.search(r"const PARTS = (\[\[.*?\]\]);", self.script).group(1))
-        self.assertEqual(parts, ["s-sum", "g-result", "g-why", "g-when", "g-tune", "g-detail", "g-export"])
-        at = dict(re.findall(r'(\w+): "([\w-]+)"', re.search(r"const SUMMARY_AT = (\{.*?\});", self.script).group(1)))
-        self.assertLessEqual(set(parts) | set(at.values()), self.ids)        # each is an element of the page
-        said = set(re.findall(r'line\("(\w+)"', inspect.getsource(journal.summary)))
-        self.assertEqual(set(at), said)                                      # a line the server writes leads somewhere
-        self.assertEqual(said, {"day", "model", "cancel", "price", "coin", "take", "weekend"})
+        self.assertEqual(parts, ["g-result", "g-why", "g-when", "g-tune", "g-detail", "g-export"])
+        self.assertLessEqual(set(parts), self.ids)                           # each is an element of the page
+        # 12-17: the 结论 lines at the top went ("没参考价值"), and the server no longer writes them
+        for gone in ('id="s-sum"', 'id="jSummary"', "renderSummary", "SUMMARY_AT", '"结论"]'):
+            self.assertNotIn(gone, self.page)
+        self.assertFalse(hasattr(journal, "summary"))
 
     def test_the_elements_the_script_reads_are_in_the_page(self):
         used = set(re.findall(r'\$\("([A-Za-z][\w-]*)"\)', self.script))
         made = tuple(re.findall(r'id="([\w-]+)\$\{', self.page))             # ids written with a name in them (sec-…)
         self.assertEqual({x for x in used - self.ids if not x.startswith(made)}, set())
-        for x in ("jNav", "jNavChips", "jProg", "jWait", "jRetry", "jBody", "jSummary", "jScope", "jTrioNote", "xlsxSend", "xNote",
+        for x in ("jNav", "jNavChips", "jProg", "jWait", "jRetry", "jBody", "jTrioNote", "xlsxSend", "xNote",
                   "navState", "stick", "top"):
             self.assertIn(x, self.ids)
 

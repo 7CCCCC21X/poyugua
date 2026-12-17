@@ -484,26 +484,6 @@ class PageScriptTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- P3-10(a)-(c): the review's verdicts
-class SummaryGateTest(unittest.TestCase):
-    def test_a_market_and_a_price_are_called_losing_on_settled_windows_only(self):
-        """BTC at 40¢: two settled windows, both lost, and 20 filled ones not settled yet; ETH won 30 at 47¢. On 96203d7
-        the summary counted the filled windows waiting toward its 20, and named BTC and 40¢ losing on two windows."""
-        settled = [rec("btc", T0 + 300 * i, 0, "down", {"up": [(100, 10)]}, price="0.40") for i in range(2)]
-        waiting = [rec("btc", LATER + 300 * i, 0, None, {"up": [(5000, 10)]}, price="0.40", phase="active", cancel_lead=None)
-                   for i in range(1, 21)]
-        eth = [rec("eth", T0 + 300 * i, 0, "up", {"up": [(100, 10)]}) for i in range(30)]
-        heads = {x["key"]: x["head"] for x in journal.journal(in_order(settled + waiting + eth), LATER, 60)["summary"]}
-        self.assertNotIn("coin", heads)                                    # was: BTC 在亏
-        self.assertNotIn("price", heads)                                   # was: 40¢ 在亏
-
-    def test_kept_a_market_losing_on_enough_settled_windows_is_named(self):
-        """Kept: 25 settled windows lost at 40¢ on BTC are named, the market and the price."""
-        lost = [rec("btc", T0 + 300 * i, 0, "down", {"up": [(100, 10)]}, price="0.40") for i in range(25)]
-        eth = [rec("eth", T0 + 300 * i, 0, "up", {"up": [(100, 10)]}) for i in range(30)]
-        heads = {x["key"]: x["head"] for x in journal.journal(in_order(lost + eth), LATER, 60)["summary"]}
-        self.assertEqual((heads.get("coin"), heads.get("price")), ("BTC 在亏", "40¢ 在亏"))
-
-
 class TakesVerdictTest(unittest.TestCase):
     def test_five_big_windows_are_too_few_for_a_verdict(self):
         """40 windows of 10 shares, five of 40 (three lost): the five passed the 200 shares the verdict asked for, and
@@ -512,7 +492,6 @@ class TakesVerdictTest(unittest.TestCase):
         big = [rec("btc", T0 + 300 * (100 + i), 0, "down" if i < 3 else "up", {"up": [(100, 40)]}, shares=40) for i in range(5)]
         j = journal.journal(in_order(small + big), LATER, 60)
         self.assertEqual(journal.takes_read(j["by_take"])["tone"], "thin")   # was: bad
-        self.assertNotIn("take", {x["key"] for x in j["summary"]})
 
     def test_thirty_windows_at_each_end_before_a_verdict(self):
         """+2¢ a share on 40 small takes, -30¢ on the big ones: on 96203d7 29 big windows (past the 200 shares) were a

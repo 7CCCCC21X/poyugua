@@ -103,7 +103,7 @@ class ReviewPageTest(PageCase):
         self.has_not('? "；这是筛出来的一部分场次，改之前只选一个市场或回到「全部」再看" : ""')
         self.has_not("选了几个市场（或有市场单独设了撤单时间）")
         for text in ('"有市场单独设了撤单时间，全局的改不到它", "在「币种」只选一个市场"', '"选了几个市场", "在「币种」只选一个市场"',
-                     '"先把「时段」改回「全部」"', "`；${replayWhy(d)[0]}，改之前${replayWhy(d)[1]}再看`"):
+                     '"先把「时段」改回「全部」"', "const part = replayPart(d), why = replayWhy(d);"):   # (the 结论 line's note went 12-17)
             self.has(text)
 
     def test_the_custom_inputs_show_the_range_asked_for(self):

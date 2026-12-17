@@ -162,15 +162,6 @@ class WholeWindowTest(unittest.TestCase):
 
 
 class SentencesTest(unittest.TestCase):
-    def test_the_rest_of_the_markets_holds_the_losing_ones_not_named(self):
-        base = T0 - T0 % 3600
-        lost = {"btc": 20, "eth": 18, "btc:15m": 16, "eth:15m": 15, "btc:1h": 14, "eth:1h": 4}   # of 24 windows each
-        recs = [rec(m, base + 3600 * i, 0, "down" if i < n else "up", {"up": [(100, 10)]}) for m, n in lost.items() for i in range(24)]
-        line = next(x for x in journal.journal(recs, base + 3600 * 30, 60)["summary"] if x["key"] == "coin")
-        self.assertEqual(line["head"], "BTC、ETH、BTC 15分钟 等 在亏")
-        # ETH 15分钟 -22.80 and BTC 1小时 -12.80 lose too, ETH 1小时 won 87.20: the three not named, +51.60 together
-        self.assertEqual(line["text"], "BTC -$72.80；ETH -$52.80；BTC 15分钟 -$32.80；其余 3 个市场合计 +$51.60")
-
     def test_the_thin_end_of_the_takes_is_named(self):
         recs = [rec("btc", T0 + 300 * i, 0, "up" if i % 2 else "down", {"up": [(100, 50)]}, shares=50) for i in range(400)]
         recs += [rec("btc", T0 + 300 * (400 + i), 0, "up", {"up": [(100, 10)]}, shares=50) for i in range(5)]
@@ -218,8 +209,7 @@ class SentencesTest(unittest.TestCase):
             return {r[0]: r[1] for r in read(data)["总览"] if len(r) > 1}
         thin = "样本还少的价格（已结算不到 20 场，先别下结论）"
         got = overview(recs + [one])
-        self.assertNotIn("亏钱的价格", got)                                   # as the page's 结论, which names no price here
-        self.assertEqual([x for x in journal.journal(recs + [one], now, 60)["summary"] if x["key"] == "price"], [])
+        self.assertNotIn("亏钱的价格", got)                                   # one window: too few to call it losing
         self.assertEqual(got[thin], "45¢（1 场已结算，赢 0% < 保本 45%，盈亏 -4.50）")
         many = [rec("btc", T0 + 300 * (41 + i), 1, "up" if i < 5 else "down", {"up": [(100, 10)]}, price="0.45") for i in range(25)]
         got = overview(recs + many)                                           # 45¢: 5 of 25 won: 50 - 112.50 = -62.50

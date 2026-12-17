@@ -129,9 +129,6 @@ class ByMarketTest(unittest.TestCase):
         self.assertTrue(c["advice"].startswith("几个市场合起来：现在的撤单时间（开场前 10 秒）已经是这些记录里最好的"))
         self.assertIn("各市场分开看不一样：BTC 改成开场前 30 秒（40 场比现在的开场前 10 秒多 94.00，有成交的从 40 场变成 20 场）；"
                       "ETH 不用改（现在的开场前 10 秒已经最好：20 场 +106.00）", c["advice"])
-        line = {x["key"]: x for x in j["summary"]}["cancel"]
-        self.assertEqual((line["tone"], line["head"]), ("warn", "撤单时间按市场分开看"))
-        self.assertTrue(line["text"].startswith("BTC 改成开场前 30 秒"))
         text = journal.review_text([], self.NOW, 10, j=j)
         self.assertIn("按市场分开（各有各的撤单时间，和各自现在的比）", text)
         self.assertIn("BTC：实际 +12.00，现在的开场前 10 秒 +12.00，最好开场前 30 秒 +106.00：改成开场前 30 秒", text)

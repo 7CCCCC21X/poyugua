@@ -123,8 +123,8 @@ def overview(review: dict[str, Any], label: str, now: float, mode: str, quotes: 
     if c.get("losses"):
         rows.append(["亏在哪（成交时刻）", "；".join(f"{t['bucket']} {t['pnl']:+.2f}（买到的一边赢 {t['win_rate'] * 100:.0f}%，"
                                                   f"保本 {t['breakeven'] * 100:.0f}%）" for t in c["losses"])])
-    # the prices losing: called that on SUMMARY_MIN settled windows, as the page's 结论 calls them (one window lost at a
-    # price read 亏钱的价格 here while the page, rightly, said nothing); fewer, and they are listed as too few to tell
+    # the prices losing: called that on SUMMARY_MIN settled windows (one window lost at a price read 亏钱的价格 here, as
+    # if it told something); fewer, and they are listed as too few to tell
     losing = sorted((p for p in review["by_price"] if p["win_rate"] is not None and p["win_rate"] < p["breakeven"] and p["pnl"] < 0),
                     key=lambda p: p["pnl"])
 

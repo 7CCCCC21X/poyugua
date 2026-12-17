@@ -1324,12 +1324,7 @@ button.card { display:block; width:100%; text-align:left; font:inherit; color:va
 button.card.on { border-color:var(--accent); box-shadow:inset 0 0 0 1px var(--accent); }
 .card .narrow { display:none; } #jTotals .card .s { min-height:4.5em; }   /* the lines the figures will take: nothing under the cards moves when they come */
 .trio { grid-template-columns:repeat(4, minmax(0, 1fr)); }   /* today, yesterday, 7 days, all: one row */
-#jScope { font-weight:400; margin-left:8px; } #jTrioNote { margin:-6px 2px 10px; }
-.sline { display:flex; align-items:center; gap:10px; width:100%; text-align:left; font:inherit; color:var(--text); background:none; border:0; border-left:3px solid var(--line); border-radius:0; padding:5px 0 5px 10px; margin:0 0 6px; }
-.sline:last-child { margin-bottom:0; }
-.sline.good { border-left-color:var(--good); } .sline.bad { border-left-color:var(--bad); } .sline.warn { border-left-color:var(--warn); }
-.sline .st { flex:1; min-width:0; } .sline .st b { display:block; font-weight:600; } .sline .st span { display:block; font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
-.sline .go { flex:none; color:var(--muted); font-size:18px; line-height:1; }
+#jTrioNote { margin:-6px 2px 10px; }
 details.how { margin-top:6px; } details.how > summary { font-size:12px; margin:2px 0; } details.how > p { margin:4px 0 0; } details.how > .ops { margin:8px 0 0; }
 p.more { margin:6px 0 0; }
 #s-export .ops { margin-bottom:0; } #xScope { margin:0 0 8px; } #xNote { margin:8px 0 0; overflow-wrap:anywhere; }
@@ -1416,7 +1411,6 @@ p.more { margin:6px 0 0; }
       <div class="wait" id="jWait" role="status"><i class="spin" id="jSpin"></i><span id="jWaitText">正在计算复盘…记录多的时候要几秒</span><button class="small" id="jRetry" hidden>重试</button></div>
       <div id="jBody" hidden>
       <p class="warn" id="jUnverified" hidden></p>
-      <section class="sec" id="s-sum"><h2><span>结论<span class="muted small" id="jScope"></span></span></h2><div id="jSummary"></div></section>
       <div class="cards" id="jRange"></div>
 
       <div class="grp sec" id="g-result" role="heading" aria-level="2">结果</div>
@@ -2169,8 +2163,7 @@ const RANGES = [["all", "全部"], ["today", "今天"], ["yesterday", "昨天"],
 const DAYS = [["all", "全部", ""], ["weekend", "仅周末", "北京时间周六 0 点～周一 8 点开场的场次"], ["weekday", "仅工作日", ""]];
 const MSORT = [["time", "按时间"], ["loss", "亏最多"], ["gain", "赚最多"]];
 // the review's parts in reading order: the chips under the filter jump to them, and the one in sight is lit
-const PARTS = [["s-sum", "结论"], ["g-result", "结果"], ["g-why", "原因"], ["g-when", "时段"], ["g-tune", "调参"], ["g-detail", "明细"], ["g-export", "导出"]];
-const SUMMARY_AT = {day: "s-day", model: "jModelBox", cancel: "s-cancel", price: "s-price", coin: "s-coin", take: "s-take", weekend: "jWeekendBox"};
+const PARTS = [["g-result", "结果"], ["g-why", "原因"], ["g-when", "时段"], ["g-tune", "调参"], ["g-detail", "明细"], ["g-export", "导出"]];
 const shares = (v) => v == null ? "—" : String(Math.round(Number(v) * 100) / 100);
 const plus = (v) => v == null ? "—" : `<span class="${v >= 0 ? "good" : "bad"}">${v >= 0 ? "+" : "-"}${Math.abs(Number(v)).toFixed(2)}</span>`;
 state.jCoins = String(store.get("jCoins", "") || "").split(",").filter(Boolean);
@@ -2688,16 +2681,6 @@ function renderTrio(T) {
   }).join("");
   for (const el of document.querySelectorAll("[data-trio]")) el.onclick = () => { $("jCustom").dataset.open = ""; loadJournal({range: el.dataset.trio}); };
 }
-// 结论: the review in a few lines, each a way to the table it comes from (journal.summary, the same on any device)
-function renderSummary(d, scope) {
-  $("jScope").textContent = scope;
-  const items = d.summary || [];
-  $("jSummary").innerHTML = items.map((x, i) => {
-    const note = x.key === "cancel" && x.tone === "warn" && replayPart(d) && !(d.cancel || {}).split ? `；${replayWhy(d)[0]}，改之前${replayWhy(d)[1]}再看` : "";
-    return `<button type="button" class="sline ${esc(x.tone)}" data-sum="${i}"><span class="st"><b>${esc(x.head)}</b>${x.text || note ? `<span>${esc(x.text + note)}</span>` : ""}</span><span class="go" aria-hidden="true">›</span></button>`;
-  }).join("") || '<p class="muted">这段时间没有记录</p>';
-  for (const el of document.querySelectorAll("[data-sum]")) el.onclick = () => jump(SUMMARY_AT[items[Number(el.dataset.sum)].key] || "g-result");
-}
 function renderJournal() {
   const d = state.journal, T = d.totals, R = T.range;
   const U = d.unverified || {};   // fills that could not be verified: said above everything (audit 11-28)
@@ -2710,7 +2693,6 @@ function renderJournal() {
   renderTrio(T);
   const scope = info.label + (d.coins && d.coins.length ? " · " + d.coins.join("、") : "") +
     (d.day_type === "weekend" ? " · 仅周末" : d.day_type === "weekday" ? " · 仅工作日" : "");
-  renderSummary(d, scope);
   $("jRange").innerHTML = card(`已结算盈亏（${scope}）`, signed(R.pnl), `收益率 ${pct(R.roi)}；单场均 ${R.avg_pnl == null ? "—" : signed(R.avg_pnl)}`) +
     card("已结算成本", money(R.cost), `回款 ${money(R.payout)}`) +
     card("成交场次", String(R.filled), `报价 ${R.quoted} 场，成交率 ${pct(R.fill_rate)}` + (R.upcoming ? `；还没开场 ${R.upcoming} 场（不算成交率）` : "")) +
