@@ -101,6 +101,7 @@ GIVE_UP_S = 120           # an unknown placement the CLOB says it has no order f
 LOOKUP_EVERY_S = 5        # an unknown placement is looked for by its hash this often
 UNKNOWN_GRACE_S = 30      # a resting record with an order still unknown this long after it became so is withdrawn
 EXPIRED_MARGIN_S = 5      # past its stated expiration (and this) an order rests nowhere: its fills are final
+OWN_END_SLACK_S = 2       # an order seen gone this little before its own end (own_end) ended on its own: the clocks' slack
 TRADES_TTL_S = 10         # the account's trades of a market, read once for every order that needs them this often
 UNVERIFIED_AFTER_S = 1800 # past the expiration, the trades unreadable this long: recorded unverified (and said so)
 SEEN_KEPT = 12   # fills of an order kept with the time a snapshot first saw each (the rest added to the last)
@@ -668,6 +669,14 @@ class Engine:
     def expiration(self, start: int, key: str = "") -> int:
         """The stated GTD expiration: the order lives until 60 s before it, i.e. until expiry_s before the start."""
         return int(start - self.ms(key).expiry_s + GTD_THRESHOLD_S)
+
+    @staticmethod
+    def own_end(q: dict) -> float:
+        """When a record's orders end on their own: by the expiry they were signed with (the CLOB ends a GTD order
+        GTD_THRESHOLD_S before its stated expiration). Not the settings' expiry_s: since 12-17 a cancel-time change keeps
+        the resting orders with theirs, which can come before the new cancel time (audit 8d4d4fb: such an order gone
+        with no record on NEX read as cancelled elsewhere, three of them paused the bot and cancelled everything)."""
+        return float(q["expiration"]) - GTD_THRESHOLD_S
 
     # ------------------------------------------------------------------ gates
     def hold(self) -> str:
@@ -3110,7 +3119,7 @@ class Engine:
             o.update(id=h)
             self.by_id[h] = (q["key"], side)
             self.learn_id_is_hash(True)
-            self.note_fill(q, side, got, at=float(q["start"]) - self.ms(q["coin"]).expiry_s)  # at the latest: when it expired
+            self.note_fill(q, side, got, at=self.own_end(q))  # at the latest: when it expired (its own expiry)
             o.update(state="final", final_at=now, by_trades=True, note="状态不明，到期后按成交记录核实：有成交"
                      + (f"；{mk.fmt(failed)} 份成交链上暂时失败（FAILED），先按成交算" if failed > 0 else ""))
         elif self.id_is_hash:
@@ -3193,6 +3202,7 @@ class Engine:
                 return
             o.update(state="final", final_at=self.now(), by_trades=True, note=(o.get("note") or "") + (
                 f"；最终记录一直读不到（{unread}），到期后按成交记录" if unread else "；最终记录读不到，按成交记录"))
+            ended = float(o.get("gone") or self.now()) >= self.own_end(q) - OWN_END_SLACK_S   # at its own expiry
             if withdraw:
                 # off the book short of its size and no record to say why (cancelled, expired, gone with the market):
                 # the window is withdrawn as for a cancel the record shows. It stayed open, the other side resting on
@@ -3206,6 +3216,8 @@ class Engine:
                 reason = f"{mk.SIDES_CN[side]}方挂单离开盘口、交易所查不到记录（成交 {mk.fmt(got)} 份）"
                 if got > 0:
                     self.close(q, reason, free=True, save=False)
+                elif ended:   # its own expiry, before the cancel time (a cancel-time change kept it): nobody's cancel
+                    self.close(q, self.own_end_reason(q, side), free=True, save=False)
                 elif short := await self.balance_short(q, since=float(o.get("gone") or self.now())):
                     if q["phase"] == "active":   # not closed nor paused while the balance was read
                         await self.balance_removed(q, side, f"查不到记录；余额 {short}")
@@ -3232,8 +3244,10 @@ class Engine:
             elif state not in EXTERNAL_STATES:  # the exchange's own doing (the market resolved or vanished, the order
                 # timed out, expired, was rejected or invalidated): not the window's failure, nor anybody's cancel. Only a
                 # plain CANCELED is somebody's (audit 11-27: EXPIRED and REJECTED were counted, three of them paused)
-                self.close(q, f"{mk.SIDES_CN[side]}方挂单被交易所撤掉（{row.status}）", free=True, save=False)
-                if state == "EXPIRED":  # it expired before the cancel time: this clock is behind the CLOB's
+                ended = float(o.get("gone") or self.now()) >= self.own_end(q) - OWN_END_SLACK_S
+                self.close(q, self.own_end_reason(q, side) if state == "EXPIRED" and ended
+                           else f"{mk.SIDES_CN[side]}方挂单被交易所撤掉（{row.status}）", free=True, save=False)
+                if state == "EXPIRED" and not ended:  # before the cancel time and its own end: this clock is behind the CLOB's
                     self.clock_at = 0.0  # checked again at once (the settle loop)
                     self.problem(f"{mk.window_name(q['coin'], q['start'])} 的单在撤单时间之前就到期了：本机时钟可能比交易所慢，"
                                  "马上重新对时", key="early-expiry")
@@ -3293,6 +3307,10 @@ class Engine:
         self.problem("余额降到了一场的挂单合计以下，交易所撤掉了这些场次的挂单"
                      + ("（交易所查不到这些单的记录，按余额不够算）" if how else "") + "；余额回来后（结算、领取）自动重挂",
                      key="balance-cancel")
+
+    def own_end_reason(self, q: dict, side: str) -> str:
+        return (f"{mk.SIDES_CN[side]}方挂单到了下单时定的到期时间（开场前 {q['start'] - self.own_end(q):.0f} 秒），"
+                "比现在的撤单时间早（改撤单时间以前挂的单不重挂，按原来的到期时间失效）")
 
     def cancelled_elsewhere(self, q: dict, side: str, how: str, alone: str, charge: bool) -> None:
         """An order of an active window gone from the book before its cancel time, short of its size, by no doing of the
@@ -4806,9 +4824,9 @@ class Engine:
                                 "since": mk.span(now - float(o.get("sent") or now)), "note": o.get("note") or o.get("error") or ""})
             if q["phase"] != "closing":   # the market's settings looked up only for a record being withdrawn (12-15: for
                 continue                   # every open record, half of the report's time with thousands resting)
-            ms = self.ms(q["coin"])
-            if now > q["start"] - ms.cancel_s + min(60, CANCEL_LATE_WARN_S, max(0.5, (ms.cancel_s - ms.expiry_s) / 2)) \
-                    and now < q["start"] - ms.expiry_s and any(o["state"] in MAY_REST for o in q["orders"].values()):
+            due, end = q["start"] - self.ms(q["coin"]).cancel_s, self.own_end(q)   # till the orders' own expiry, not the
+            if now > due + min(60, CANCEL_LATE_WARN_S, max(0.5, (end - due) / 2)) \
+                    and now < end and any(o["state"] in MAY_REST for o in q["orders"].values()):   # settings' (audit 8d4d4fb)
                 out.append({"what": "撤单还没确认", "window": mk.window_name(q["coin"], q["start"]), "side": "",
                             "since": mk.span(now - float(q.get("closing_at") or now)), "note": q.get("reason") or ""})
         return out[:30]
@@ -4926,15 +4944,21 @@ class Engine:
     def cancel_timing(self, now: float | None = None) -> dict[str, Any]:
         """How punctual the cancels are: the last ones confirmed, how long after their cancel time (median, slowest);
         and the orders past their cancel time whose cancel is not confirmed yet (refused, or no answer: asked again
-        every 2 s), until they expire on their own (expiry_s before the start)."""
+        every 2 s), until they expire on their own (by the expiry they were signed with: own_end)."""
         now = self.now() if now is None else now
         lates = sorted(self.cancel_lates)
-        stuck = [now - float(q["cancel_due"]) for q in self.open_quotes()
-                 if q["phase"] == "closing" and q.get("reason") == "到点撤单" and q.get("cancel_due") is not None
-                 and now - float(q["cancel_due"]) >= min(CANCEL_LATE_WARN_S, max(0.5, (float(q["expiration"]) - GTD_THRESHOLD_S - float(q["cancel_due"])) / 2))
-                 and now < float(q["expiration"]) - GTD_THRESHOLD_S
-                 for o in q["orders"].values() if o["state"] == "open" or (o["state"] in UNSURE and o.get("hash"))]
-        expiries = {self.ms(k).expiry_s for k in self.s.coins} or {self.s.expiry_s}
+        stuck, leads = [], set()   # leads: when the stuck ones end on their own (kept ones: by their signed expiry)
+        for q in self.open_quotes():
+            if q["phase"] != "closing" or q.get("reason") != "到点撤单" or q.get("cancel_due") is None:
+                continue
+            due, end = float(q["cancel_due"]), self.own_end(q)
+            if now - due < min(CANCEL_LATE_WARN_S, max(0.5, (end - due) / 2)) or now >= end:
+                continue
+            for o in q["orders"].values():
+                if o["state"] == "open" or (o["state"] in UNSURE and o.get("hash")):
+                    stuck.append(now - due)
+                    leads.add(round(float(q["start"]) - end))
+        expiries = leads or {self.ms(k).expiry_s for k in self.s.coins} or {self.s.expiry_s}
         return {"n": len(lates), "median": round(lates[len(lates) // 2], 2) if lates else None,
                 "max": round(lates[-1], 2) if lates else None, "stuck": len(stuck), "stuck_max": round(max(stuck), 1) if stuck else None,
                 "backstop": f"开场前 {expiries.pop()} 秒" if len(expiries) == 1 else "各市场自己的到期时间"}

@@ -131,6 +131,8 @@ TRADING_VERSIONS: tuple[tuple[str, str], ...] = (
     ("2026-12-17 16:25", "改撤单时间（包括复盘的一键改）不再把挂着的单撤掉重挂，保住排队位置：照新时间撤，挂着的单按原来的到期时间兜底，"
                          "新挂的单用新的到期时间。刚开放、刚广播的市场第一档排在发送队列最前，下单的全忙时另开一个马上挂；"
                          "交易所还没确认的市场单独发一个请求，整批被拒时先重发已确认的"),
+    ("2026-12-18 00:57", "改撤单时间后留着的单按原来的到期时间离开盘口时，算到期，不再当成在别处被撤（之前 3 场就会暂停并撤掉全部挂单），"
+                         "也不再报本机时钟慢；撤单没确认的单在「待处理」里一直列到它自己的到期时间"),
 )
 GTD_MIN_AHEAD_S = 180    # the CLOB rejects a GTD expiration less than 3 minutes away
 GTD_THRESHOLD_S = 60     # ...and expires an order one minute before its stated expiration
