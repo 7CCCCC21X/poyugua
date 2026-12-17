@@ -10,6 +10,7 @@ PREOPEN_KEY_EXCLUSIVE=on every open order of the API key).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import logging
@@ -73,6 +74,17 @@ def loosened_text(old: config.Settings, new: config.Settings) -> str:
     loose = [f"「{labels[k]}」从 {value_label(k, before[k])} 改成 {value_label(k, after[k])}" for k in LIMIT_KEYS
              if D(before[k]) > 0 and (D(after[k]) == 0 or D(after[k]) > D(before[k]))]
     return f"把{'、'.join(loose)}？风控放宽，保存后立即生效。" if loose else ""
+
+
+def exclusive_text(old: config.Settings, new: config.Settings) -> str:
+    """PREOPEN_KEY_EXCLUSIVE turned on in live trading, as the question the page asks of it ("" when it is not): from
+    then on a 🛑 or a switch to paper cancels every open order of the API key, another strategy's on it too, and the
+    cancel time sweeps the markets (12-17 audit 8d4d4fb: saved at a tap, unasked). Short: Telegram's dialog cuts at 256."""
+    if not (old.live and new.live and new.key_exclusive and not old.key_exclusive):
+        return ""
+    label = next(lb for k, lb, _ in config.CONTROL_KEYS if k == "PREOPEN_KEY_EXCLUSIVE")
+    return (f"把「{label}」改成 on？之后紧急停止、切到模拟盘时会一次撤光这个 API Key 的全部挂单，到撤单时间还按市场整场扫撤："
+            "同一个 Key 下别的策略、手动挂的单也会被撤掉。")
 
 
 def kept_text(old_expiry: int, cancel: int) -> str:
@@ -210,9 +222,11 @@ class Console:
         words = str((query or {}).get("coins") or "").lower().replace("，", ",").split(",")
         return sorted({k for k in (mk.parse_market(w) for w in words if w.strip()) if k and (k in known or mk.coin_of(k) in config.COINS)})
 
-    async def cards(self, read: Callable[..., Any]) -> dict[str, dict[str, Any]]:
+    async def cards(self, read: Callable[..., Any], held: bool = False) -> dict[str, dict[str, Any]]:
         """The cards' raw totals: the days before today kept (CARDS_CACHE_S, a new day, a grown archive), today's added
-        afresh (today's windows are all in the working set: they are archived two days after)."""
+        afresh (today's windows are all in the working set: they are archived two days after). `held`: the caller has
+        its turn at Engine.heavy already (the review's, computed): worked out in it."""
+        turn = contextlib.nullcontext() if held else self.engine.heavy
         now = self.engine.now()
         today = journal.day_start(now)
         # the days before today change only by the working set's records of those days (a window of 23:55 settled after
@@ -227,12 +241,12 @@ class Console:
             with journal.quiet_gc():
                 return journal.card_totals(read(float("-inf"), today), now)
         if self._older is None or self._older[0] != key or time.monotonic() - self._older[1] > CARDS_CACHE_S:
-            async with self.engine.heavy:
+            async with turn:
                 self._older = (key, time.monotonic(), await asyncio.to_thread(older))
         # this call's days before today, held here: another call across midnight may put its own in their place while
         # today's are added up, and they hold this call's today (audit 96203d7: that day counted twice)
         before = self._older[2]
-        async with self.engine.heavy:
+        async with turn:
             fresh = await asyncio.to_thread(journal.card_totals, read(today, float("inf")), now)
         return journal.add_cards(before, fresh)
 
@@ -242,12 +256,13 @@ class Console:
         self._reviews.clear()
 
     async def computed(self, key: tuple, work: Callable[[Callable[..., Any]], Any], read: Any = None, keep: bool = True,
-                       age: float = REVIEW_CACHE_S) -> Any:
-        """`work(read)` in a thread on the engine's reader (made here, on the event loop: the working records copied),
-        the collector quiet meanwhile; its result kept `age` seconds for the same key (`keep`: a file is not kept,
-        megabytes each). The same asked while it is worked out waits for it (audit 96203d7: a page and a button asked
-        side by side worked out two). One begun before a settings write is not kept after it (forget). The trading
-        loops never wait for a review, nor does the process hold the archive in memory."""
+                       age: float = REVIEW_CACHE_S, first: Callable[[Callable[..., Any]], Any] | None = None) -> Any:
+        """`work(read)` in a thread on the engine's reader (made here, on the event loop, when its turn at Engine.heavy
+        comes: the working records copied then), the collector quiet meanwhile; its result kept `age` seconds for the
+        same key (`keep`: a file is not kept, megabytes each). The same asked while it is worked out waits for it (audit
+        96203d7: a page and a button asked side by side worked out two). One begun before a settings write is not kept
+        after it (forget). The trading loops never wait for a review, nor does the process hold the archive in memory.
+        `first(read)`: awaited in the same turn on the same records before `work` (the review's cards)."""
         hit = self._reviews.get(key)
         if hit and time.monotonic() - hit[0] < age:
             return hit[1]
@@ -255,15 +270,19 @@ class Console:
         task = self._flights.get(flight)
         if task is None:
             written = self._writes_done
-            read = read or self.engine.review_reader()
 
-            def run() -> Any:
+            def run(reader: Callable[..., Any]) -> Any:
                 with journal.quiet_gc():
-                    return work(read)
+                    return work(reader)
 
             async def make() -> Any:
                 async with self.engine.heavy:   # two at once at most, the rest wait their turn (Engine.heavy)
-                    result = await asyncio.to_thread(run)
+                    # copied in its turn (12-17 audit 8d4d4fb: when asked, ~30 MB a copy, and each one waiting in line
+                    # held its own, a review's even when it went on to wait for the same one being worked out)
+                    reader = read or self.engine.review_reader()
+                    if first is not None:
+                        await first(reader)
+                    result = await asyncio.to_thread(run, reader)
                 if keep and written == self._writes_done:   # no settings write since it began
                     if len(self._reviews) > 32:
                         self._reviews.clear()
@@ -305,9 +324,12 @@ class Console:
         kept = self._changes[2] if self._changes and self._changes[0] == changes_key \
             and time.monotonic() - self._changes[1] < CHANGES_CACHE_S else None
         lo, hi = span or (float("-inf"), float("inf"))
-        reader = self.engine.review_reader()
-        cards = await self.cards(reader)
         markets = self.known_markets()
+        cards: dict[str, Any] = {}
+
+        async def first(read: Callable[..., Any]) -> None:   # in the review's turn, on its records (12-17 audit 8d4d4fb:
+            cards.update(await self.cards(read, held=True))   # copied and added up before it, the same review asked
+                                                              # meanwhile did both again only to wait for the first)
 
         def work(read: Callable[..., Any]) -> dict[str, Any]:
             out = journal.journal(read(lo, hi), now, cancel_s, span, coins or None, cards=cards,
@@ -322,7 +344,7 @@ class Console:
                        apply_to=target, apply_name=mk.name_of(target) if target else "", markets=markets,
                        telegram=self.send_file_cb is not None)
             return out
-        out = await self.computed(key, work, reader)
+        out = await self.computed(key, work, first=first)
         if kept is None and isinstance(out, dict) and "changes" in out:
             self._changes = (changes_key, time.monotonic(), out["changes"])
         return out
@@ -516,8 +538,9 @@ class Console:
     def question(self, old: config.Settings, new: config.Settings) -> str:
         """What the page asks before a change from `old` to `new` ("" when nothing calls for it): in live trading, the
         resting windows it withdraws (quoted again under the new settings, their queue place lost; or not quoted again),
-        the markets it starts quoting with real money and the most a quoted market's window takes more; in either mode
-        a risk limit loosened (loosened_text). A switch of the mode is asked by the page itself (LIVE, a reset's)."""
+        the markets it starts quoting with real money, the most a quoted market's window takes more, PREOPEN_KEY_EXCLUSIVE
+        turned on (exclusive_text); in either mode a risk limit loosened (loosened_text). A switch of the mode is asked by
+        the page itself (LIVE, a reset's)."""
         live = []
         if old.live and new.live:
             w = self.engine.settings_preview(new)
@@ -537,9 +560,9 @@ class Console:
                 _, k = max(more, key=lambda m: m[0])   # the biggest (the first of them)
                 live.append(f"{mk.name_of(k)} 每场占用 ${old.for_market(k).window_usd:.2f} → ${new.for_market(k).window_usd:.2f}"
                             + (f"（共 {len(more)} 个市场变多）" if len(more) > 1 else ""))
-        loose = loosened_text(old, new)
-        parts = [f"实盘：{'；'.join(live)}。" + ("" if loose else "确定保存？")] if live else []
-        return "\n\n".join(parts + ([loose] if loose else []))
+        asked = [t for t in (exclusive_text(old, new), loosened_text(old, new)) if t]   # each a question of its own
+        parts = [f"实盘：{'；'.join(live)}。" + ("" if asked else "确定保存？")] if live else []
+        return "\n\n".join(parts + asked)
 
     def notify(self, text: str) -> None:
         LOG.info(text)
@@ -614,11 +637,13 @@ class Console:
             return False, f"没保存：{why}"
         old = self.engine.s
         diff = settings_diff(old, new)
-        if new.live != old.live and (body.get("reset_all") or body.get("reset")) and not body.get("confirm_live"):
-            # a reset that would switch the mode (the page's LIVE back to the environment's) is made only once the
-            # switch itself was confirmed: the page asks so, and says from what to what
-            return False, (f"没保存：这会把模式从「{old.mode()}」切到「{new.mode()}」（环境变量 LIVE），要先确认："
-                           "在网页上点「恢复」时会问")
+        if new.live != old.live and not body.get("confirm_live"):
+            # a change that would switch the mode is made only once the switch itself was confirmed: the page asks so
+            # (LIVE's on / off; a reset's, the page's LIVE back to the environment's, says from what to what). 12-17
+            # audit 8d4d4fb: only a reset was held to it, and a LIVE=on sent without it went to real money unasked
+            reset = body.get("reset_all") or body.get("reset")
+            return False, (f"没保存：这会把模式从「{old.mode()}」切到「{new.mode()}」" + ("（环境变量 LIVE）" if reset else "")
+                           + "，要先确认：在网页上点" + ("「恢复」" if reset else "「真实交易」的 on / off ") + "时会问")
         if self.previewing:   # shown to the page before it asks (preview): nothing saved or switched
             return self.stop_here(old, new)
         if old.live and not new.live:

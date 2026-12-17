@@ -115,14 +115,15 @@ class FirmWaitTest(unittest.IsolatedAsyncioTestCase):
 
         async def place(specs, on_signed=None):
             sent.append(clock.t)
-            if len(sent) == 1:
-                return [Placed(spec.ref, "not_sent", code="timed_out", message="order timed out", wait=8.0, alone=True)
-                        for spec in specs]
+            if len(sent) == 1:   # (with their hashes, as sent: 12-17 audit 8d4d4fb, one without is kept as unknown)
+                return [Placed(spec.ref, "not_sent", code="timed_out", message="order timed out", wait=8.0, alone=True,
+                               hash=f"0x{i + 1:064x}") for i, spec in enumerate(specs)]
             return await real(specs, on_signed)
         x.place = place
         unpark(e)
         await drain(e)
         self.assertEqual(len(sent), 1)
+        await e.ghost_pass(clock(), wait=True)                            # its hashes answered and read: nothing rested
         clock.advance(0.3)
         e.on_new_market(slug)                                             # announced 0.3 s into the 8 s backoff
         await drain(e)

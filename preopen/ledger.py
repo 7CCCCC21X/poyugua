@@ -19,6 +19,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Iterator
 
@@ -28,6 +29,8 @@ MAY_REST = {"prepared", "placing", "open", "unknown"}   # an order that may be r
 ENDED = {"final", "rejected", "not_sent", "not_found"}   # nothing left to cancel or read
 NEVER_PLACED = {"rejected", "not_sent", "not_found"}
 ARCHIVE_AFTER_S = 2 * 86400
+SHM_READ_ONLY = "mode=ro&readonly_shm=1"   # read with the -wal's index in this process's memory (open_read_only)
+REOPEN_S = 10.0   # ...and opened for writing again at most this often (writable: the reader is closed to try)
 
 
 def quote_key(slug: str, level: int, attempt: int) -> str:
@@ -82,6 +85,8 @@ class Ledger:
         self.path = path
         self.lock = threading.Lock()
         self.read_only = ""   # why the ledger is open for reading only ("": writable)
+        self.ro_mode = ""     # ...and how it is read then (open_read_only)
+        self.reopen_at = 0.0  # ...read so through SHM_READ_ONLY: no writer tried before this (time.monotonic)
         try:
             self.conn = self.open_writable()
         except sqlite3.OperationalError as error:
@@ -112,34 +117,70 @@ class Ledger:
         """A ledger that cannot be opened for writing (12-17: a full disk, the WAL's shared-memory file not to be made,
         and every start ended here, the cancel loop never running): read as it is, every write refused (the engine
         holds new orders and goes on cancelling) till one finds room (writable). With its -wal left by a process that
-        did not close it, read through it (mode=ro, its shared memory there already); else as the file is (immutable:
-        closed whole, its -wal folded in). Neither: the error as it was."""
+        did not close it, read through it: mode=ro, its shared memory there already, else SHM_READ_ONLY, the -wal's
+        index made in this process's memory (12-17 audit 8d4d4fb: the first connection after a process ended makes the
+        -shm anew, which a full disk refuses, and the start ended here, again and again); else as the file is
+        (immutable: closed whole, its -wal folded in; never with one, whose records it would not see). None: the error
+        as it was."""
         if self.path == ":memory:" or not Path(self.path).exists():
             raise error
-        uri = Path(self.path).resolve().as_uri()
         wal = Path(self.path + "-wal")
-        for mode in ("mode=ro",) + (() if wal.exists() and wal.stat().st_size else ("immutable=1",)):
+        for mode in ("mode=ro",) + ((SHM_READ_ONLY,) if wal.exists() and wal.stat().st_size else ("immutable=1",)):
             try:
-                conn = sqlite3.connect(f"{uri}?{mode}", uri=True, check_same_thread=False)
-                conn.execute("SELECT count(*) FROM quotes").fetchone()
+                conn = self.connect_read_only(mode)
             except sqlite3.Error:
                 continue
-            self.read_only = str(error) or type(error).__name__
+            self.read_only, self.ro_mode = str(error) or type(error).__name__, mode
             LOG.error("账本只能读、写不进去（%s）：磁盘满了？暂停新挂，撤单照常；腾出空间后自动恢复", self.read_only)
             return conn
         raise error
 
+    def connect_read_only(self, mode: str) -> sqlite3.Connection:
+        """One way of open_read_only, closed again when it cannot read: left open, it kept this process's shared memory
+        of the file as the failed try left it, and SHM_READ_ONLY failed beside it."""
+        conn = sqlite3.connect(f"{Path(self.path).resolve().as_uri()}?{mode}", uri=True, check_same_thread=False)
+        try:
+            conn.execute("SELECT count(*) FROM quotes").fetchone()
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
     def writable(self) -> None:
         """Opened for reading only: opened afresh for writing (raises while it still cannot be; the engine's write probe
-        every WRITE_RETRY_S tries, and its hold on new orders lifts once one works)."""
+        every WRITE_RETRY_S tries, and its hold on new orders lifts once one works). Read through SHM_READ_ONLY, this
+        process's shared memory of the file is read-only while that connection is open, and a writer opened beside it
+        is refused every write for good: the reader is closed first, the writer's write lock tried, and the ledger read
+        as before if either fails; at most every REOPEN_S (each try reads the -wal again)."""
         if not self.read_only:
             return
+        if self.ro_mode == SHM_READ_ONLY and time.monotonic() < self.reopen_at:
+            raise sqlite3.OperationalError(self.read_only)
         with self.lock:
             if not self.read_only:
                 return
-            conn = self.open_writable()
-            old, self.conn, self.read_only = self.conn, conn, ""
-            old.close()
+            if self.ro_mode != SHM_READ_ONLY:
+                conn = self.open_writable()
+                old, self.conn, self.read_only = self.conn, conn, ""
+                old.close()
+            else:
+                self.reopen_at = time.monotonic() + REOPEN_S
+                self.conn.close()
+                try:
+                    conn = self.open_writable()
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        conn.rollback()
+                    except BaseException:
+                        conn.close()
+                        raise
+                except sqlite3.Error as error:
+                    try:
+                        self.conn = self.connect_read_only(SHM_READ_ONLY)
+                    except sqlite3.Error:   # its -wal folded in by the writer's close meanwhile: read as at a start
+                        self.conn = self.open_read_only(error)
+                    raise
+                self.conn, self.read_only, self.ro_mode = conn, "", ""
         LOG.warning("账本又能写了")
 
     def save(self, q: dict) -> None:
@@ -223,8 +264,11 @@ class Ledger:
         """A connection for one reading thread of its own, read-only: the file is in WAL mode, where readers and the
         writer do not wait for each other (12-16: the review threads read under the writer's lock, and the trading
         loop's saves waited for each batch: half a second with two exports at once, seconds with eight). None for a
-        database in memory, or where it cannot be opened: read under the lock."""
-        if self.path == ":memory:":
+        database in memory, or where it cannot be opened: read under the lock. None too while it is open for reading
+        only (a full disk: open_read_only), the reviews read through that connection (12-17 audit 8d4d4fb: one of their
+        own failed every read there, "disk I/O error", its shared memory not to be made; beside SHM_READ_ONLY it shares
+        that one's, and one opened while writable() tries a writer would make it anew, which the disk refuses)."""
+        if self.path == ":memory:" or self.read_only:
             return None
         try:
             return sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, check_same_thread=False)
@@ -237,11 +281,32 @@ class Ledger:
         kept counting, and an archived claim was restored and claimed by the new account). One transaction."""
         self.writable()
         with self.lock, self.conn:
-            n = self.conn.execute("UPDATE archive SET data = json_set(data, '$.foreign', json('true'))").rowcount
-            self.conn.execute("UPDATE archive SET data = json_set(data, '$.redeem', 'none') "
-                              "WHERE json_extract(data, '$.redeem') IN ('pending', 'retry', 'failed', 'manual')")
-            self.conn.execute("DELETE FROM unclaimed")
+            return self._foreign()
+
+    def _foreign(self) -> int:
+        n = self.conn.execute("UPDATE archive SET data = json_set(data, '$.foreign', json('true'))").rowcount
+        self.conn.execute("UPDATE archive SET data = json_set(data, '$.redeem', 'none') "
+                          "WHERE json_extract(data, '$.redeem') IN ('pending', 'retry', 'failed', 'manual')")
+        self.conn.execute("DELETE FROM unclaimed")
         return int(n)
+
+    def rebind(self, records: list[dict], put: dict[str, str], drop: tuple[str, ...] = ()) -> int:
+        """改绑 in one transaction: the archive the other account's (mark_foreign), the working set's records written as
+        given (the engine marked them so), key-value notes put and dropped; the records in memory only once written.
+        12-17 audit 8d4d4fb: six transactions, and one failing after the first (a full disk) left the archive the other
+        account's in a ledger still bound to it. How many archived records were marked."""
+        self.writable()
+        with self.lock, self.conn:
+            n = self._foreign()
+            self.conn.executemany(
+                "INSERT INTO quotes(key, slug, start, phase, data) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET slug=excluded.slug, start=excluded.start, phase=excluded.phase, data=excluded.data",
+                [(q["key"], q["slug"], int(q["start"]), q["phase"], json.dumps(q, separators=(",", ":"))) for q in records])
+            self.conn.executemany("INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", list(put.items()))
+            self.conn.executemany("DELETE FROM kv WHERE k = ?", [(k,) for k in drop])
+        for q in records:
+            self.rows[q["key"]] = q
+        return n
 
     def mark_claimed(self, keys: list[str], note: str, at: float) -> int:
         """Archived wins found claimed elsewhere (the account no longer holds them: Engine.reconcile_claims): marked
@@ -325,8 +390,15 @@ class Ledger:
 
     def put(self, k: str, v: str) -> None:
         self.writable()
-        with self.lock, self.conn:
-            self.conn.execute("INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
+        try:
+            with self.lock, self.conn:
+                self.conn.execute("INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
+        except UnicodeEncodeError:   # half a character (a lone surrogate: an answer's JSON cut in the middle of one), which
+            # SQLite does not take: written with a ? for it (12-17 audit 8d4d4fb: the error went out of Engine.pause()
+            # after paused=1 and before its orders were cancelled; the refusal log stopped being saved)
+            with self.lock, self.conn:
+                self.conn.execute("INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                                  (k, v.encode("utf-8", "replace").decode("utf-8")))
 
     def drop(self, k: str) -> None:
         self.writable()

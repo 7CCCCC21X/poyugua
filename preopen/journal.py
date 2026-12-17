@@ -2168,7 +2168,9 @@ def to_csv(rows: list[list[Any]]) -> str:
     w = csv.writer(out)
     for row in rows:
         w.writerow(["" if v is None else int(v) if isinstance(v, float) and v.is_integer() else v for v in row])
-    return "\ufeff" + redact(out.getvalue())   # the exchange's words in it: no secret quoted (audit 12-09)
+    # the exchange's words in it: no secret quoted (audit 12-09), nor half a character (a lone surrogate), which failed
+    # the encoding of the whole file (12-17 audit 8d4d4fb)
+    return "\ufeff" + redact(out.getvalue()).encode("utf-8", "ignore").decode("utf-8")
 
 
 def newest_first(records: Iterable[dict]) -> Iterator[dict]:

@@ -2,6 +2,7 @@
 switch, the order list, the review and its CSV, the hand withdrawal and the emergency stop."""
 import json
 import tempfile
+import time
 import unittest
 from decimal import Decimal as D
 from pathlib import Path
@@ -89,8 +90,8 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
                 self.posts.append((method, payload))
                 return True
         tg = Tg("1:x", "7")
-        await tg.on_callback({"id": "c1", "data": "set_cancel_120", "from": {"id": 7},
-                              "message": {"chat": {"id": 7}, "message_id": 5}}, handle)
+        await tg.on_callback({"id": "c1", "data": "set_cancel_120", "from": {"id": 7},   # a review just sent (one older
+                              "message": {"chat": {"id": 7}, "message_id": 5, "date": int(time.time())}}, handle)   # is refused)
         self.assertEqual((self.e.s.cancel_s, self.e.s.entry_s, self.e.s.expiry_s), (120, 360, 115))
         self.assertEqual([m for m, _ in tg.posts], ["editMessageReplyMarkup", "answerCallbackQuery"])  # the review stays,
                                                                                     # its buttons gone first (12-08)
@@ -145,7 +146,7 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_switch_restarts_and_leaving_live_cancels_everything(self):
         c = Console(self.e, {**ENV, "POLY_PRIVATE_KEY": "0x" + "11" * 32}, self.path, {}, notify=self.sent.append)
-        ok, text = await c.change({"name": "LIVE", "value": "on"})
+        ok, text = await c.change({"name": "LIVE", "value": "on", "confirm_live": True})
         self.assertTrue(ok, text)
         self.assertTrue(self.e.restart and self.e.stop.is_set())
         self.assertEqual(config.load_overrides(self.path), {"LIVE": "on"})
@@ -157,7 +158,7 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
         await tick(e2)
         self.assertEqual(len(x.book), 2)
         c2 = Console(e2, {**ENV, "POLY_PRIVATE_KEY": "0x" + "11" * 32}, self.path, {"LIVE": "on"})
-        ok, text = await c2.change({"name": "LIVE", "value": "off"})
+        ok, text = await c2.change({"name": "LIVE", "value": "off", "confirm_live": True})
         self.assertTrue(ok, text)
         self.assertEqual(x.book, {})
         self.assertTrue(e2.restart)

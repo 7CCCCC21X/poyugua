@@ -262,7 +262,7 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
             e.stopping = e.stopping or reason
             return 0
         e.withdraw_all = withdraw
-        ok, text = await c.change({"name": "LIVE", "value": "off"})
+        ok, text = await c.change({"name": "LIVE", "value": "off", "confirm_live": True})
         self.assertTrue(ok, text)
         self.assertEqual(during, {"saved": {"PREOPEN_SHARES": "10"}, "paused": "1", "why": "切换到模拟盘中"})
         self.assertEqual(config.load_overrides(path), {"PREOPEN_SHARES": "10", "LIVE": "off"})
@@ -277,7 +277,7 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
         e.pause("手动暂停")
         e.withdraw_all = lambda reason, deadline_s=60.0: asyncio.sleep(0, 0)
         c = Console(e, env, Path(tempfile.mkdtemp()) / "c.json", {})
-        ok, _ = await c.change({"name": "LIVE", "value": "off"})
+        ok, _ = await c.change({"name": "LIVE", "value": "off", "confirm_live": True})
         self.assertTrue(ok)
         self.assertEqual((e.paused, e.pause_note["why"]), (True, "手动暂停"))
 
@@ -289,7 +289,7 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
         e.withdraw_all = lambda reason, deadline_s=60.0: asyncio.sleep(0, 0)
         c = Console(e, env, Path(tempfile.mkdtemp()) / "c.json", {})
         with mock.patch.object(config, "save_overrides", side_effect=OSError("disk full")):
-            ok, text = await c.change({"name": "LIVE", "value": "off"})
+            ok, text = await c.change({"name": "LIVE", "value": "off", "confirm_live": True})
         self.assertFalse(ok)
         self.assertIn("设置文件没存上", text)
         self.assertEqual((e.paused, e.restart, e.stopping, c.overrides), (True, False, "", {}))

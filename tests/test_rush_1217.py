@@ -111,8 +111,9 @@ class SenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(r.hash for r in got[14:]))
         x, c = live()
         c.answers = [RuntimeError("boom")]
-        with self.assertRaises(RuntimeError):                                    # one request: as before
-            await x.place(window("C", [0, 1]))
+        got = await x.place(window("C", [0, 1]))                                 # one request: answered as such, no
+        self.assertEqual({(r.status, r.code) for r in got}, {("unknown", "exception")})   # longer raised (12-17 audit
+        self.assertTrue(all(r.hash for r in got))                                # 8d4d4fb: it reached the batch's others)
 
 
 class EngineTest(unittest.IsolatedAsyncioTestCase):

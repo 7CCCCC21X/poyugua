@@ -78,7 +78,9 @@ def jsonl_gz(rows: Any) -> tuple[list[bytes], int, bool]:
     buf = io.BytesIO()
     gz = gzip.GzipFile(fileobj=buf, mode="wb", mtime=0)
     for row in rows:
-        gz.write((redact(json.dumps(row, ensure_ascii=False, separators=(",", ":"))) + "\n").encode("utf-8"))
+        # half a character (a lone surrogate, kept escaped in the ledger) written as the same escape, \udXXX: the line
+        # read back is the record as stored (12-17 audit 8d4d4fb: it failed the encoding of the whole export)
+        gz.write((redact(json.dumps(row, ensure_ascii=False, separators=(",", ":"))) + "\n").encode("utf-8", "backslashreplace"))
         n += 1
         if n % RAW_FLUSH_EVERY == 0:  # the compressor keeps its output until it is flushed: the size is known only then
             gz.flush()
@@ -114,7 +116,8 @@ def raw_ledger(read: Any, span: tuple[float, float] | None, label: str, now: flo
     lo, hi = span or (float("-inf"), float("inf"))
     parts, n, cut = jsonl_gz(read(lo, hi))
     files = named(parts, file_name(label, now, "账本原始记录", "jsonl.gz"))
-    files.append((file_name(label, now, "账本附加", "json"), redact(json.dumps(notes, ensure_ascii=False, indent=1)).encode("utf-8")))
+    files.append((file_name(label, now, "账本附加", "json"),
+                  redact(json.dumps(notes, ensure_ascii=False, indent=1)).encode("utf-8", "backslashreplace")))
     return files, n, cut
 
 

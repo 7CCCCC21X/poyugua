@@ -512,9 +512,15 @@ def _cause_not_sent(error: BaseException) -> bool:
 
 
 def _row(o: Any) -> Row:
+    """An order of the SDK's as a Row. A price, size or fill that is not a number of zero or more is a malformed answer,
+    raised like one the SDK cannot read (it refuses NaN and infinities itself): no answer, no conclusion (12-17 audit
+    8d4d4fb: a negative size read as an order eaten whole, off the book; a negative fill of a ghost as none)."""
     created = getattr(o, "created_at", None)
-    return Row(id=str(o.id), asset=str(o.asset_id), market=str(o.condition_id), side=str(o.side).upper(), price=D(str(o.price)),
-               size=D(str(o.original_size)), matched=D(str(o.size_matched)), status=str(o.status or "").upper(),
+    price, size, matched = D(str(o.price)), D(str(o.original_size)), D(str(o.size_matched))
+    if not all(x.is_finite() and x >= 0 for x in (price, size, matched)):
+        raise ValueError(f"订单 {o.id} 的数值不对：价格 {price}，数量 {size}，已成交 {matched}")
+    return Row(id=str(o.id), asset=str(o.asset_id), market=str(o.condition_id), side=str(o.side).upper(), price=price,
+               size=size, matched=matched, status=str(o.status or "").upper(),
                created=created.timestamp() if created is not None else None)
 
 
@@ -961,6 +967,14 @@ class LiveExchange:
                     out[spec.ref] = Placed(spec.ref, status, code="transport", message=str(error) or type(error).__name__,
                                            hash=h, salt=int(o.salt))
                 continue
+            except Exception as error:  # not the SDK's own (a bug, an answer it did not wrap): sent or not, unknown, this
+                # request's orders alone. Raised, it reached every caller of the sender's batch, and the orders kept back
+                # above (withdrawn, too late: not a byte sent) were looked for as sent (12-17 audit 8d4d4fb)
+                LOG.error("下单请求异常（%d 张单，按哈希核对）：%s", len(batch), error, exc_info=error)
+                for spec, o, h in batch:
+                    out[spec.ref] = Placed(spec.ref, "unknown", code="exception", message=str(error) or type(error).__name__,
+                                           hash=h, salt=int(o.salt))
+                continue
             finally:
                 stamps.append((batch, began, time.monotonic()))
             if len(responses) != len(batch):
@@ -974,9 +988,10 @@ class LiveExchange:
                     self._pauses = 0   # the exchange takes orders: its next pause is waited out from the shortest wait
                     # filled at placement (a post-only order is not; said for completeness): what it took, never more than
                     # its size (audit 11-28: should the amount ever come in other units, the snapshots read the true one)
+                    # nor less than nothing (12-17 audit 8d4d4fb: a negative one was kept as the order's fill)
                     took = D(str(getattr(r, "taking_amount", 0) or 0)) if str(r.status or "").lower() == "matched" else D(0)
                     out[spec.ref] = Placed(spec.ref, "open", order_id=str(r.order_id), hash=h, salt=int(o.salt),
-                                           matched=took if took <= D(str(spec.size)) else D(0))
+                                           matched=took if took.is_finite() and 0 <= took <= D(str(spec.size)) else D(0))
                 else:
                     message = str(getattr(r, "message", ""))
                     code = str(getattr(r, "code", "unknown"))
@@ -1139,8 +1154,10 @@ class LiveExchange:
         return out
 
     def failed_fills(self, condition_id: str) -> dict[str, D]:
-        """The FAILED trades' shares by order id, as the last trade_log of this market saw them."""
-        return self.failed_seen.pop(condition_id, {})
+        """The FAILED trades' shares by order id, as the last trade_log of this market saw them. A copy, the record left
+        (12-17 audit 8d4d4fb: taken out, a settlement's read emptied it for the engine's trades_of of the same market,
+        whose failed_of could follow it; the record is bounded at 200 markets anyway)."""
+        return dict(self.failed_seen.get(condition_id) or {})
 
     def failed_of(self, condition_id: str) -> dict[str, D]:
         """The same, left for the settlement (the engine's read of one order's trades: engine.trades_of)."""

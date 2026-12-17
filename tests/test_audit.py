@@ -423,7 +423,7 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
         e.withdraw_all = stuck
         path = Path(tempfile.mkdtemp()) / "c.json"
         c = Console(e, env, path, {})
-        ok, text = await c.change({"name": "LIVE", "value": "off"})
+        ok, text = await c.change({"name": "LIVE", "value": "off", "confirm_live": True})
         self.assertEqual(seen["stopping"], "切换到模拟盘")          # nothing new placed while cancelling (was "")
         self.assertFalse(ok)
         self.assertIn("没切换：还有 2 张", text)
@@ -431,7 +431,7 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((e.paused, e.stopping), (True, ""))
         self.assertEqual(config.load_overrides(path), {})          # LIVE stays on after a restart
         e.withdraw_all = lambda reason, deadline_s=60.0: asyncio.sleep(0, 0)
-        ok, text = await c.change({"name": "LIVE", "value": "off"})
+        ok, text = await c.change({"name": "LIVE", "value": "off", "confirm_live": True})
         self.assertTrue(ok and e.restart)
         self.assertEqual(config.load_overrides(path), {"LIVE": "off"})
 

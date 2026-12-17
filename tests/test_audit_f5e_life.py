@@ -155,7 +155,7 @@ class StartingTest(unittest.IsolatedAsyncioTestCase):
         """LIVE=off saved on the page in those seconds. On b29ed44 the switch withdrew under the key not checked yet (B's
         orders cancelled at once, A's record closed), saved LIVE=off and restarted the process."""
         s = await self.held_start(OTHER_ACCOUNT)
-        ok, text = await s.console.change({"name": "LIVE", "value": "off"})
+        ok, text = await s.console.change({"name": "LIVE", "value": "off", "confirm_live": True})
         self.assertFalse(ok)                                              # was: switched
         self.assertIn("还没核对账户", text)
         self.assertFalse(s.engine.restart)

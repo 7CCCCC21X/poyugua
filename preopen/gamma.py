@@ -25,6 +25,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .redact import clip
+
 LOG = logging.getLogger(__name__)
 GAMMA = "https://gamma-api.polymarket.com"
 CLOB = "https://clob.polymarket.com"
@@ -82,7 +84,8 @@ class PublicApi:
         now = self.clock()
         blocked = [f"{h} 限流还剩 {until - now:.0f} 秒" for h, until in self.blocked_until.items() if until > now]
         failed = "，".join(f"{h} 失败 {n} 次" for h, n in self.errors.most_common(3))
-        return "；".join(x for x in (f"{self.requests} 次请求", *blocked, failed, self.last_error and f"最近：{self.last_error[:120]}") if x)
+        # the error blotted out before it is cut (12-17 audit 8d4d4fb: cut first, a secret cut in two was not matched)
+        return "；".join(x for x in (f"{self.requests} 次请求", *blocked, failed, self.last_error and f"最近：{clip(self.last_error, 120)}") if x)
 
     async def _get(self, url: str, params: Any = None) -> Any:
         host = urlsplit(url).netloc
@@ -193,9 +196,10 @@ class PublicApi:
             LOG.debug("clob time: %s", error)
             return None
         try:
-            return float(json.loads(json.dumps(data)))
-        except (TypeError, ValueError):
+            t = float(json.loads(json.dumps(data)))
+        except (TypeError, ValueError, OverflowError):
             return None
+        return t if math.isfinite(t) and t > 0 else None   # NaN / Infinity (JSON as Python reads it): no time (12-17 audit 8d4d4fb)
 
 
 def best(book: dict | None, side: str) -> tuple[float, float] | None:

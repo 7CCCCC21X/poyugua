@@ -20,6 +20,7 @@ it routes to; the server listens there.
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
 import contextlib
 import datetime
@@ -83,6 +84,10 @@ DOOR_MERGE_S = {"login": 3600, "bearer": 86400, "wrong": 3600, "closed": 600, "t
 REVOKED_MAX = 2000                  # browser sessions ended one by one kept at most (each till it would end anyway);
                                     # past it every session issued so far is refused instead, as 退出所有设备 does
 REVOKED_FILE_MAX = 256 * 1024       # ...a file of more bytes than this is not read
+SESSION_AHEAD_S = 300               # a session issued more than this ahead of the clock is refused (session_ok)
+ISSUE_AHEAD_S = 240                 # ...and none is issued more than this ahead (Revoked.issue: sign-ins faster than one a
+                                    # second each take the next second; past this they wait. 12-17 audit 8d4d4fb: they
+                                    # ran ahead without end, as 退出所有设备 did, and past 300 s every new session was refused)
 DEVICES = ("iPhone", "iPad", "安卓", "Windows", "Mac", "Linux", "脚本或别的设备", "没报设备", "多种设备")   # device_of's
 BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 MAX_BODY = 16 * 1024
@@ -182,7 +187,7 @@ def session_ok(token: str, web_key: str, secret: bytes, now: float) -> bool:
     issued, dot, _ = (token or "").partition(".")
     if not (web_key and dot and issued.isascii() and issued.isdigit() and len(issued) <= 12):
         return False
-    if not now - SESSION_S <= int(issued) <= now + 300:
+    if not now - SESSION_S <= int(issued) <= now + SESSION_AHEAD_S:
         return False
     return same(token, session_token(web_key, secret, int(issued)))
 
@@ -415,12 +420,15 @@ class DoorLog:
         e["handle"], e["name"] = handle, name
 
     def trim(self, now: float) -> None:
-        """What is older than DOOR_DAYS goes; past DOOR_MAX lines the oldest wrong keys (then the oldest of any)."""
+        """What is older than DOOR_DAYS goes; past DOOR_MAX lines the oldest wrong keys, then the oldest of the rest
+        that needed no key (the door shut, another Telegram account), then the oldest of any (12-17 audit 8d4d4fb: 300
+        of those pushed out every sign-in and 退出所有设备)."""
         keep = now - DOOR_DAYS * 86400
         if any(e["last"] < keep for e in self.entries):
             self.entries = [e for e in self.entries if e["last"] >= keep]
         while len(self.entries) > DOOR_MAX:
-            pool = [e for e in self.entries if e["kind"] == "wrong"] or self.entries
+            pool = ([e for e in self.entries if e["kind"] == "wrong"]
+                    or [e for e in self.entries if e["kind"] in ("closed", "telegram")] or self.entries)
             self.entries.remove(min(pool, key=lambda e: e["last"]))
 
     # -- the reply ---------------------------------------------------------------------------------------------
@@ -645,8 +653,11 @@ class Revoked:
         self.path = Path(path) if path else None
         self.before = 0                    # every session issued at or before this second is refused (0: none)
         self.tokens: dict[str, int] = {}   # an ended session's digest -> when it would have ended anyway
-        self.issued = 0                    # the last session issued in this run (a clock set back is no way past end_all)
+        self.issued = 0                    # the last session issued (a clock set back is no way past end_all); kept in
+                                           # the file once one is issued ahead of the clock (the login's save): a
+                                           # 退出所有设备 after a restart ends those too (12-17 audit 8d4d4fb: it did not)
         self.saving: asyncio.Lock | None = None   # one write at a time (made on the loop that writes)
+        self.lock = threading.Lock()       # ...in the threads too: one whose asker was cancelled goes on in its thread
         if self.path is not None:
             self.load(time.time() if now is None else now)
 
@@ -666,17 +677,22 @@ class Revoked:
 
     def end_all(self, now: float) -> None:
         """退出所有设备: every session issued so far refused (one issued in this second after an earlier 退出所有设备
-        too: those are issued a second after it, issue())."""
-        self.before = max(int(now), self.before + 1, self.issued)
+        too: those are issued a second after it, issue()). Up to the last one issued, not a second more each time (12-17
+        audit 8d4d4fb: 301 of them in a few seconds put it past session_ok's 300 s ahead, and every session issued after
+        it was refused, after a restart too, for as many seconds more as there were of them)."""
+        self.before = max(int(now), self.before, self.issued)
         self.tokens.clear()   # all of them issued before it
 
     def issue(self, now: float) -> int:
         """When a session signed in now is issued (its token is that second's, signed): after the last 退出所有设备,
         whose second it may share, and after the one issued before it, never in a second whose token was ended (a
-        sign-in right after 退出登录 got the very token just ended, and was refused at once)."""
+        sign-in right after 退出登录 got the very token just ended, and was refused at once). 0: that second is more
+        than ISSUE_AHEAD_S ahead of the clock (sign-ins faster than one a second for minutes): refused for now."""
         n, ended = max(int(now), self.before + 1, self.issued + 1), {ends - SESSION_S for ends in self.tokens.values()}
         while n in ended:
             n += 1
+        if n > int(now) + ISSUE_AHEAD_S:
+            return 0
         self.issued = n
         return n
 
@@ -690,7 +706,8 @@ class Revoked:
             self.end_all(now)
 
     def dump(self) -> bytes:
-        return json.dumps({"before": self.before, "tokens": self.tokens}, separators=(",", ":")).encode()
+        later = {"issued": self.issued} if self.issued > self.before else {}   # a session issued since `before`
+        return json.dumps({"before": self.before, "tokens": self.tokens, **later}, separators=(",", ":")).encode()
 
     def load(self, now: float) -> None:
         try:
@@ -705,19 +722,24 @@ class Revoked:
                 data = None
         before = data.get("before") if isinstance(data, dict) else None
         tokens = data.get("tokens") if isinstance(data, dict) else None
+        issued = data.get("issued", 0) if isinstance(data, dict) else None   # (a file before 12-17's audit has none)
         whole = lambda n: isinstance(n, int) and not isinstance(n, bool) and n >= 0   # noqa: E731
-        if not (whole(before) and isinstance(tokens, dict) and all(
+        if not (whole(before) and whole(issued) and isinstance(tokens, dict) and all(
                 isinstance(d, str) and len(d) == 64 and all(c in "0123456789abcdef" for c in d) and whole(ends)
                 for d, ends in tokens.items())):
             LOG.warning("网页登录的作废记录 %s 读不了（坏了、太大或不是普通文件）：在这之前登录的浏览器都要重新登录", self.path.name)
             self.end_all(now)
             try:   # written as it is now, so the next start does not end the sessions issued since
-                write_private(self.path, self.dump())
+                self.write(self.dump())
             except OSError as error:
                 LOG.warning("网页登录的作废记录没写进 %s：%s", self.path.name, error)
             return
-        self.before, self.tokens = before, dict(tokens)
+        self.before, self.tokens, self.issued = before, dict(tokens), issued
         self.trim(now)
+
+    def write(self, data: bytes) -> None:
+        with self.lock:   # (12-17 audit 8d4d4fb: two threads could write the file beside it at once)
+            write_private(self.path, data)
 
     async def save(self) -> bool:
         """Written now, before the answer (in a thread: the trading loop is not held for the disk); whether it was. One
@@ -728,7 +750,7 @@ class Revoked:
             self.saving = asyncio.Lock()
         async with self.saving:
             try:
-                await asyncio.to_thread(write_private, self.path, self.dump())
+                await asyncio.to_thread(self.write, self.dump())
             except OSError as error:
                 LOG.warning("网页登录的作废记录没写进 %s（%s）：这次运行里照样作废，重启后不算", self.path.name, error)
                 return False
@@ -1092,8 +1114,11 @@ class WebServer:
 
     @staticmethod
     def _json(status: int, data: Any, extra: list[tuple[str, str]] | None = None) -> tuple[int, str, bytes, list[tuple[str, str]]]:
-        # every answer the page gets, the secrets' words blotted out (audit 12-09: an action's error, the pause's detail)
-        return status, "application/json; charset=utf-8", redact(json.dumps(data, ensure_ascii=False, default=str)).encode(), extra or []
+        # every answer the page gets, the secrets' words blotted out (audit 12-09: an action's error, the pause's detail);
+        # half a character (a lone surrogate, from a JSON answer cut in the middle of one) as ? (12-17 audit 8d4d4fb: it
+        # failed the whole answer)
+        return status, "application/json; charset=utf-8", \
+            redact(json.dumps(data, ensure_ascii=False, default=str)).encode("utf-8", "replace"), extra or []
 
     async def respond(self, method: str, target: str, headers: dict[str, str], body: bytes) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         """One request: gate() on its head, then route() with its body."""
@@ -1112,7 +1137,8 @@ class WebServer:
         if path in ("/", "/index.html", "/control", "/journal"):
             if method != "GET":
                 return (405, "text/plain", b"", []), ""
-            return (200, "text/html; charset=utf-8", PAGE_HTML, [("Content-Security-Policy", FRAME_ANCESTORS)]), ""
+            return (200, "text/html; charset=utf-8", PAGE_HTML, [("Content-Security-Policy", PAGE_POLICY),
+                                                                  ("Content-Security-Policy", FRAME_ANCESTORS)]), ""
         source, now = self.source(headers), time.time()
         if path == "/api/login":
             if method != "POST":
@@ -1170,6 +1196,10 @@ class WebServer:
                 self.failed(source, now, device_of(headers.get("user-agent", "")))
                 return self._json(401, {"error": "wrong key", "told": bool(self.alert)})
             issued = self.revoked.issue(now)   # after a 退出所有设备 in this second too
+            if not issued:   # sign-ins faster than one a second for minutes (the key's): one a second from now on
+                return self._json(429, {"error": "too many sign-ins"})
+            if issued > int(now):   # ahead of the clock: kept before its cookie goes (12-17 audit 8d4d4fb: a restart
+                await self.revoked.save()   # forgot it, and a 退出所有设备 after it left such a session good)
             cookie = (f"{COOKIE}={session_token(self.web_key, self.secret, issued)}; Path=/; Max-Age={SESSION_S}; HttpOnly; "
                       "Secure; SameSite=Lax")
             self.entered("login", source, headers, now)
@@ -3674,3 +3704,15 @@ else go(state.tab);
 
 PAGE_VERSION = hashlib.sha256(PAGE.encode()).hexdigest()[:12]
 PAGE_HTML = PAGE.replace("__PAGE_VERSION__", PAGE_VERSION).encode()
+
+
+def script_policy(html: bytes) -> str:
+    """The scripts the page may run: its own inline one (by its hash: none other) and Telegram's, which it loads inside
+    Telegram alone; no plugin, no <base> for its links. 12-17 audit 8d4d4fb: it said who may frame it, nothing more, and
+    the page writes what the server sends into itself as HTML: an escape missed anywhere ran as script."""
+    start = html.index(b"<script>") + len(b"<script>")
+    digest = base64.b64encode(hashlib.sha256(html[start:html.index(b"</script>", start)]).digest()).decode()
+    return f"script-src 'sha256-{digest}' https://telegram.org https://*.telegram.org; object-src 'none'; base-uri 'none'"
+
+
+PAGE_POLICY = script_policy(PAGE_HTML)   # sent beside FRAME_ANCESTORS: both are kept

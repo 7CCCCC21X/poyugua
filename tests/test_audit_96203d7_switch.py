@@ -446,8 +446,8 @@ class RebindForeignRecordsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(e.balance_due())                                  # was: False
 
     def test_kept_a_partial_rebind_is_completed_by_pressing_it_again(self):
-        """Kept: 改绑's writes are not one transaction, but one cut short (the disk full as the identity is written)
-        leaves the engine blocked, and pressing 改绑 again completes it."""
+        """Kept: 改绑 cut short (the disk full) leaves the engine blocked, and pressing 改绑 again completes it. Its
+        writes one transaction now (12-17 audit 8d4d4fb), the one cut short marks nothing."""
         path = str(temp_dir(self) / "live.sqlite3")
         led = Ledger(path)
         led.put("identity", OTHER_ACCOUNT)
@@ -456,15 +456,9 @@ class RebindForeignRecordsTest(unittest.IsolatedAsyncioTestCase):
         e, *_ = make_engine(settings(), clock=Clock(T0 + 1), ledger=Ledger(path))
         self.addCleanup(e.ledger.close)
         e.blocked = e.check_identity()
-        real_put = Ledger.put
-
-        def disk_full(ledger, k, v):
-            if k == "identity":
-                raise sqlite3.OperationalError("database or disk is full")
-            return real_put(ledger, k, v)
-        with mock.patch.object(Ledger, "put", disk_full):
+        with mock.patch.object(Ledger, "writable", side_effect=sqlite3.OperationalError("database or disk is full")):
             self.assertIn("改绑没完成", e.rebind())
-        self.assertTrue(all(q.get("foreign") for q in e.ledger.rows.values()))     # half done: the records marked...
+        self.assertFalse(any(q.get("foreign") for q in e.ledger.rows.values()))    # nothing marked (was: the records)...
         self.assertEqual(e.ledger.get("identity"), OTHER_ACCOUNT)                  # ...the identity not: still blocked
         self.assertIn("已改绑", e.rebind())                                         # a second press completes it
         self.assertEqual(e.ledger.get("identity"), e.x.identity())

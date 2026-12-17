@@ -125,6 +125,9 @@ LEDGER_FREE_WARN = 500 * 2**20   # the check warns when the ledger's disk has le
 STARTING = "程序正在启动，还没核对账户"
 CLOCK_EVERY_S = 3600      # the clock checked against the CLOB's this often
 CLOCK_BELIEVED_S = 6 * 3600   # a difference larger than this is a bad reading, not a clock
+CLOCK_JUMP_S = 10         # while running, a difference that moves more than this at once is taken only when the next check,
+CLOCK_CONFIRM_S = 60      # made this long after, finds it again (within CLOCK_AGREE_S): one odd answer of /time moves nothing
+CLOCK_AGREE_S = 2.0       # (12-17 audit 8d4d4fb: it moved every cancel time, and the day of the daily loss, at once)
 CLOCK_READINGS = 8        # the CLOB's time read up to this many times a check, CLOCK_SPACING_S apart (its answer is in
 CLOCK_SPACING_S = 0.13    # whole seconds: readings at other points of the second narrow down where in it the CLOB is)...
 CLOCK_NARROW_S = 0.5      # ...until the difference is known to within this
@@ -234,6 +237,10 @@ TOKEN_RETRY_PUSHED_S = 0.5  # a V2 token refused although Polymarket has announc
 PUSH_KEPT_S = 3600        # an announcement is remembered until its window started this long ago
 PUSH_AHEAD_S = 2 * 86400  # an announcement of a window starting further ahead than this is not taken (12-16: any start
                           # was, however far, and kept as long: the feed's far end could fill the memory)
+LOOKUPS_10S = 60          # announced windows no scan has found, read at once (look_up_announced) at most this many in 10 s:
+                          # Gamma's other reads beside GAMMA_BUDGET_10S. A round of openings announces one window a market
+                          # (59 at most); the rest are left to the scans, the announcement kept (12-17 audit 8d4d4fb: a frame
+                          # of a thousand started a thousand reads, past Gamma's 300 in 10 s, and its 429 held every read)
 HEAVY_AT_ONCE = 2         # reports worked out in threads at once (Engine.heavy)
 FEED_DOWN_S = 600         # the public feed down, or connected and announcing nothing, this long: said once, and its return
 PUSH_EARLY_S = 60         # an announcement heard longer than this before the window's opening was seen does not send its
@@ -349,6 +356,8 @@ class Engine:
         if hasattr(exchange, "wanted") and exchange.wanted is None:   # and whether a record is still quoted (_post)
             exchange.wanted = self.still_quoted
         self.skew = 0.0
+        self.skew_taken = False               # a clock check's difference taken (the first is taken as it is)...
+        self.skew_pending: float | None = None   # ...and one that jumped from it, till the next check finds it again
         self.listings: dict[str, mk.Listing] = {}
         self.skipped: dict[str, tuple[float, str]] = {}
         self.queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
@@ -386,6 +395,8 @@ class Engine:
         self.firm_until: dict[str, float] = {}   # slug -> the end of a firm wait it is parked for (Hold.firm)
         self.push_lags: collections.deque = collections.deque(maxlen=50)   # the announcement - the opening seen
         self.lookups: set[asyncio.Task] = set()   # announced windows of ours not found yet, being read (read_announced)
+        self.lookup_times: collections.deque = collections.deque()   # ...when each of the last 10 s was begun (LOOKUPS_10S)
+        self.lookups_capped_at = float("-inf")    # ...and when one was last left to the scans for that (said once in 10 s)
         self.snapshot: dict[str, Row] = {}
         self.snapshot_at = 0.0
         self.snapshot_took = 0.0
@@ -1481,10 +1492,6 @@ class Engine:
             return False
         if have <= 0 or need <= 0:
             return False
-        # against the exchange's own balance, in dollars (its figures pUSD, or millionths of it: told apart by the bot's
-        # balance). 12-17 review: divided by the bot's, read every 30 s, a burst of fills since left it far above the
-        # exchange's, and this market's own check read as the account's: the funds were taken for shared for a day
-        balance = have / (D(1_000_000) if have > self.balance * 1000 else D(1))
         order = dnum(q["price"]) * dnum(q["shares"])
         # the request's answers applied so far (apply_placed) are not saved yet: reserved() worked out afresh, as
         # market_rests() is (audit f5e3843: as kept from before them, it counted this order, refused, as being placed and
@@ -1492,8 +1499,24 @@ class Engine:
         # refused, read as twice this market's, as if the exchange had other markets' orders to count; with the
         # exchange's balance below the bot's, the funds were taken for shared on one market's refusal, for a day)
         self.version += 1
+        top = self.reserved() + self.unmanaged_usd() + order   # every open BUY of the account known, this order with them
+        # against the exchange's own balance, in dollars. 12-17 review: divided by the bot's, read every 30 s, a burst
+        # of fills since left it far above the exchange's, and this market's own check read as the account's: the funds
+        # were taken for shared for a day. Its figures are pUSD, or millionths of it: a figure with a fraction is pUSD
+        # (millionths are whole); whole ones are told by this order, which `need` counts: in millionths at least its
+        # dollars a million times over, in pUSD no more than every open BUY the bot knows of, ten times over. Only where
+        # both fit (a tiny order beside a vast book), by the bot's balance (12-17 audit 8d4d4fb: told by it alone, an
+        # exchange balance under a thousandth of it, $0.50 in millionths after a drained account's $1000, read as
+        # $500,000, and this market's own check was taken for the account's)
+        if have != have.to_integral_value() or need != need.to_integral_value():
+            millionths = False
+        else:
+            millionths = need * 2 >= order * 1_000_000
+            if millionths and need <= top * 10:
+                millionths = have > self.balance * 1000
+        balance = have / (D(1_000_000) if millionths else D(1))
         market = (self.market_rests(q["slug"]) + self.unmanaged_usd(q["condition_id"]) + order) / balance
-        account = (self.reserved() + self.unmanaged_usd() + order) / balance
+        account = top / balance
         seen = need / have   # in the exchange's own units on both sides: what it counted, in balances
         if account < 2 * market or seen * seen < market * account:   # not told apart, or nearer this market's own
             return False
@@ -1953,13 +1976,17 @@ class Engine:
         return out
 
     def unsure_ghost(self, slug: str, level: int) -> bool:
-        """Whether a send of this level that timed out (UNSURE_SENDS: judged refused, yet it may rest) is not answered for
-        yet: its hash is cancelled till the exchange says what became of it (ghost_pass, every SWEEP_EVERY_S). The level
-        is not placed again meanwhile (12-17 review: placed again after the hold, a second order could rest beside the
-        first till its cancel was answered). The refusals said before any processing (a 429, the market not open yet)
-        hold nothing: placed again as soon as they may."""
+        """Whether a send of this level that timed out (UNSURE_SENDS: judged refused, yet it may rest) is not settled
+        yet: its hash is cancelled till the exchange says what became of it (ghost_pass, every SWEEP_EVERY_S), then what
+        it bought is read (read_answered_ghosts). The level is not placed again meanwhile (12-17 review: placed again
+        after the hold, a second order could rest beside the first till its cancel was answered; 12-17 audit 8d4d4fb:
+        placed again once the cancel was answered, before the read, a first one that had filled was bought again in
+        full). Read, the ghost is gone: nothing bought, the level is placed again at once; bought, its record is back,
+        filled (restore_ghost), and the level is not quoted again. A read that fails is asked again (backing off), the
+        level held till then, or till the window's new-order cutoff. The refusals said before any processing (a 429,
+        the market not open yet) hold nothing: placed again as soon as they may."""
         for g in self.ghosts.values():
-            if g.get("answered") or g.get("slug") != slug:
+            if g.get("slug") != slug:
                 continue
             rec = g.get("record") or {}
             if int(rec.get("level", -1)) == level and ((rec.get("orders") or {}).get(g.get("side")) or {}).get("code") in UNSURE_SENDS:
@@ -2014,15 +2041,24 @@ class Engine:
         """An announced window of ours that no scan has found (a market with trading hours after a weekend or a
         holiday, the first day after a restart; a listing late past the scans' watch): read at once by the direct path,
         then taken as any fresh listing, its first order without the fixed wait (the announcement is heard). Only a
-        window in its market's range and not set aside; nothing while stopping."""
+        window in its market's range and not set aside; nothing while stopping. At most LOOKUPS_10S in 10 s: the rest
+        are found by the scans, their first order without the fixed wait all the same (on_new_market kept them)."""
         key, start = mk.parse_slug(slug)
         if self.stop.is_set() or self.stopping or slug in self.skipped \
-                or start not in mk.window_starts(now, self.ms(key), key):
+                or not mk.in_range(start, now, self.ms(key), key):
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:   # no loop (a test calling this by hand): the scans find it
             return
+        while self.lookup_times and now - self.lookup_times[0] >= 10:
+            self.lookup_times.popleft()
+        if len(self.lookup_times) >= LOOKUPS_10S:
+            if now - self.lookups_capped_at >= 10:
+                self.lookups_capped_at = now
+                LOG.warning("交易所 10 秒内广播了 %d 个以上扫描还没找到的新市场：先读这 %d 个，其余等扫描找到", LOOKUPS_10S, LOOKUPS_10S)
+            return
+        self.lookup_times.append(now)
         task = loop.create_task(self.read_announced(slug))
         self.lookups.add(task)
         task.add_done_callback(self.lookups.discard)
@@ -2312,7 +2348,8 @@ class Engine:
             refused = next((by_ref.get(f"{q['key']}/{side}") for side in mk.SIDES
                             if (by_ref.get(f"{q['key']}/{side}") or Placed("", "")).status in ("rejected", "not_sent")
                             and (by_ref.get(f"{q['key']}/{side}") or Placed("", "")).code), None)
-            if refused is not None:
+            if refused is not None and refused.code != "withdrawn":   # kept back by the bot itself (still_quoted, on a
+                # record still active: paused, stopping or blocked as it was to go), not refused: not in /rejects
                 self.log_refusal(listing, q, refused, done, rush=rush and refused.code == "rate_limited")
             if states <= {"not_sent", "rejected"} and all(retryable(c) for c in codes):
                 prev = self.refused_at.get(slug)
@@ -2394,7 +2431,10 @@ class Engine:
         whose cancel time has come, or that a risk limit reached withdraws, before the cancel pass got to it (it runs a
         second apart at most, and a slow one later still: 12-17, such an order went out and rested until the pass):
         its record is closed here as the pass would close it (at its cancel time: cancel_due), and the answer handled
-        as for any record withdrawn while its orders waited."""
+        as for any record withdrawn while its orders waited. Nothing goes while stopping, paused or blocked (12-17
+        audit 8d4d4fb: those drop what waits as they begin, drop_unsent; this too, should one ever come first)."""
+        if self.stopping or self.paused or self.blocked:
+            return False
         q = self.ledger.rows.get(ref.rpartition("/")[0])
         if q is None or q["phase"] != "active":
             return False
@@ -2465,6 +2505,11 @@ class Engine:
                 self.learn_id_is_hash(r.order_id.lower() == r.hash.lower())
         elif r.status in ("rejected", "not_sent"):
             o["state"] = r.status
+            if r.status == "not_sent" and r.code in UNSURE_SENDS and r.sent and not o["hash"]:
+                # judged refused yet it may rest, and no hash to cancel and read it by (order_hash failed): kept on its
+                # record, unknown, looked for in the open orders by its look, its level held (12-17 audit 8d4d4fb:
+                # ghost_sent passed it over, the record was dropped and the level quoted again beside it)
+                o.update(state="unknown", unknown_at=at)
         else:  # unknown (or an answer this code does not know): looked for by its hash
             o.update(state="unknown", unknown_at=at)
 
@@ -2859,7 +2904,7 @@ class Engine:
                 for k in GONE_AFRESH:   # an earlier episode's reads (audit 96203d7)
                     o.pop(k, None)
                 o.update(state="gone", gone=now, read_at=now + (1 if late and said is not None else FINAL_DELAY_S),
-                         note=said if said is not None else "已撤")
+                         note=clip(said, 200) if said is not None else "已撤")   # as cancel_note (12-17 audit 8d4d4fb)
                 if q["phase"] == "closing" and q["reason"] == "到点撤单" and oid in r.canceled:
                     self.cancel_lags.append(q["start"] - now)
                     q["cancel_lead"] = round(q["start"] - now, 2)
@@ -3104,7 +3149,7 @@ class Engine:
             fills = await self.trades_of(q["condition_id"], since=float(q["expiration"]))
         except Exception as error:
             if now >= float(q["expiration"]) + UNVERIFIED_AFTER_S:
-                o.update(state="not_found", unverified=True, note=f"成交记录一直读不到（{error}）：按没有成交记下，请到 Polymarket 核对")
+                o.update(state="not_found", unverified=True, note=f"成交记录一直读不到（{clip(error, 200)}）：按没有成交记下，请到 Polymarket 核对")
                 self.problem(f"{mk.window_name(q['coin'], q['start'])} {mk.SIDES_CN[side]}方的成交读不到，请到 Polymarket 核对",
                              key="unverified")
             else:
@@ -3155,7 +3200,7 @@ class Engine:
             # its record unreadable this long and past its signed expiry, where it rests nowhere: what it bought is
             # read from the trades (audit 12-08: a GET refused in words of its own was asked for ever, the record
             # never closed nor settled, its cost held in the exposure for good)
-            row, unread = None, str(error) or type(error).__name__
+            row, unread = None, clip(error, 200) or type(error).__name__   # kept: blotted out (12-17 audit 8d4d4fb)
         if o["state"] != "gone":  # moved on while the answer came
             return
         if row is None:  # the CLOB has no record of it now: what it bought is in the trades
@@ -3280,12 +3325,14 @@ class Engine:
         # batch, and the rest (a window's deeper levels; the other windows, the funds shared) read as cancelled
         # elsewhere: three windows paused the bot and withdrew everything, the filled window's other side too. And an
         # order sent since does not count: placed in the room the gone orders left (deeper levels, windows waiting for
-        # room), it made the website's 取消所有 read as the balance
+        # room), it made the website's 取消所有 read as the balance. Nor one that never rested (refused, not sent, not
+        # found: 12-17 audit 8d4d4fb, a record taken over unsigned after a restart counted as resting)
         after = None if since is None else since - self.stale_after()
         need = sum((dnum(r["price"]) * max(D(0), dnum(r["shares"]) - dnum(o.get("filled")))
                     for r in (self.open_quotes() if shared else self.quotes_of(q["slug"]))
                     if r["phase"] == "active" or (after is not None and float(r.get("balance_gone") or "-inf") >= after)
-                    for o in r["orders"].values() if since is None or float(o.get("sent") or 0) <= since), D(0)) \
+                    for o in r["orders"].values() if o["state"] not in NEVER_PLACED
+                    and (since is None or float(o.get("sent") or 0) <= since)), D(0)) \
             + self.unmanaged_usd(None if shared else q["condition_id"])
         if self.balance is None or self.balance >= need:
             return ""
@@ -3601,7 +3648,11 @@ class Engine:
                 gone.append(q["key"])
         self.claims_missing = missing
         if gone:
-            self.ledger.mark_claimed(gone, CLAIMED_ELSEWHERE, now)
+            try:   # not written (a full disk): marked at a later read; read_claims never raises (12-17 audit 8d4d4fb: it
+                self.ledger.mark_claimed(gone, CLAIMED_ELSEWHERE, now)   # did, and the day's record and balance read failed)
+            except (sqlite3.Error, OSError) as error:
+                gone = []
+                self.write_failed(error)
         for q in late:
             q["claim_late_said"] = now
         if done or late:
@@ -4150,7 +4201,9 @@ class Engine:
         self.drop_unsent("已暂停")
         self.paused = True
         self.put("paused", "1")
-        self.pause_note = {"at": self.now(), "why": why, "detail": detail}
+        # an error's words in it blotted out as kept (12-17 audit 8d4d4fb: kept whole, a key changed since came out of
+        # the ledger and its exports; so the notes of mark_cancelled, unknown_expired and read_final)
+        self.pause_note = {"at": self.now(), "why": why, "detail": redact(detail)}
         self.put("pause_note", json.dumps(self.pause_note, ensure_ascii=False))
         LOG.warning("暂停：%s %s", why, detail)
         return self.close_all("暂停") if close else 0
@@ -4297,10 +4350,19 @@ class Engine:
         return n
 
     async def wind_down(self, tasks: list[asyncio.Task]) -> int:
-        """The exit, in order: nothing new is placed (hold() says stopping); the loops stop; a placement in flight gets
-        its answer before the workers stop (cut off mid-send, its orders could rest with no answer read); then, with
-        PREOPEN_CANCEL_ON_EXIT=on, everything is withdrawn. Returns how many orders may still rest."""
+        """The exit, in order: nothing new is placed (hold() says stopping) nor sent (what is signed and waits is
+        answered not sent); the loops stop; a placement in flight gets its answer before the workers stop (cut off
+        mid-send, its orders could rest with no answer read); then, with PREOPEN_CANCEL_ON_EXIT=on, everything is
+        withdrawn. Returns how many orders may still rest."""
         self.stopping = self.stopping or "程序退出"
+        # signed and not sent: not sent now, before anything is waited for (audit 12-07: the sender went on after the
+        # workers; audit 96203d7: the queue was sent while the exit waited for the requests in flight; 12-17 audit
+        # 8d4d4fb: and while it waited for the loops to stop, the feed's close up to a second). A request in flight
+        # still finishes, its answer read by its worker (let_placements_finish); cancels are not stopped
+        self.drop_unsent("程序退出")
+        stop = getattr(self.x, "stop_sending", None)
+        if callable(stop):
+            stop()
         for h in self.timers.values():
             h.cancel()
         workers = [t for t in tasks if t.get_name().startswith("worker")]
@@ -4313,12 +4375,6 @@ class Engine:
         for t in lookups:
             t.cancel()
         await asyncio.gather(*lookups, return_exceptions=True)
-        # signed and not sent: not sent now, before the requests in flight are waited for (audit 12-07: the sender went
-        # on after the workers; audit 96203d7: the queue was sent while the exit waited for the requests in flight)
-        self.drop_unsent("程序退出")
-        stop = getattr(self.x, "stop_sending", None)
-        if callable(stop):
-            stop()
         await self.let_placements_finish(PLACING_DRAIN_S)
         for t in workers:
             t.cancel()
@@ -4432,7 +4488,7 @@ class Engine:
         self.clock_at = self.now()   # checked at the start (run)
         while not self.stop.is_set():
             try:
-                if self.now() - self.clock_at > CLOCK_EVERY_S:
+                if self.now() - self.clock_at > (CLOCK_EVERY_S if self.skew_pending is None else CLOCK_CONFIRM_S):
                     self.clock_at = self.now()
                     await self.sync_clock()
                 await self.settle_pass()
@@ -4447,7 +4503,11 @@ class Engine:
                         self.notify(f"⚠️ 账本所在的磁盘只剩 {size[1] / 2**20:.0f} MB（账本 {size[0] / 2**20:.0f} MB）："
                                     "满了以后新单记不下来，会暂停新挂；在 Railway 给 /data 扩容", key="disk-low", every_s=86400)
                     self.prune_memory()
-                    n = self.ledger.archive_old(self.now())
+                    try:   # one transaction: nothing moved if it fails, tried again in an hour (12-17 audit 8d4d4fb: a
+                        n = self.ledger.archive_old(self.now())   # full disk was said as 结算循环出错, not as the ledger's)
+                    except (sqlite3.Error, OSError) as error:
+                        n = 0
+                        self.write_failed(error)
                     if n:
                         self.version += 1  # records left the working set: what is worked out per version is again
                         for key in [k for k in self.open_keys if k not in self.ledger.rows]:
@@ -4486,7 +4546,9 @@ class Engine:
         CLOCK_NARROW_S or CLOCK_READINGS of them. The difference in use is kept when it lies in that range, else the
         middle of the range is used. Audit 96203d7: read after the answer, its second taken as exact and a second's
         difference let pass, the clock could be up to two seconds behind, more than a 1 s gap between the cancel and
-        the expiry; one reading's second left up to a second. A reading hours off is not believed."""
+        the expiry; one reading's second left up to a second. A reading hours off is not believed. Once a difference is
+        taken, one that moves from it by more than CLOCK_JUMP_S is taken only when the next check (CLOCK_CONFIRM_S on)
+        finds it again: a machine clock that was stepped is followed a minute late, one odd answer not at all."""
         lo, hi, n, last = float("-inf"), float("inf"), 0, None
         for i in range(CLOCK_READINGS):
             if i:
@@ -4516,6 +4578,14 @@ class Engine:
         if abs(skew) > CLOCK_BELIEVED_S:
             self.problem(f"交易所报的时间和本机差 {skew:+.0f} 秒，不像真的，没有采用", key="clock-odd")
             return
+        if self.skew_taken and abs(skew - self.skew) > CLOCK_JUMP_S:
+            pending, self.skew_pending = self.skew_pending, skew
+            # not found so by the check before (within its own reading's width, the network slow): checked again
+            if pending is None or abs(skew - pending) > max(CLOCK_AGREE_S, hi - lo):
+                self.problem(f"交易所时间和本机的差突然从 {self.skew:+.1f} 秒变成 {skew:+.1f} 秒：先不改，"
+                             f"{CLOCK_CONFIRM_S} 秒后再对一次，还是这样才按它算", key="clock-jump")
+                return
+        self.skew_taken, self.skew_pending = True, None
         if abs(skew - self.skew) > 1.0:
             self.problem(f"本机时钟和 Polymarket 差 {skew:+.1f} 秒，按交易所时间算", key="clock")
         self.skew = skew
@@ -4548,31 +4618,15 @@ class Engine:
             return "程序正在退出，这一下没改绑：重启后页面还显示账本属于另一个账户时再点改绑"
         if not self.blocked:
             return "账本和当前账户一致，不用改绑"
-        try:  # the archive first: a failure leaves everything as it was
-            archived = self.ledger.mark_foreign()
-        except (sqlite3.Error, OSError) as error:
-            self.write_failed(error)
-            return f"改绑没完成：账本写不进去（{self.write_error}），什么都没改；腾出 /data 的空间后再点一次"
+        # one transaction (12-17 audit 8d4d4fb: six, and one failing after the first, a full disk, left the archive the
+        # other account's in a ledger still its): written all or none, the records in memory put back when none
         now = self.now()
         old = self.open_quotes()
-        for q in old:
-            for o in q["orders"].values():
-                if o["state"] not in ENDED:
-                    o.update(state="final", final_at=now, unverified=True, note=(o.get("note") or "") + "；旧账户的单，没有接管")
-            if q["phase"] in ("active", "closing"):
-                q.update(phase="closed", closed_at=now, reason=(q.get("reason") or "") + "（旧账户的记录）")
-        n = len(old)
-        # every record of the working set is the other account's, settled ones too: none counts in this account's
-        # day, risk or claims (audit 11-27: the settled ones were not marked, and their loss held the new account)
         everything = list(self.ledger.rows.values())
-        for q in everything:
-            q["foreign"] = True
-            if q.get("redeem") in ("pending", "retry", "failed", "manual"):
-                q["redeem"] = "none"   # its winnings are the other account's to claim
+        before = copy.deepcopy(everything)
         try:
-            self.save(*everything, strict=True)
-            self.ledger.put("ghosts", "{}")   # the other account's sends: not cancelled nor restored as this one's
-            self.ghosts = {}                  # (audit 12-07)
+            # the other account's sends: not cancelled nor restored as this one's (audit 12-07)
+            put = {"ghosts": "{}", "identity": self.x.identity()}
             if self.balance_log:
                 # the other account's daily balances: kept aside (for an audit), not this one's: its first day is
                 # recorded, and its next not compared with the other's total (audit 96203d7)
@@ -4581,13 +4635,39 @@ class Engine:
                 except ValueError:
                     aside = []
                 aside = (aside if isinstance(aside, list) else []) + self.balance_log
-                self.ledger.put("balance_log_other", json.dumps(aside[-BALANCE_LOG_KEPT:], ensure_ascii=False, separators=(",", ":")))
-                self.ledger.put("balance_log", "[]")
-                self.balance_log = []
-            self.ledger.put("identity", self.x.identity())
+                put["balance_log_other"] = json.dumps(aside[-BALANCE_LOG_KEPT:], ensure_ascii=False, separators=(",", ":"))
+                put["balance_log"] = "[]"
+            # the other account's too: the day its allowance was last said (the new account's not said for a day) and
+            # its refusals (/rejects); the exchange's rules learnt from them (funds_shared, order_limit, id_is_hash) kept
+            drop = ("allowance_said", "refusals")
+            for q in old:
+                for o in q["orders"].values():
+                    if o["state"] not in ENDED:
+                        o.update(state="final", final_at=now, unverified=True, note=(o.get("note") or "") + "；旧账户的单，没有接管")
+                if q["phase"] in ("active", "closing"):
+                    q.update(phase="closed", closed_at=now, reason=(q.get("reason") or "") + "（旧账户的记录）")
+            # every record of the working set is the other account's, settled ones too: none counts in this account's
+            # day, risk or claims (audit 11-27: the settled ones were not marked, and their loss held the new account)
+            for q in everything:
+                q["foreign"] = True
+                if q.get("redeem") in ("pending", "retry", "failed", "manual"):
+                    q["redeem"] = "none"   # its winnings are the other account's to claim
+            archived = self.ledger.rebind(everything, put, drop)
         except (sqlite3.Error, OSError) as error:
+            for q, was in zip(everything, before):
+                q.clear()
+                q.update(was)
             self.write_failed(error)
-            return f"改绑没完成：账本写不进去（{self.write_error}）；腾出 /data 的空间后再点一次"
+            return f"改绑没完成：账本写不进去（{self.write_error}），什么都没改；腾出 /data 的空间后再点一次"
+        n = len(old)
+        for k in (*put, *drop):
+            self.unsaved_kv.pop(k, None)   # written now: not written again as they were
+        self.ghosts, self.balance_log = {}, []
+        self.refusal_log.clear()
+        self.version += 1
+        for q in everything:
+            self._index(q)
+        self.write_worked()   # every record was written: what earlier failures left of the rest, written now
         self.notify(f"🛠 账本已改绑当前账户：{n} 条旧账户的记录不再接管（归档的 {archived} 条也不再计入复盘、不再领取），程序正在重启")
         self.restart = True
         self.stop.set()

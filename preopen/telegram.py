@@ -52,6 +52,9 @@ CONFIRM_RESUME = "resume!"  # ...and of resuming (the web page asks first too), 
 CONFIRM_TTL_S = 60        # a resume confirmed (tapped, or /resume! typed) later than this after it was offered or
                           # sent is refused: asked again (audit 12-08: a tap held back undid an emergency stop made after)
 REPORT_BUTTONS = ("set_", "chk_", "exp_", "rev_", "day_")   # buttons under a report: the report stays, the answer comes after it
+SET_CANCEL = "set_cancel_"  # the review's 改成开场前 X 秒撤单 (callback data set_cancel_<seconds>[_<market>])...
+REVIEW_APPLY_TTL_S = 3600   # ...tapped later than this after the review was sent is refused: a new /review offers it again
+                            # (12-17 audit 8d4d4fb: an old review's button, days later, applied its stale recommendation)
 CANCEL = "cancel"
 UPDATES_AT_ONCE = 4       # commands and taps handled at once: a slow one (an export, a withdrawal) does not hold the others
 UPDATES_WAITING = 50      # ...the others waiting their turn, in order; past that one is answered busy (never waited for)
@@ -85,6 +88,41 @@ class RetryAfter(RuntimeError):
         self.seconds = seconds
 
 
+class Outbox(asyncio.Queue):
+    """What waits to be sent (Telegram.sender: one a second, Telegram's flood waits waited out), in the order it came;
+    but an answer to the operator (put_first) goes ahead of the notices waiting, after the answers before it, and has
+    room of its own: the notices filling the outbox never drop it (12-17 audit 8d4d4fb: ⏸'s 确认 question, any
+    command's answer, waited behind every notice of a busy minute (many markets settled at once, fills, a flood wait)
+    and was dropped unsaid once they filled the outbox). Built on asyncio.Queue's own hooks (_init, _put, _get)."""
+
+    def _init(self, maxsize: int) -> None:
+        super()._init(maxsize)
+        self.answers = 0          # answers at the head of the queue
+        self.answering = False    # ...one being put now (put_first)
+
+    def full(self) -> bool:
+        return 0 < self.maxsize <= self.answers if self.answering else super().full()
+
+    def _put(self, item: Any) -> None:
+        if self.answering:
+            self._queue.insert(self.answers, item)
+            self.answers += 1
+        else:
+            super()._put(item)
+
+    def _get(self) -> Any:
+        self.answers = max(0, self.answers - 1)
+        return super()._get()
+
+    def put_first(self, item: Any) -> None:
+        """Put ahead of the notices waiting; QueueFull only once the answers alone fill the outbox's size."""
+        self.answering = True
+        try:
+            self.put_nowait(item)
+        finally:
+            self.answering = False
+
+
 @dataclass
 class Reply:
     text: str
@@ -111,7 +149,7 @@ class Telegram:
         self.admins = {str(a).strip() for a in (admins if admins is not None else [self.chat_id]) if str(a).strip().isdigit()}
         self.web_url = web_url
         self.http = http or httpx.AsyncClient(timeout=40)
-        self.outbox: asyncio.Queue[tuple[str, dict | None, tuple[str, bytes] | None]] = asyncio.Queue(maxsize=500)
+        self.outbox: Outbox = Outbox(maxsize=500)   # (text, markup, (file name, content) or None)
         self.files_out = 0   # files in the outbox or being sent: an urgent command's answer does not wait behind them
         self.offset = 0
         self.keyboard_sent = False
@@ -126,13 +164,19 @@ class Telegram:
                              [{"text": "🔐 登录记录"}]],
                 "resize_keyboard": True, "is_persistent": True}
 
-    def send(self, text: str, key: str = "", markup: dict | None = None) -> None:
+    def send(self, text: str, key: str = "", markup: dict | None = None, first: bool = False) -> None:
         """Queue a message (callable from any coroutine, never blocks). The first message of a process brings the
-        keyboard along, so a restart refreshes it."""
+        keyboard along, so a restart refreshes it. `first`: an answer to the operator's command or tap, sent before
+        the notices waiting (Outbox.put_first; its files keep their turn among the notices: an upload never holds back
+        the alerts queued before it)."""
         if markup is None and not self.keyboard_sent:
             markup, self.keyboard_sent = self.keyboard(), True
+        item = (redact(text)[:MAX_LEN], markup, None)   # a secret an error quotes never goes out
         try:
-            self.outbox.put_nowait((redact(text)[:MAX_LEN], markup, None))   # a secret an error quotes never goes out
+            if first:
+                self.outbox.put_first(item)
+            else:
+                self.outbox.put_nowait(item)
         except asyncio.QueueFull:
             LOG.warning("Telegram 发件队列满，丢弃：%s", clip(text, 80))
 
@@ -167,9 +211,9 @@ class Telegram:
         return text.replace(self.token, "<TELEGRAM_BOT_TOKEN>") if self.token else text
 
     async def _post(self, method: str, **payload: Any) -> Any:
-        for field in ("text", "caption"):   # whatever is said, a tap's answer too (audit 12-09: only send() blotted out)
-            if isinstance(payload.get(field), str):
-                payload[field] = redact(payload[field])
+        for field in ("text", "caption"):   # whatever is said, a tap's answer too (audit 12-09: only send() blotted out);
+            if isinstance(payload.get(field), str):   # half a character as ? (12-17 audit 8d4d4fb: the message was dropped)
+                payload[field] = redact(payload[field]).encode("utf-8", "replace").decode("utf-8")
         r = await self.http.post(f"{API}/bot{self.token}/{method}", json=payload)
         data = r.json()
         if not data.get("ok"):
@@ -235,14 +279,14 @@ class Telegram:
     async def send_now(self, text: str, markup: dict) -> None:
         """A message sent at once, not through the outbox: an urgent command's answer while a file is in the outbox or
         being sent (audit f5e3843: an export's upload, up to 120 s a try and three tries, held ⏸'s 确认 question back
-        that long, and the pause with it). Queued as any when Telegram refuses it here (its flood control: the
-        sender waits it out)."""
+        that long, and the pause with it). Queued when Telegram refuses it here (its flood control: the sender waits
+        it out), ahead of the notices waiting (12-17 audit 8d4d4fb: behind them)."""
         try:
             await self._post("sendMessage", chat_id=self.chat(), text=redact(text)[:MAX_LEN], disable_web_page_preview=True,
                              reply_markup=markup)
         except Exception as error:
             LOG.warning("Telegram 发送失败，改为排队发：%s", self.scrub(error))
-            self.send(text, markup=markup)
+            self.send(text, markup=markup, first=True)
 
     def allowed(self, chat: dict | None, user: dict | None) -> bool:
         """The admin chat, and in it an admin: a group's other members (and anyone elsewhere) are ignored."""
@@ -262,7 +306,7 @@ class Telegram:
         if cmd.startswith("/" + CONFIRM_RESUME) and age > CONFIRM_TTL_S:   # typed long ago (the bot was down, a restart):
             # not now; with a pause's mark typed too (audit 12-09: only the bare /resume! was held to the time)
             self.send(f"没恢复：这条 /{CONFIRM_RESUME} 是 {age / 60:.0f} 分钟前发的，过期了。要恢复请重新发 /resume",
-                      markup=self.keyboard())
+                      markup=self.keyboard(), first=True)
             return
         try:
             reply = await handle(cmd, parts[1:])
@@ -273,19 +317,23 @@ class Telegram:
             reply = Reply(reply)
         if reply and reply.text and self.files_out and self.urgent({"message": msg}):
             await self.send_now(reply.text, reply.markup or self.keyboard())   # not behind a file (audit f5e3843)
-        elif reply and reply.text:
-            self.send(reply.text, markup=reply.markup or self.keyboard())
+        elif reply and reply.text:   # ahead of the notices waiting (12-17 audit 8d4d4fb)
+            self.send(reply.text, markup=reply.markup or self.keyboard(), first=True)
         for name, data in (reply.files if reply else []):
             self.send_file(name, data)
 
     def stale(self, data: str, msg: dict) -> str:
         """Why a resume confirmation is not taken ("" when it is): offered by a version before the confirmations
-        named their pause, or offered more than CONFIRM_TTL_S ago (the message's own date)."""
+        named their pause, or offered more than CONFIRM_TTL_S ago (the message's own date); nor the review's cancel-time
+        button more than REVIEW_APPLY_TTL_S after the review (a message too old for Telegram to give its date: old)."""
+        age = time.time() - float(msg.get("date") or 0)
+        if data.startswith(SET_CANCEL):
+            return (f"没改：这条复盘超过 {REVIEW_APPLY_TTL_S // 60} 分钟了，里面的建议可能已经变了。"
+                    "要改请重新发 /review，按新复盘下面的按钮") if age > REVIEW_APPLY_TTL_S else ""
         if not data.startswith(CONFIRM_RESUME):
             return ""
         if data == CONFIRM_RESUME:
             return "没恢复：这个确认按钮是旧版本的，过期了。要恢复请重新发 /resume"
-        age = time.time() - float(msg.get("date") or 0)
         if age > CONFIRM_TTL_S:
             return f"没恢复：这个确认是 {age / 60:.0f} 分钟前的，过期了（{CONFIRM_TTL_S} 秒内有效）。要恢复请重新发 /resume"
         return ""
@@ -357,8 +405,8 @@ class Telegram:
         try:
             if report:
                 # a button under a report (the review, the export's choice): the report stays, its buttons gone, the
-                # result comes as a message of its own (with its own buttons and files)
-                self.send(result, markup=markup)
+                # result comes as a message of its own (with its own buttons and files), ahead of the notices waiting
+                self.send(result, markup=markup, first=True)
                 for name, blob in files:
                     self.send_file(name, blob)
             elif mine and msg.get("message_id"):
@@ -435,7 +483,7 @@ class Telegram:
             if cb:
                 await self._post("answerCallbackQuery", callback_query_id=cb.get("id"), text="前面的请求还在处理，稍后再点")
             else:
-                self.send("前面的请求还在处理，这条没执行，稍后再发")
+                self.send("前面的请求还在处理，这条没执行，稍后再发", first=True)
         except Exception as error:
             LOG.warning("Telegram 应答失败：%s", self.scrub(error))
 

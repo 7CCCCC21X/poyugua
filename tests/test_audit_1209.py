@@ -88,7 +88,7 @@ class LiveHeldStartTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_off_on_the_page_still_switches(self):
         """Kept: the mode pinned for every other change, LIVE=off itself still withdraws and switches."""
-        ok, text = await self.c.change({"name": "LIVE", "value": "off"})
+        ok, text = await self.c.change({"name": "LIVE", "value": "off", "confirm_live": True})
         self.assertTrue(ok, text)
         self.assertEqual((self.withdrawn, self.e.restart), (["切换到模拟盘"], True))
         self.assertEqual(config.load_overrides(self.c.path), {"LIVE": "off"})

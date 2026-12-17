@@ -16,7 +16,9 @@ from .redact import redact
 
 MAX_ROWS = 1_048_576
 MAX_TEXT = 32_767
-ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")   # not allowed in XML 1.0
+# not allowed in XML 1.0; a lone surrogate (half a character, from a JSON answer cut in the middle of one) failed the
+# encoding of the whole workbook (12-17 audit 8d4d4fb)
+ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
 NAME_BAD = re.compile(r"[\[\]:*?/\\]")
 MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"

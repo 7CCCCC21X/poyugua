@@ -189,7 +189,7 @@ class GhostSwitchTest(unittest.IsolatedAsyncioTestCase):
         x.order = slow_order
         asyncio.get_running_loop().call_later(0.05, gate.set)
         c = Console(e, {**ENV, "POLY_PRIVATE_KEY": KEY, "PREOPEN_DB": db}, d / "c.json", {})
-        ok, text = await c.change({"name": "LIVE", "value": "off"})
+        ok, text = await c.change({"name": "LIVE", "value": "off", "confirm_live": True})
         self.assertTrue(ok, text)
         self.assertEqual(bought_by(e.ledger, hu), D(3))                   # was 0: switched with the read in flight
         await e.wind_down([])                                             # the restart's exit

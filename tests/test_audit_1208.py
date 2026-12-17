@@ -954,7 +954,7 @@ class ConsoleOpsTest(unittest.IsolatedAsyncioTestCase):
         async def withdraw(reason, deadline_s=60.0):
             raise RuntimeError("unexpected")
         e.withdraw_all = withdraw
-        ok, text = await c.change({"name": "LIVE", "value": "off"})   # was: RuntimeError
+        ok, text = await c.change({"name": "LIVE", "value": "off", "confirm_live": True})   # was: RuntimeError
         self.assertFalse(ok)
         self.assertIn("撤单时出错", text)
         self.assertEqual((e.stopping, e.paused, e.restart), ("", True, False))
@@ -970,7 +970,7 @@ class ConsoleOpsTest(unittest.IsolatedAsyncioTestCase):
             e.pause("Telegram 上点了 ⏸ 暂停")                          # meanwhile, from Telegram
             return 0
         e.withdraw_all = withdraw
-        ok, _ = await c.change({"name": "LIVE", "value": "off"})
+        ok, _ = await c.change({"name": "LIVE", "value": "off", "confirm_live": True})
         self.assertTrue(ok)
         self.assertEqual(e.ledger.get("paused"), "1")                     # was "0": the switch put back the pause before
         self.assertEqual(json.loads(e.ledger.get("pause_note"))["why"], "Telegram 上点了 ⏸ 暂停")

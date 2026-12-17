@@ -934,6 +934,8 @@ class RefusalWordsTest(unittest.IsolatedAsyncioTestCase):
                 await tick(e)
                 for _ in range(4):
                     await tick(e, 5)
+                    if e.ghost_reader is not None:   # its hashes' reads run beside the cancel loop: the level waits
+                        await e.ghost_reader          # for them (12-17 audit 8d4d4fb), not for the cancel's answer alone
                 (q,) = [q for q in quotes(e) if q["phase"] == "active"]
                 self.assertEqual({o["state"] for o in q["orders"].values()}, {"open"})
                 self.assertEqual(len(fake.live()), 2)

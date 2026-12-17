@@ -131,6 +131,16 @@ def window_starts(now: float, settings: Settings, key: str = "") -> list[int]:
     return out
 
 
+def in_range(start: int, now: float, settings: Settings, key: str = "") -> bool:
+    """Whether `start` is one of window_starts(now, settings, key), by the same rules without listing them (12-17 audit
+    8d4d4fb: an announcement was checked against the list of its market's range, 288 times on_weekend for a 5-minute
+    market: a frame of a thousand announcements held the loop 0.14 s)."""
+    period = period_of(key) if key else PERIOD_S
+    if start % period or not (int(now + settings.entry_s) // period + 1) * period <= start <= int(now + settings.ahead_s):
+        return False
+    return settings.quotes_weekend(key) or not on_weekend(start)
+
+
 def iso_ts(value: Any) -> float | None:
     """Epoch seconds of an ISO time as Gamma writes it ('2026-11-13T02:25:00Z', '2026-11-13 02:31:19+00')."""
     if not value or not isinstance(value, str):
@@ -240,6 +250,8 @@ def parse_listing(m: dict, coin: str, start: int, now: float = 0.0) -> tuple[Lis
     condition = str(m.get("conditionId") or "")
     if not (condition.startswith("0x") and len(condition) == 66):
         return None, "缺 conditionId"
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", condition[2:]):   # a bytes32: it goes into request paths and the cancels
+        return None, "conditionId 格式不对"                       # by market (12-17 audit 8d4d4fb: not checked)
     if m.get("closed") is True or m.get("archived") is True:
         return None, "已关闭"
     # `active` is false and `acceptingOrders` null for the first seconds of a listing (measured 11-13 03:17:30): not a

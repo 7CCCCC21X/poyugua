@@ -22,6 +22,7 @@ import stat
 import sys
 import threading
 import time
+import urllib.parse
 from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
@@ -63,6 +64,33 @@ def secrets_of(settings: config.Settings) -> list[str]:
             settings.telegram_token, settings.web_key]
 
 
+def proxy_secrets(env: dict[str, str]) -> list[str]:
+    """The user:password, and the password, of each proxy the environment names (every *_PROXY variable, any case:
+    httpx and websockets read them all through urllib), blotted out as the keys are (12-17 audit 8d4d4fb: not
+    registered; websockets quotes a proxy it cannot use whole, and one written without its scheme,
+    user:password@host:port, which httpx takes, went to the log and the feed's 🩺 line as it was: feed.error_text
+    cleans ://…@ alone)."""
+    words: list[str] = []
+    for name, value in env.items():
+        if name.lower().endswith("_proxy"):
+            userinfo = str(value or "").strip().split("://", 1)[-1].rpartition("@")[0]
+            password = userinfo.partition(":")[2]
+            words += [userinfo, password, urllib.parse.unquote(password)]
+    return words
+
+
+def unraisable(u: Any) -> None:
+    """sys.unraisablehook: an exception no one could catch (a __del__, a generator closed by the collector, an atexit
+    call) goes through the redacting log lines too (12-17 audit 8d4d4fb: the interpreter printed it to stderr as it
+    was). The object is named, not kept (keeping it would bring back what is being finalized)."""
+    try:
+        what = f"：{u.object!r}" if u.object is not None else ""
+    except Exception:
+        what = ""
+    LOG.error("被忽略的异常%s%s", f"（{u.err_msg}）" if u.err_msg else "", what,
+              exc_info=(u.exc_type, u.exc_value, u.exc_traceback) if u.exc_type is not None else None)
+
+
 def setup_logging(level: str, secrets: list[str] | None = None) -> None:
     fmt = "%(asctime)s %(levelname)s %(name)s: %(message)s"
     logging.basicConfig(level=getattr(logging, level, logging.INFO), format=fmt, stream=sys.stdout)
@@ -76,6 +104,7 @@ def setup_logging(level: str, secrets: list[str] | None = None) -> None:
     sys.excepthook = lambda kind, value, tb: LOG.critical("未处理的异常", exc_info=(kind, value, tb))
     threading.excepthook = lambda a: LOG.error("线程 %s 出错", getattr(a.thread, "name", "?"),
                                                exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
+    sys.unraisablehook = unraisable
 
 
 WEB_SECRET_MAX_BYTES = 256   # the sessions' signing secret as kept (64 hex digits): more is not read
@@ -847,7 +876,8 @@ def main(argv: list[str]) -> int:
     except config.ConfigError as error:
         print(f"设置有误：{error}", file=sys.stderr)
         return 2
-    setup_logging(base.log_level, secrets_of(base))   # keys are the environment's alone: the page sets none
+    # keys are the environment's alone (the page sets none), and so are the proxies' passwords
+    setup_logging(base.log_level, secrets_of(base) + proxy_secrets(env))
     tighten(base)
     lock = None
     if cmd == "run":
