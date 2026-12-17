@@ -66,6 +66,7 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
         from preopen.telegram import Telegram
         handle = main.commander(self.e.s, self.e, self.pub, self.c)
         self.assertEqual((self.e.s.cancel_s, self.e.s.entry_s), (60, 300))
+        ids = {o["id"] for q in quotes(self.e, phase="active") for o in q["orders"].values()}
         text = await handle("/set_cancel_300", [])
         self.assertIn("已改成开场前 5 分撤单", text)
         self.assertIn("距开场不足 6 分不再新挂", text)
@@ -73,11 +74,13 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.e.s.cancel_s, self.e.s.entry_s, self.e.s.expiry_s), (300, 360, 210))
         saved = config.load_overrides(self.path)                 # kept across restarts
         self.assertEqual((saved["PREOPEN_CANCEL_SECONDS"], saved["PREOPEN_EXPIRY_SECONDS"]), ("300", "210"))
-        for _ in range(4):                                       # cancelled, read back, quoted again
-            await tick(self.e, 6)
+        self.assertIn("已经挂着的单不重挂（保住排队位置），照新时间撤", text)
+        for _ in range(4):                                       # 12-17: not withdrawn and quoted again (the queue
+            await tick(self.e, 6)                                # place lost): what rests keeps its own expiry
         active = quotes(self.e, phase="active")
-        self.assertEqual(len(active), 4)                         # re-placed with the new expiry
-        self.assertEqual({q["expiration"] - q["start"] for q in active}, {60 - 210})
+        self.assertEqual(len(active), 4)
+        self.assertEqual({q["expiration"] - q["start"] for q in active}, {60 - 30})
+        self.assertLessEqual({o["id"] for q in active for o in q["orders"].values()}, ids)
 
         class Tg(Telegram):
             posts: list = []

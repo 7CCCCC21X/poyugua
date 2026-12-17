@@ -75,6 +75,16 @@ def loosened_text(old: config.Settings, new: config.Settings) -> str:
     return f"把{'、'.join(loose)}？风控放宽，保存后立即生效。" if loose else ""
 
 
+def kept_text(old_expiry: int, cancel: int) -> str:
+    """What a cancel-time change does to the orders already resting (12-17): not placed again (their queue place kept);
+    cancelled at the new time, their own expiry the old one (`old_expiry`, seconds before the start). When that comes
+    before the new cancel time (`cancel`), those windows end there."""
+    if old_expiry > cancel:
+        return (f"已经挂着的单不重挂（保住排队位置），它们还是在开场前 {journal.secs_label(old_expiry)}到期，"
+                "比新的撤单时间早，这些场次会在那时提前结束")
+    return f"已经挂着的单不重挂（保住排队位置），照新时间撤；万一撤单失败，按原来的开场前 {journal.secs_label(old_expiry)}到期"
+
+
 def crowd_text(old: config.Settings, new: config.Settings) -> str:
     """Said with a change that leaves the deepest levels' cancels a second or more behind the cancel time (many
     levels in many markets due within a second; config.cancel_crowd), and later than before it (12-08)."""
@@ -413,7 +423,8 @@ class Console:
         """The review's recommendation applied (the page's button, Telegram's): the cancel time with the times tied to
         it, checked and saved together: no new order within 60 s more than it, and the orders' own expiry close behind
         it (as far behind as it is now, 1 to 5 s, where the rules allow), so an order whose cancel fails still dies soon
-        after. A changed expiry re-places the resting orders (about a minute)."""
+        after. A changed expiry is the one of the orders placed from now on: the resting ones keep their queue place
+        and the expiry they were signed with (12-17: they were all withdrawn and placed again, at the back of the queue)."""
         if self.restarting():
             return False, self.restarting()
         if market:   # as written (btc15m, BTC 15分): its key, the times it trades by read under it (audit 12-09: the
@@ -434,7 +445,7 @@ class Console:
             return False, text
         notes = [f"距开场不足 {journal.secs_label(entry)}不再新挂"] if entry != s.entry_s else []
         if expiry != s.expiry_s:
-            notes.append(f"订单自己在开场前 {journal.secs_label(expiry)}到期（撤单万一失败也会失效），挂着的单按新到期时间重挂一遍，约 1 分钟")
+            notes.append(f"新挂的单在开场前 {journal.secs_label(expiry)}到期（撤单万一失败也会失效）；" + kept_text(s.expiry_s, seconds))
         if self.engine.hedges_kept:
             notes.append(f"{self.engine.hedges_kept} 场有成交，另一边留着配对（到撤单时间照常撤）")
         self.forget()

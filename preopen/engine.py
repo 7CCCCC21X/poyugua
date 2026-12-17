@@ -201,6 +201,7 @@ REFUSAL_HELP = {          # what an account-wide refusal means for the operator,
                               "过一会儿自动再试，一直这样就联系 Polymarket",
     "not_enough_allowance": "pUSD 授权不够（缺授权，或不是最大额度）：" + ALLOWANCE_HELP,
 }
+RUSH_WORKERS = 4          # a fresh window queued while every worker places another: this many more workers at most
 DEEP_AFTER_OPEN_S = 30    # a market just opened: only its nearest level goes at once (the race for the queue is at the
                           # best price); the deeper ones this long after the opening, so the opening burst stays small
                           # (11-17: seven coins x three levels x two sides = 42 orders in one instant, then 429s)
@@ -250,6 +251,12 @@ BOOK_WATCH_MAX_S = 900    # this often, for at most this long, and it is tried a
                           # engine does not know is refused whole, and the other windows' orders with it go again
 OPENINGS_KEPT = 120       # the latest fresh windows' openings kept: when each order request went and what it was answered
                           # (a few hours of them: the waits before the first order compared, openings_summary)
+LAG_TICK_S = 0.05         # the event loop's lateness: sampled this often (lag_loop)...
+LAG_KEPT_S = 600          # ...kept by the second this long (🩺: the longest in the last ten minutes)
+LAG_SLOW_MS = 20          # ...a sample later than this counted as a stall (a placement waited that long behind it)
+LAG_WARN_MS = 100         # ...🩺 marks the event loop ⚠️ from this longest lateness on
+LAG_MARKS = 1200          # ...and each sample of a millisecond or more kept (a minute of them at most): an opening's
+                          # own stalls told from the rest of its second (timing)
 OPENING_WATCH_S = 90      # ...for this long after the opening was seen
 OPENING_RUSH_S = 15       # a 429 this soon after a market was seen opening is the exchange's opening rush, not the bot's
                           # doing. 12-06, public market WebSocket beside a probe (BTC, ETH, three openings): the CLOB's
@@ -315,6 +322,18 @@ def longer(a: Hold | None, b: Hold) -> Hold:
     return a
 
 
+MS_PARTS = (("deliver", "广播送到 ", "广播 "), ("heard", "收到→开始下单 ", "下单 "), ("wait", "开始下单→发出 ", "发出 "),
+            ("rtt", "发出→答复 ", "答复 "), ("lag", "主循环卡 ", "卡 "))   # (key, in the summary, on an opening's line)
+
+
+def ms_text(ms: dict | None) -> str:
+    """An opening's first request in milliseconds (Engine.timing), for its 🩺 line, short (the summary line above says
+    each in full; the 🩺 text has to fit in one Telegram message): "" without."""
+    if not ms:
+        return ""
+    return "；毫秒：" + "，".join(f"{short}{ms[key]}" for key, _, short in MS_PARTS if key in ms)
+
+
 class Engine:
     def __init__(self, settings: Settings, exchange: Exchange, public: Any, ledger: Ledger,
                  notify: Callable[[str, str], None] | None = None, clock: Callable[[], float] = time.time):
@@ -333,6 +352,8 @@ class Engine:
         self.skipped: dict[str, tuple[float, str]] = {}
         self.queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
         self.queued: set[str] = set()
+        self.busy = 0                         # workers placing a window now
+        self.rushers: set[asyncio.Task] = set()   # one-window workers for a fresh window (rush)
         self.placing: set[str] = set()
         self.timers: dict[str, asyncio.TimerHandle] = {}
         self.by_slug: dict[str, set[str]] = collections.defaultdict(set)
@@ -354,6 +375,12 @@ class Engine:
         self.feed_down_at: float | None = None   # since when it has not been healthy (feed_watch)
         self.feed_said = False                # ...and that was said
         self.pushed: dict[str, float] = {}    # slug -> when Polymarket's announcement of its market was heard (on_new_market)
+        self.heard: dict[str, tuple[float, float | None]] = {}   # slug -> (time.monotonic() it was heard, how long the
+                                                                 # announcement took to come: its own time to heard, s)
+        self.lags: collections.deque = collections.deque(maxlen=LAG_KEPT_S)   # [second, the longest lateness in it (ms),
+                                                                              # samples later than LAG_SLOW_MS]
+        self.lag_marks: collections.deque = collections.deque(maxlen=LAG_MARKS)   # (time.monotonic() a late sample
+                                                                                  # woke, how late: ms)
         self.push_spent: set[str] = set()     # ...and a request that went after it was refused as not ready: used up
         self.firm_until: dict[str, float] = {}   # slug -> the end of a firm wait it is parked for (Hold.firm)
         self.push_lags: collections.deque = collections.deque(maxlen=50)   # the announcement - the opening seen
@@ -956,9 +983,10 @@ class Engine:
         left = self.cooldown_until - self.now()
         return min(HOLD_RETRY_S, left + WAIT_MARGIN_S) if left > 0 else HOLD_RETRY_S
 
-    def note_opening(self, listing: mk.Listing, sent: float, done: float, outcome: str) -> None:
+    def note_opening(self, listing: mk.Listing, sent: float, done: float, outcome: str, ms: dict | None = None) -> None:
         """A fresh window's order request, for /check's 最近开盘: sent and answered this long after its opening was
-        seen, and what the answer was. Only until its first level rests, or OPENING_WATCH_S on."""
+        seen, and what the answer was; `ms`: the request in milliseconds (timing). Only until its first level rests, or
+        OPENING_WATCH_S on."""
         o = self.openings.get(listing.slug)
         opened = float(o["opened"]) if o else listing.opened   # the first opening seen (a listing read afresh opens again)
         if not opened or done - opened > OPENING_WATCH_S:
@@ -974,8 +1002,74 @@ class Engine:
                 o["push"] = round(pushed - listing.opened, 1)                    # how long after the opening seen
         if o["rested"] is None and len(o["tries"]) < 30:
             o["tries"].append((round(sent - opened, 1), round(done - opened, 1), outcome))
+            if ms and "ms" not in o:   # the first request's: the race for the queue
+                o["ms"] = ms
             if outcome == "挂上":
                 o["rested"] = round(done - opened, 1)
+
+    def timing(self, slug: str, asked: float, answers: list[Placed]) -> dict[str, int]:
+        """A first level's request in milliseconds, for 🩺 最近开盘 (12-17 queue review): how long the announcement of its
+        market took to come (its own time to heard, by the machine's clock: "deliver"), heard to the placement asked
+        ("heard", when it was asked within 10 s of it), asked to its request sent (signing, the line of requests, the
+        bucket: "wait"), sent to answered ("rtt"), and the event loop's longest lateness meanwhile ("lag"). Empty for a
+        paper order not announced: no request, nothing heard."""
+        sent = min((r.sent_at for r in answers if r.sent_at), default=0.0)
+        answered = max((r.answered_at for r in answers if r.answered_at), default=0.0)
+        out: dict[str, int] = {}
+        heard = self.heard.get(slug)
+        since = asked
+        if heard is not None and 0 <= asked - heard[0] < 10:
+            since = heard[0]
+            out["heard"] = round((asked - heard[0]) * 1000)
+            if heard[1] is not None:
+                out["deliver"] = round(heard[1] * 1000)
+        if sent:
+            out["wait"] = round((sent - asked) * 1000)
+            if answered:
+                out["rtt"] = round((answered - sent) * 1000)
+        if out:   # a paper order has no request: nothing to time
+            out["lag"] = self.lag_max(since, answered or time.monotonic())
+        return out
+
+    async def lag_loop(self) -> None:
+        """The event loop's lateness, sampled every LAG_TICK_S: how long one step of the bot held every other up (a
+        reconcile pass, a report, an export), a market's first order among them. Kept by the second (lags)."""
+        while not self.stop.is_set():
+            began = time.monotonic()
+            await asyncio.sleep(LAG_TICK_S)
+            now = time.monotonic()
+            self.note_lag(now, (now - began - LAG_TICK_S) * 1000)
+
+    def note_lag(self, at: float, ms: float) -> None:
+        second, ms = int(at), max(0.0, ms)
+        if self.lags and self.lags[-1][0] == second:
+            last = self.lags[-1]
+            last[1] = max(last[1], ms)
+            last[2] += ms > LAG_SLOW_MS
+        else:
+            self.lags.append([second, ms, int(ms > LAG_SLOW_MS)])
+        if ms >= 1:
+            self.lag_marks.append((at, ms))
+
+    def lag_max(self, since: float, until: float) -> int:
+        """The longest stall (ms) of the event loop that overlapped `since` to `until` (time.monotonic()): a sample
+        `ms` late that woke `at` held the loop from at - ms to at."""
+        return round(max((ms for at, ms in self.lag_marks if at > since and at - ms / 1000 < until), default=0.0))
+
+    def lag_top(self) -> tuple[float, int] | None:
+        """The event loop's longest lateness (ms) in the last ten minutes, and how many samples were later than
+        LAG_SLOW_MS; None before any sample."""
+        since = int(time.monotonic()) - LAG_KEPT_S
+        kept = [(ms, slow) for second, ms, slow in self.lags if second >= since]
+        return (max(ms for ms, _ in kept), sum(slow for _, slow in kept)) if kept else None
+
+    def lag_text(self) -> str:
+        """For 🩺: lag_top in words ("" before any sample)."""
+        if (got := self.lag_top()) is None:
+            return ""
+        top, slow = got
+        return (f"最近 10 分钟最长卡 {top:.0f} 毫秒" + (f"，超过 {LAG_SLOW_MS} 毫秒 {slow} 次" if slow else "")
+                + "（卡着的时候新开盘的第一张单要等它）")
 
     def opening_watch(self, listing: mk.Listing, rested: bool, at: float) -> None:
         """A fresh window's nearest level after a request for it: said when it has not rested OPENING_LATE_S after the
@@ -1036,7 +1130,23 @@ class Engine:
             if ahead:
                 tail += f"，挂上时同价排在前面中位 {statistics.median(ahead):.0f} 份（{len(ahead)} 边读到）"
             lines.append(head + "：" + "，".join(parts) + tail)
+        if text := self.ms_summary():
+            lines.append(text)
         return lines
+
+    def ms_summary(self) -> str:
+        """The kept openings' first requests in milliseconds, medians (timing): "" before any."""
+        kept = [o["ms"] for o in self.openings.values() if o.get("ms")]
+        if not kept:
+            return ""
+        parts = []
+        for key, label, _ in MS_PARTS:
+            got = [m[key] for m in kept if key in m]
+            if got:
+                parts.append(f"{label}{statistics.median(got):.0f}")
+        slow = sum(1 for m in kept if m.get("lag", 0) > LAG_SLOW_MS)
+        return (f"首单毫秒中位（{len(kept)} 场）：" + "，".join(parts)
+                + (f"；{slow} 场发单时主循环卡了 {LAG_SLOW_MS} 毫秒以上" if slow else ""))
 
     def feed_watch(self) -> None:
         """The public feed down, or connected and announcing nothing, for FEED_DOWN_S: said once (12-16: 🩺 alone
@@ -1082,7 +1192,7 @@ class Engine:
             lines.append(f"  {mk.window_name(o['coin'], o['start'])} {'V2' if o['version'] == 'v2' else '旧'}"
                          f"（{mk.hms(o['opened'])} 开放{wait}）：{tries or '还没发单'}"
                          + (f"；挂上时同价排在前面 涨 {self.shares_text(ahead[0])} / 跌 {self.shares_text(ahead[1])} 份"
-                            if ahead else ""))
+                            if ahead else "") + ms_text(o.get("ms")))
         return lines
 
     @staticmethod
@@ -1627,6 +1737,7 @@ class Engine:
                               if (mk.parse_slug(slug) or ("", 0))[1] > now - 3600}
         self.pushed = {slug: at for slug, at in self.pushed.items() if (mk.parse_slug(slug) or ("", 0))[1] > now - PUSH_KEPT_S}
         self.push_spent &= self.pushed.keys()
+        self.heard = {slug: v for slug, v in self.heard.items() if slug in self.pushed}
         self.firm_until = {slug: until for slug, until in self.firm_until.items() if until > now}
 
     def sweep(self) -> None:
@@ -1701,11 +1812,11 @@ class Engine:
         self.budget_note = "；".join(parts)
 
     def priority(self, slug: str) -> tuple[int, int, int]:
-        """Fresh listings first (the queue's front), then the soonest; a window refused since the CLOB last accepted an
-        order goes after the others, so that another window tries first (a refusal that is the window's own is then told
-        apart from the account's)."""
+        """Windows in their opening's race first (the queue's front: racing, 12-17; a fresh listing alone before), then
+        the soonest; a window refused since the CLOB last accepted an order goes after the others, so that another window
+        tries first (a refusal that is the window's own is then told apart from the account's)."""
         listing = self.listings[slug]
-        fresh = listing.created is not None and self.now() - listing.created < ARM_FRESH_S
+        fresh = self.racing(listing)
         refused = self.refused_at.get(slug)
         later = 1 if refused is not None and refused >= self.accepted_at else 0
         return (later, 0 if fresh else 1, listing.start)
@@ -1717,7 +1828,37 @@ class Engine:
         if slug in self.queued or slug in self.placing or slug not in self.listings:
             return
         self.queued.add(slug)
-        self.queue.put_nowait((*self.priority(slug), slug))
+        rank = self.priority(slug)
+        self.queue.put_nowait((*rank, slug))
+        if rank[:2] == (0, 0) and self.busy >= self.s.workers:
+            self.rush()
+
+    def rush(self) -> None:
+        """A fresh window queued while every worker places another window (a settings change's re-placing, a restart, a
+        crowd of markets opening): one more worker takes the queue's front (fresh windows first), at most RUSH_WORKERS
+        at a time, so that a market's first order is signed and in the line at once instead of waiting for another
+        window's requests to be answered (12-17 queue review). Nothing without a running loop, or while stopping."""
+        if len(self.rushers) >= RUSH_WORKERS or self.stop.is_set() or self.stopping:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.rush_one(), name="worker-rush")
+        self.rushers.add(task)
+        task.add_done_callback(self.rushers.discard)
+
+    async def rush_one(self) -> None:
+        try:
+            item = self.queue.get_nowait()
+        except asyncio.QueueEmpty:   # a worker took it meanwhile
+            return
+        if tuple(item[:2]) != (0, 0):   # ...and the front is another window now: it waits for a worker
+            self.queue.put_nowait(item)
+            return
+        slug = item[-1]
+        self.queued.discard(slug)
+        await self.process(slug)
 
     def park(self, slug: str, delay: float | None) -> None:
         if slug in self.timers or delay is None:
@@ -1842,6 +1983,8 @@ class Engine:
         if not now < parsed[1] <= now + PUSH_AHEAD_S:
             return
         self.pushed[slug] = now
+        delay = time.time() - at if at > 0 else None   # as the feed measures it (its own time, the machine's clock)
+        self.heard[slug] = (time.monotonic(), delay if delay is not None and -5 < delay < 60 else None)
         listing = self.listings.get(slug)
         if listing is None:
             self.look_up_announced(slug, now)
@@ -1899,7 +2042,21 @@ class Engine:
         while not self.stop.is_set():
             *_, slug = await self.queue.get()
             self.queued.discard(slug)
-            await self.process(slug)
+            self.busy += 1
+            try:
+                await self.process(slug)
+            finally:
+                self.busy -= 1
+
+    def racing(self, listing: mk.Listing) -> bool:
+        """Whether a window is in its opening's race for the queue: its market listed, seen open or announced less than
+        ARM_FRESH_S ago. Its first level then goes before every other request waiting (OrderSpec.fresh)."""
+        now = self.now()
+        return any(t and now - float(t) < ARM_FRESH_S for t in (listing.created, listing.opened, self.pushed.get(listing.slug)))
+
+    def on_clob(self, slug: str) -> bool:
+        """Whether the matching engine has taken an order of this window (any level, any attempt): its tokens known."""
+        return any(o.get("id") for q in self.quotes_of(slug) for o in q["orders"].values())
 
     async def process(self, slug: str) -> Hold | None:
         """One queued window: placed, or held (parked for a retry, or left to the sweep)."""
@@ -1983,6 +2140,8 @@ class Engine:
         if now > listing.start - ms.entry_s:
             return None
         quotes, specs = [], []
+        fresh = self.racing(listing)   # its first level ahead of the other requests waiting; and, when the market may not
+        unsure = fresh and not self.announced(listing) and not self.on_clob(slug)   # be known yet, in a request alone
         for i in levels:
             lv = ms.levels[i]
             prev = self.current(slug, i, any_account=True)   # numbered past the other account's records: keys stay unique
@@ -1999,7 +2158,7 @@ class Engine:
             for side in mk.SIDES:
                 specs.append(OrderSpec(ref=f"{q['key']}/{side}", asset=listing.asset(side), price=lv.price, size=lv.shares,
                                        expiration=q["expiration"], neg_risk=listing.neg_risk, market=listing.condition_id,
-                                       level=i))
+                                       level=i, fresh=fresh and i == 0, unsure=unsure))
         try:
             self.save(*quotes, strict=True)  # durable before anything is signed: not written, nothing is sent
         except (sqlite3.Error, OSError):
@@ -2025,6 +2184,7 @@ class Engine:
                     touched[q["key"]] = q
             self.save(*touched.values(), strict=True)  # raised when not written: place() then sends nothing
             written = True
+        asked = time.monotonic()
         try:
             results = await self.x.place(specs, on_signed=on_signed)
         except Exception as error:  # the adapter raised: sent or not is known by whether the hashes were written
@@ -2043,7 +2203,8 @@ class Engine:
             self.note_opening(listing, now, done, "挂上" if bad is None else
                               f"429 等{bad.wait:g}秒" if bad.code == "rate_limited" else
                               {"token_not_ready": "不认代币", "market_not_ready": "没开放", "not_enough_balance": "余额不足"}.get(
-                                  bad.code, bad.code or bad.status) + (f" 等{bad.wait:g}秒" if bad.wait > 0 else ""))
+                                  bad.code, bad.code or bad.status) + (f" 等{bad.wait:g}秒" if bad.wait > 0 else ""),
+                              self.timing(slug, asked, first))
             self.opening_watch(listing, bad is None, done)
             if bad is None:
                 self.read_queue(listing, next(q for q in quotes if int(q["level"]) == 0), done)
@@ -3728,7 +3889,11 @@ class Engine:
 
     # ------------------------------------------------------------------ takeover
     def matches_settings(self, q: dict) -> str:
-        """Why a resting record no longer fits the settings ("" when it does)."""
+        """Why a resting record no longer fits the settings ("" when it does). The orders' own expiry is not compared
+        (12-17): a cancel-time change (the review's one tap moves the expiry with it) withdrew every resting window
+        without a fill and quoted it again at the back of the queue, a day of windows' queue places lost. The cancel goes
+        by the settings of now (cancel_pass); a resting order keeps the expiry it was signed with, the backstop of a
+        cancel that fails, and an order placed from now on is signed with the new one."""
         level, ms = int(q["level"]), self.ms(q["coin"])
         if q["coin"] not in self.s.coins:
             return "设置不同（不再挂这个市场）"
@@ -3737,8 +3902,6 @@ class Engine:
         lv = ms.levels[level]
         if dnum(q["price"]) != lv.price or dnum(q["shares"]) != lv.shares:
             return "设置不同（价格或份数）"
-        if int(q["expiration"]) != self.expiration(q["start"], q["coin"]):
-            return "设置不同（到期时间）"
         if q["start"] > self.now() + ms.ahead_s:
             return "设置不同（超出提前范围）"
         if level and ms.deep_ahead_s and q["start"] > self.now() + ms.deep_ahead_s:   # (audit 96203d7: lowering it left
@@ -4124,6 +4287,7 @@ class Engine:
             h.cancel()
         workers = [t for t in tasks if t.get_name().startswith("worker")]
         loops = [t for t in tasks if t not in workers]
+        workers += list(self.rushers)   # a fresh window's one-window worker: as the workers (its answer read first)
         for t in loops:
             t.cancel()
         await asyncio.gather(*loops, return_exceptions=True)
@@ -4437,6 +4601,7 @@ class Engine:
             self.problem(f"首次读账户失败：{error}")
         tasks = [asyncio.create_task(self.discovery_loop(), name="discovery"),
                  asyncio.create_task(self.scan_loop(), name="scan"),
+                 asyncio.create_task(self.lag_loop(), name="lag"),
                  cancel,
                  asyncio.create_task(self.reconcile_loop(), name="reconcile"),
                  asyncio.create_task(self.account_loop(), name="account"),
@@ -5078,6 +5243,8 @@ class Engine:
             lines.append(text)
         if self.ghosts:
             lines.append(f"ℹ️ 按哈希待撤（判为没发出的）：{len(self.ghosts)}")
+        if text := self.lag_text():
+            lines.append(("⚠️" if (self.lag_top() or (0, 0))[0] >= LAG_WARN_MS else "✅") + f" 主循环：{text}")
         if self.openings:
             lines.append("【最近开盘】看到开放后几秒发单→结果（挂上的括号里是挂上的秒数）")
             lines += ["  " + line for line in self.openings_summary()]

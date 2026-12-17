@@ -169,6 +169,22 @@ def batches(signed: list[tuple["OrderSpec", Any, str]]) -> list[list[tuple["Orde
     return out
 
 
+def lane(signed: list[tuple["OrderSpec", Any, str]]) -> int:
+    """A waiting request's place in the line (_submit; 12-17 queue review): 0 a first level in its opening's race
+    whose market the matching engine knows (announced, or an order of it taken), 1 one it may not know yet, 2 another
+    first level (a settings change's re-placing, a restart's), 3 deeper levels only. First come, first sent within one."""
+    specs = [spec for spec, _, _ in signed]
+    if any(s.fresh and not s.unsure for s in specs):
+        return 0
+    if any(s.fresh for s in specs):
+        return 1
+    return 2 if any(s.level == 0 for s in specs) else 3
+
+
+def unsure(signed: list[tuple["OrderSpec", Any, str]]) -> bool:
+    return any(spec.unsure for spec, _, _ in signed)
+
+
 @dataclass
 class OrderSpec:
     ref: str            # the caller's handle: <quote key>/<side>
@@ -180,6 +196,10 @@ class OrderSpec:
     market: str = ""    # the condition id (the paper book keeps it; the CLOB knows it from the token)
     level: int = 0      # the window's level (0: the first, nearest the money): a request with a first level goes ahead
                         # of the waiting requests of deeper levels only
+    fresh: bool = False   # a first level of a window in its opening's race for the queue: ahead of every other (lane)
+    unsure: bool = False  # its market may not be known to the matching engine yet (seen open, not announced, no order of
+                          # it taken): never in one request with the orders of windows that are (12-17: one "invalid
+                          # token id" refused the whole request, and each window was sent again, one after another)
 
 
 @dataclass
@@ -198,6 +218,8 @@ class Placed:
     http: int = 0               # the HTTP status of a refused request
     alone: bool = False         # the wait is this order's window's alone ("order timed out" for it), not the account's
     sent: bool = True           # False: not one byte of it was sent (a stop, an earlier batch refused): nothing rests
+    sent_at: float = 0.0        # time.monotonic() its request went out (0: none did), and its answer came: for 🩺 最近开盘
+    answered_at: float = 0.0
 
 
 @dataclass
@@ -711,23 +733,44 @@ class LiveExchange:
 
     async def _submit(self, signed: list[tuple[OrderSpec, Any, str]]) -> dict[str, Placed]:
         """Hand signed orders to the sender and wait for their answers. One POST of the account is in flight at a time;
-        orders signed meanwhile by the other workers wait and go together, up to 15 to a POST (a window's orders are
-        never split while they fit). Orders with a first level go ahead of those waiting with deeper levels only: a
-        market's first level is the race for the queue, and a window's deeper levels (up to 19, 38 orders, three POSTs)
-        must not hold another market's opening back (12-08)."""
+        orders signed meanwhile by the other workers wait and go together, up to 15 to a POST. A window's orders wait as
+        requests of their own (batches: a level's two orders always in one), in the line lane() gives: a market's first
+        level in its opening's race first, then other first levels, then deeper levels (12-08: a window's deeper levels,
+        up to 38 orders, held another market's opening back; 12-17: so did the requests of a window already being sent,
+        and the first levels of a settings change's re-placing, a whole day's windows of them)."""
         loop = asyncio.get_running_loop()
-        future: asyncio.Future = loop.create_future()
-        at = len(self._outbox)
-        if any(spec.level == 0 for spec, _, _ in signed):
-            at = next((i for i, (group, _) in enumerate(self._outbox) if all(spec.level > 0 for spec, _, _ in group)), at)
-        self._outbox.insert(at, (signed, future))
+        waiting: list[tuple[list[tuple[OrderSpec, Any, str]], asyncio.Future]] = []
+        for part in batches(signed):
+            future: asyncio.Future = loop.create_future()
+            at = lane(part)
+            index = next((i for i, (group, _) in enumerate(self._outbox) if lane(group) > at), len(self._outbox))
+            self._outbox.insert(index, (part, future))
+            waiting.append((part, future))
         if self._wake is None:
             self._wake = asyncio.Event()
         self._senders = [t for t in self._senders if not t.done()]
         while len(self._senders) < POSTS_IN_FLIGHT:
             self._senders.append(loop.create_task(self._sender(), name="order-sender"))
         self._wake.set()
-        return await future
+        out: dict[str, Placed] = {}
+        errors: list[tuple[list[tuple[OrderSpec, Any, str]], Exception]] = []
+        for part, future in waiting:
+            try:
+                out.update(await future)
+            except asyncio.CancelledError:   # the caller gave up (the exit): its requests not sent yet are not sent
+                for _, f in waiting:
+                    f.cancel()
+                raise
+            except Exception as error:   # that request blew up: sent or not, unknown; the window's others answered
+                errors.append((part, error))
+        if errors:
+            if len(errors) == len(waiting):
+                raise errors[0][1]
+            for part, error in errors:
+                LOG.error("下单请求异常（%d 张单，按哈希核对）：%s", len(part), error, exc_info=error)
+                for spec, o, h in part:
+                    out[spec.ref] = Placed(spec.ref, "unknown", code="exception", message=str(error), hash=h, salt=int(o.salt))
+        return out
 
     def drop_unsent(self, reason: str) -> int:
         """Orders signed and waiting for the sender (not one byte of them sent): answered not sent at once, so a pause,
@@ -759,8 +802,8 @@ class LiveExchange:
                 continue
             epoch = self._epoch   # a drop_unsent after this: what was taken is not sent
             groups = [self._outbox.pop(0)]
-            size = len(groups[0][0])
-            while self._outbox and size + len(self._outbox[0][0]) <= BATCH:
+            size, alone = len(groups[0][0]), unsure(groups[0][0])
+            while self._outbox and size + len(self._outbox[0][0]) <= BATCH and unsure(self._outbox[0][0]) == alone:
                 group = self._outbox.pop(0)
                 groups.append(group)
                 size += len(group[0])
@@ -813,7 +856,7 @@ class LiveExchange:
         the rest is not sent."""
         out: dict[str, Placed] = {}
         stopped: Placed | None = None
-        for signed in groups:
+        for signed in sorted(groups, key=lambda g: (unsure(g), lane(g))):   # the markets known to the engine first
             if stopped is not None:
                 out.update({spec.ref: not_sent_after(stopped, spec, o, h) for spec, o, h in signed})
                 continue
@@ -829,6 +872,7 @@ class LiveExchange:
         from polymarket import PolymarketError, RateLimitError, RequestRejectedError
         out: dict[str, Placed] = {}
         stopped: Placed | None = None
+        stamps: list[tuple[list[tuple[OrderSpec, Any, str]], float, float]] = []   # each request: sent, answered
         for batch in batches(signed):
             if stopped is not None:  # an earlier batch was refused before processing: the rest is not sent
                 for spec, o, h in batch:
@@ -871,6 +915,7 @@ class LiveExchange:
                 if not batch:
                     continue
             self.sent.append([time.monotonic(), len(batch), True])
+            began = time.monotonic()
             try:
                 responses = await self.client.post_orders([o for _, o, _ in batch])
             except RateLimitError as error:  # refused at the gate: nothing processed
@@ -916,6 +961,8 @@ class LiveExchange:
                     out[spec.ref] = Placed(spec.ref, status, code="transport", message=str(error) or type(error).__name__,
                                            hash=h, salt=int(o.salt))
                 continue
+            finally:
+                stamps.append((batch, began, time.monotonic()))
             if len(responses) != len(batch):
                 for spec, o, h in batch:
                     out[spec.ref] = Placed(spec.ref, "unknown", code="malformed", message=f"{len(responses)} 个应答对 {len(batch)} 张单",
@@ -960,6 +1007,10 @@ class LiveExchange:
                     r.message = f"下单超时被拒（连续第 {self._timeouts} 次）：{r.message}"
             else:
                 self._timeouts = 0
+        for batch, began, ended in stamps:
+            for spec, _, _ in batch:
+                if spec.ref in out:
+                    out[spec.ref].sent_at, out[spec.ref].answered_at = began, ended
         return out
 
     async def cancel(self, ids: list[str]) -> Cancelled:

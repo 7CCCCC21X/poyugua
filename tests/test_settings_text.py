@@ -43,7 +43,11 @@ class SettingsChangeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((r["resting"] - r["withdrawing"], r["withdrawing"]), (4 * len(friday), 4 * len(weekend)))
         await tick(e, 1)
         self.assertNotIn("正在撤", e.status_text())                                    # gone once cancelled
-        ok, text = await c.change({"name": "PREOPEN_EXPIRY_SECONDS", "value": "40"})   # every level of every window
+        ok, text = await c.change({"name": "PREOPEN_EXPIRY_SECONDS", "value": "40"})   # 12-17: what rests stays (its
+        self.assertTrue(ok, text)                                                       # queue place), only new orders
+        self.assertNotIn("重挂", text)                                                  # take the new expiry
+        self.assertNotIn("不再挂", text)
+        ok, text = await c.change({"name": "PREOPEN_PRICE_CENTS", "value": "48"})       # every window's first level
         self.assertIn(f"；{len(friday)} 场和新设置不符，撤掉后按新设置重挂", text)
         self.assertNotIn("不再挂", text)
 

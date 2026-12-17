@@ -47,9 +47,10 @@ async def settle_win(e, clock, pub, x, side="up", shares="10", result=("1", "0")
 
 class StateMachineTest(unittest.IsolatedAsyncioTestCase):
     async def test_1_new_settings_keep_the_other_side_of_a_half_filled_window(self):
-        """A tap on the review's 改成开场前 90 秒撤单 changes the orders' expiry, so no resting record fits any more.
-        The one whose up side was eaten whole keeps its down side resting: it pairs the fill, and a record with a fill
-        is never quoted again. The others are withdrawn and quoted afresh as before."""
+        """A tap on the review's 改成开场前 90 秒撤单 changes the orders' expiry: since 12-17 every record keeps resting
+        (its queue place), cancelled at the new time. A new price then leaves no resting record fitting. The one whose
+        up side was eaten whole keeps its down side resting: it pairs the fill, and a record with a fill is never quoted
+        again. The others are withdrawn and quoted afresh as before."""
         e, clock, pub, x = make_engine()
         pub.list_range(["btc"], mk.window_starts(clock.t, e.s)[:3])
         await tick(e)
@@ -61,6 +62,10 @@ class StateMachineTest(unittest.IsolatedAsyncioTestCase):
         c = Console(e, ENV, Path(tempfile.mkdtemp()) / "c.json", {})
         ok, text = await c.set_cancel(90, "网页复盘")
         self.assertTrue(ok)
+        self.assertEqual([q["phase"] for q in (half, untouched, partial)], ["active"] * 3)
+        self.assertNotIn("留着配对", text)                # nothing withdrawn: nothing to keep
+        ok, text = await c.change({"name": "PREOPEN_PRICE_CENTS", "value": "48"})
+        self.assertTrue(ok, text)
         self.assertEqual((half["phase"], half["orders"]["down"]["state"]), ("active", "open"))
         self.assertIn(half["orders"]["down"]["id"], x.book)
         self.assertIn("留着配对", half["note"])

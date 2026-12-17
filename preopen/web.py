@@ -3364,7 +3364,7 @@ function renderReplay(C) {
     ((C.losses || []).length ? `<br>亏在哪：${esc(C.losses.map((t) => `${t.bucket} ${t.pnl >= 0 ? "+" : ""}${t.pnl.toFixed(2)}（赢 ${(t.win_rate * 100).toFixed(0)}%，保本 ${(t.breakeven * 100).toFixed(0)}%）`).join("；"))}` : "") +
     (C.after_start || C.after_cancel ? `<br><span class="warn">⚠️ ${C.after_start} 笔开场后成交、${C.after_cancel} 笔撤单确认后成交：撤单或到期没及时生效</span>` : "") +
     punctualLine(C.punctual);
-  if (rec) $("cApply").onclick = () => act("set_cancel", `把${whose}撤单改成开场前 ${secsLabel(rec)}？距开场不足的时间和订单自己的到期时间会一起调整（和 Telegram 复盘的按钮一样），立即生效。`, {seconds: rec, market: target}).then((ok) => { if (ok) loadJournal({}, true); });
+  if (rec) $("cApply").onclick = () => act("set_cancel", `把${whose}撤单改成开场前 ${secsLabel(rec)}？距开场不足的时间和新挂订单的到期时间会一起调整（和 Telegram 复盘的按钮一样），已经挂着的单不重挂（保住排队位置），立即生效。`, {seconds: rec, market: target}).then((ok) => { if (ok) loadJournal({}, true); });
   const conf = C.confidence || {level: "低", notes: []};
   $("cConf").innerHTML = `可信度：<b class="${conf.level === "高" ? "good" : conf.level === "中" ? "" : "warn"}">${esc(conf.level)}</b>　<span class="muted">${esc(conf.notes.join("；"))}</span>`;
   const lateHtml = lateList(C.punctual), lateBox = $("cLate"), lateOpen = !!lateBox.querySelector("details[open]");
