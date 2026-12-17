@@ -395,40 +395,72 @@ def piece(pattern: str) -> str:
     return found.group(0)
 
 
-class RiskLimitPageTest(unittest.TestCase):
+class RiskLimitPageTest(unittest.IsolatedAsyncioTestCase):
+    """12-17: the question is worded by the server (Console.preview, the change's own path stopped before it saves),
+    in the one dialog that says everything a change does; the page asks for it before the change, in paper mode too
+    for a risk limit (confirmChange)."""
     def has(self, text: str) -> None:
         self.assertTrue(text in web.PAGE, f"the page has no: {text}")   # (assertIn would print the whole page)
 
     def test_a_loosened_limit_is_asked_first(self):
-        self.has("return change({name, value}, loosened(name, value));")   # was: change({name, value}), saved at once
+        self.has("LIMITS.includes(body.name) || LIMITS.includes(body.reset) || !!body.reset_all;")   # previewed in paper too
         self.has('const LIMITS = ["PREOPEN_MAX_OPEN_USD", "PREOPEN_MAX_EXPOSURE_USD", "PREOPEN_MAX_DAILY_LOSS_USD"];')
+        self.has("if (!(await confirmChange(body, question))) return false;")   # asked before it is sent
+
+    @staticmethod
+    async def questions(limit: str) -> dict[str, dict]:
+        """What the server answers the page's preview of each change below, the limit set to `limit`."""
+        env = {"PREOPEN_MARKETS": "btc,eth", "PREOPEN_AHEAD_MINUTES": "60", "PREOPEN_MAX_OPEN_USD": limit}
+        e, *_ = make_engine(settings(**{k: v for k, v in env.items()}))
+        c = Console(e, env, Path(tempfile.mkdtemp()) / "c.json", {})
+        bodies = [{"name": "PREOPEN_MAX_OPEN_USD", "value": v} for v in ("0", "500", "", "20", "100")]
+        bodies.append({"name": "PREOPEN_SHARES", "value": "100"})
+        out = {json.dumps(b, separators=(",", ":")): await c.preview(b) for b in bodies}
+        assert c.overrides == {} and e.s.max_open_usd == int(limit or 0)   # nothing saved by a preview
+        return out
+
+    async def test_the_question_a_loosened_limit_gets(self):
+        """0（不限）, a higher limit or an empty one asks; a lower limit, a first limit and any other setting do not."""
+        fifty, none = await self.questions("50"), await self.questions("0")
+        q = lambda answers, value, name="PREOPEN_MAX_OPEN_USD": answers[json.dumps({"name": name, "value": value}, separators=(",", ":"))]["question"]   # noqa: E731
+        self.assertEqual(q(fifty, "0"), "把「挂单合计上限（$）」从 50 $ 改成 0（不限）？风控放宽，保存后立即生效。")
+        self.assertIn("改成 500 $", q(fifty, "500"))
+        self.assertIn("改成 0（不限）", q(fifty, ""))                      # empty is the default: no limit
+        self.assertEqual((q(fifty, "20"), q(fifty, "100", "PREOPEN_SHARES"), q(none, "100")), ("", "", ""))
 
     @unittest.skipUnless(NODE, "node is not installed (the image has none)")
-    def test_what_is_asked_and_what_goes_at_once(self):
-        """The page's own saveSetting, change and loosened run on a stub settings page: 0（不限）, a higher limit or an
-        empty one asks (declined: nothing sent); a lower limit, a first limit and any other setting go at once."""
+    async def test_what_is_asked_and_what_goes_at_once(self):
+        """The page's own saveSetting, weighs, confirmChange, change and sendChange run on a stub page in paper mode,
+        the server's answers to the previews as Console.preview gives them: 0（不限）, a higher limit or an empty one asks
+        (declined: nothing sent); a lower limit, a first limit and any other setting go at once, the last unpreviewed."""
+        answers = {"50": await self.questions("50"), "0": await self.questions("0")}
         script = "\n".join([
-            piece(r"\nfunction optionLabel\(form, v\) \{.*?\n\}\n"),
             piece(r"\nasync function saveSetting\(name, value\) \{.*?\n\}\n"),
             piece(r"\nconst LIMITS = .*?;\n"),
-            piece(r"\nfunction loosened\(name, value\) \{.*?\n\}\n"),
-            piece(r"\nasync function change\(body, question\) \{.*?\n\}\n"),
+            piece(r"\nconst weighs = .*?;\n"),
+            piece(r"\nasync function confirmChange\(body, question\) \{.*?\n\}\n"),
+            piece(r"\nlet writes = Promise\.resolve\(\);\n.*?\n  finally \{ writesOut--; writeSeq\+\+; \}\n\}\n"),
             """
-const asked = [], sent = [];
+const answers = %s;
+const asked = [], sent = [], previewed = [];
+let limit = "50";
 const ask = async (q) => { asked.push(q); return false; };
-const queueWrite = (fn) => fn();
-const sendChange = async (body) => { sent.push(body.name + "=" + body.value); return true; };
-const form = {kind: "number", unit: "$", zero: "不限"};
-const settingsData = {items: [{name: "PREOPEN_MAX_OPEN_USD", label: "挂单合计上限（$）", value: "50", form},
-                              {name: "PREOPEN_SHARES", label: "份数", value: "10", form: {kind: "number", unit: "份"}}]};
+const native = false, state = {report: {live: false}}, LOST = "lost";
+const toast = () => {}, showSettings = () => {}, said = (r) => ({ok: r.status === 200, text: ""});
+const api = async (path, opts) => {
+  const body = JSON.parse(opts.body);
+  if (path === "/api/settings/preview") { previewed.push(body.name); const a = answers[limit][JSON.stringify(body)]; return {status: a.ok ? 200 : 400, data: a}; }
+  sent.push(body.name + "=" + body.value); return {status: 200, data: {ok: true}};
+};
+const settingsData = {live: false, items: []};
 (async () => {
   for (const v of ["0", "500", "", "20"]) await saveSetting("PREOPEN_MAX_OPEN_USD", v);
   await saveSetting("PREOPEN_SHARES", "100");
-  settingsData.items[0].value = "0";
+  limit = "0";
   await saveSetting("PREOPEN_MAX_OPEN_USD", "100");
-  console.log(JSON.stringify({asked, sent}));
+  console.log(JSON.stringify({asked, sent, previewed}));
 })();
-"""])
+""" % json.dumps(answers, ensure_ascii=False)])
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "page.js"
             path.write_text(script, encoding="utf-8")
@@ -440,6 +472,7 @@ const settingsData = {items: [{name: "PREOPEN_MAX_OPEN_USD", label: "挂单合�
         self.assertEqual(out["asked"][0], "把「挂单合计上限（$）」从 50 $ 改成 0（不限）？风控放宽，保存后立即生效。")
         self.assertIn("改成 500 $", out["asked"][1])
         self.assertIn("改成 0（不限）", out["asked"][2])                         # empty is the default: no limit
+        self.assertNotIn("PREOPEN_SHARES", out["previewed"])                   # paper mode: only a limit is previewed
 
 
 if __name__ == "__main__":

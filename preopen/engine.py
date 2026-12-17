@@ -26,6 +26,7 @@ import asyncio
 import bisect
 import collections
 import contextlib
+import copy
 import heapq
 import json
 import logging
@@ -3676,12 +3677,37 @@ class Engine:
         one-sided for good (audit 11-27: a tap on the review's 改成开场前 X 秒撤单 did that to every half-filled
         window). Such a record keeps resting as it is, until the cancel time."""
         why = self.matches_settings(q)
-        if why and any(dnum(o.get("filled")) > 0 for o in q["orders"].values()) \
-                and q["key"] not in {r["key"] for r in self.risk_withdrawals(q["slug"])}:
+        if why and self.pairs_only(q):
             q["note"] = f"{why}，但这一档有成交，另一边留着配对，到撤单时间照常撤"
             self.hedges_kept += 1
             return ""
         return why
+
+    def pairs_only(self, q: dict) -> bool:
+        """A record with a fill of which nothing could add one-sided shares (risk_withdrawals leaves it): new settings
+        leave it resting (settings_withdraw, and its dry run settings_preview)."""
+        return any(dnum(o.get("filled")) > 0 for o in q["orders"].values()) \
+            and q["key"] not in {r["key"] for r in self.risk_withdrawals(q["slug"])}
+
+    def settings_preview(self, new: Settings) -> dict[str, Any]:
+        """What apply_settings(new) would withdraw now, nothing done (12-17: the page asks before a change in live
+        trading): the windows it would quote again under `new` (their queue place lost), those it would not quote again
+        now (NOT_REQUOTED, with why: levels by reason), and the levels in all, by settings_withdraw's rule without its
+        notes and counts. Read through a shallow copy of the engine that trades by `new`: self.s itself is never
+        swapped, so an export reading it in a thread meanwhile (export.from_engine) sees the settings in force. What is
+        called on the copy only reads (matches_settings, expiration, for_market, risk_withdrawals)."""
+        view = copy.copy(self)
+        view.s = new
+        requote, dropped, reasons, levels = set(), set(), collections.Counter(), 0
+        for q in self.open_quotes():
+            if q["phase"] != "active" or not (why := view.matches_settings(q)) or view.pairs_only(q):
+                continue
+            levels += 1
+            gone = NOT_REQUOTED.get(why)
+            (dropped if gone else requote).add(q["slug"])
+            if gone:
+                reasons[gone] += 1
+        return {"requote": sorted(requote), "dropped": sorted(dropped), "reasons": dict(reasons), "levels": levels}
 
     def take_over(self) -> tuple[int, int]:
         """The records left open by the last process, taken over: written in one go (audit 12-09: one write each, 1.7 s
@@ -4584,6 +4610,13 @@ class Engine:
             "redeem": q.get("redeem") or "", "redeem_error": q.get("redeem_error") or "",
             **dict(zip(("claim", "claim_note"), self.claim_shown(q, now))),   # what the 领取 column shows
         } for q in filled[:30]]
+        slots = self.slots()   # the exchange's open-order limit, while one is known: how many rest under it, the room
+        limit = None if slots is None else {
+            "limit": int(self.order_limit["limit"]), "open": self.open_count(), "room": slots, "margin": ORDER_LIMIT_MARGIN,
+            "at": mk.hm(float(self.order_limit.get("at") or now)), "until": mk.hm(float(self.order_limit.get("until") or now))}
+        # how long the new-market push has been of no use (None: fine, or not used): connected and quiet counts as down
+        feed_down = round(now - (self.feed_down_at or now)) if self.feed is not None and self.s.open_push \
+            and not self.feed.healthy() else None
         return {
             "now": now, "now_text": mk.hms(now), "mode": self.s.mode(), "live": bool(self.x.live), "paused": self.paused,
             "pause_mark": self.pause_mark(),   # which pause (the page's resume names it)
@@ -4623,6 +4656,12 @@ class Engine:
             "cooldown": self.cooldown_reason if now < self.cooldown_until else "",
             "cooldown_pause": now < self.cooldown_until and self.cooldown_code in PAUSE_CODES,
             "feed": self.feed_text(),
+            # the overview's health strip (12-17): what 🩺 says of these, for the page to show at a glance
+            "v2": self.v2_blocked(),   # why the V2 markets are not quoted ("" when they may be)
+            "order_limit": limit, "feed_down": feed_down,
+            "refused_hour": sum(g["count"] for g in refusals.summary(self.refusal_log, now, 1) if g["code"] != refusals.RUSH),
+            "balance_stale": bool(self.balance_at) and now - self.balance_at > BALANCE_STALE_S,
+            "snapshot_stale": bool(self.snapshot_at) and now - self.snapshot_at > self.stale_after(),
             "snapshot_age": round(now - self.snapshot_at, 1) if self.snapshot_at else None,
             "queue": self.queue.qsize(), "waiting": len(self.timers), "placing": len(self.placing),
             "id_is_hash": self.id_is_hash, "tier": getattr(self.x, "tier", "") or "", "lead_h": round(self.lead / 3600, 2),

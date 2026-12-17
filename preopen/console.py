@@ -51,6 +51,30 @@ def settings_diff(old: config.Settings, new: config.Settings) -> list[str]:
                  if k in mine and b[k] != a[k]]
     return diff
 
+LIMIT_KEYS = ("PREOPEN_MAX_OPEN_USD", "PREOPEN_MAX_EXPOSURE_USD", "PREOPEN_MAX_DAILY_LOSS_USD")   # the risk limits
+
+
+def value_label(name: str, value: str) -> str:
+    """A value as the page shows it beside its setting (the page's optionLabel): 50 $, 0（不限）."""
+    form = config.CONTROL_FORMS.get(name, {})
+    if form.get("kind") == "number" and form.get("zero") and D(value or "0") == 0:
+        return f"0（{form['zero']}）"
+    option = next((o[1] for o in form.get("options") or () if o[0] == value), None)
+    if option is not None:
+        return option
+    return "（空）" if value == "" else value + (f" {form['unit']}" if form.get("unit") else "")
+
+
+def loosened_text(old: config.Settings, new: config.Settings) -> str:
+    """A risk limit loosened (to 0, no limit, or higher; one first set is not) as the question the page asked of it
+    (audit f5e3843), "" when none is. Worked out here since 12-17, so that one question says everything a change does."""
+    before, after = config.current_values(old), config.current_values(new)
+    labels = {k: label for k, label, _ in config.CONTROL_KEYS}
+    loose = [f"「{labels[k]}」从 {value_label(k, before[k])} 改成 {value_label(k, after[k])}" for k in LIMIT_KEYS
+             if D(before[k]) > 0 and (D(after[k]) == 0 or D(after[k]) > D(before[k]))]
+    return f"把{'、'.join(loose)}？风控放宽，保存后立即生效。" if loose else ""
+
+
 def crowd_text(old: config.Settings, new: config.Settings) -> str:
     """Said with a change that leaves the deepest levels' cancels a second or more behind the cancel time (many
     levels in many markets due within a second; config.cancel_crowd), and later than before it (12-08)."""
@@ -82,6 +106,8 @@ class Console:
         self._markets: tuple[float, list[str]] | None = None   # when, the markets with records
         self._writes = asyncio.Lock()   # the settings writes, one at a time: a mode switch waits ~45 s for its cancels,
                                         # and a second write meanwhile read and saved the half-made state
+        self.previewing = False   # a change worked out to be shown, not made (preview): it stops before anything is saved
+        self.previewed: str | None = None   # ...and what it would ask, once stopped there (stop_here)
 
     # ------------------------------------------------------------------ reads
     def report(self) -> dict[str, Any]:
@@ -447,6 +473,57 @@ class Console:
             self.overrides = trial
             return "；网页设置已存为 LIVE=on（这次启动是因为实盘还有挂单才按实盘的，以后启动也按实盘）"
 
+    async def preview(self, body: dict[str, Any]) -> dict[str, Any]:
+        """What a change from the page would do, nothing saved (12-17, POST /api/settings/preview: the page asks first
+        when it matters): {"ok", "question": what to ask ("" when nothing calls for it, see question), "text": why it
+        would be refused, in the change's own words}. The new settings come from the change's own path (_change,
+        change_market, change_many) stopped just before anything is saved (self.previewing), so the two never drift: a
+        new kind of change is previewed by going through change_many, or by returning stop_here() before it saves.
+        Under the writes' lock, as the change: after a write in progress, never in its middle. A change that came back
+        done without stopping changes nothing ("already so": nothing to ask); one that saved all the same is logged."""
+        async with self._writes:
+            self.previewing, self.previewed, before = True, None, dict(self.overrides)
+            try:
+                ok, said = await self._change(body)
+            finally:
+                self.previewing = False
+            if self.overrides != before:   # a way of saving that does not stop for a preview: a bug, said loudly
+                LOG.error("网页的预览把设置存下来了（%s）：这种修改在保存前要看 self.previewing", "、".join(sorted(body)))
+        return {"ok": ok, "question": (self.previewed or "") if ok else "", "text": "" if ok else said}
+
+    def stop_here(self, old: config.Settings, new: config.Settings) -> tuple[bool, str]:
+        """Where a change is saved, when it is only previewed: what it would ask, and nothing saved."""
+        self.previewed = self.question(old, new)
+        return True, self.previewed
+
+    def question(self, old: config.Settings, new: config.Settings) -> str:
+        """What the page asks before a change from `old` to `new` ("" when nothing calls for it): in live trading, the
+        resting windows it withdraws (quoted again under the new settings, their queue place lost; or not quoted again),
+        the markets it starts quoting with real money and the most a quoted market's window takes more; in either mode
+        a risk limit loosened (loosened_text). A switch of the mode is asked by the page itself (LIVE, a reset's)."""
+        live = []
+        if old.live and new.live:
+            w = self.engine.settings_preview(new)
+            again, gone, why = len(w["requote"]), len(w["dropped"]), "、".join(w["reasons"])
+            if again:
+                live.append(f"会撤掉 {again} 场挂着的单、按新设置重挂（排队位置从头来）"
+                            + (f"；另有 {gone} 场撤掉、不再挂（{why}）" if gone else ""))
+            elif gone:
+                live.append(f"会撤掉 {gone} 场挂着的单、不再挂（{why}）")
+            on = [mk.name_of(k) for k in new.coins if k not in old.coins]
+            if on:
+                live.append(f"开始在 {'、'.join(on[:3])}{'…' if len(on) > 3 else ''}"
+                            f"{f'（共 {len(on)} 个）' if len(on) > 1 else ' '}用真钱挂单")
+            more = [(new.for_market(k).window_usd - old.for_market(k).window_usd, k) for k in new.coins if k in old.coins]
+            more = [(d, k) for d, k in more if d > 0]
+            if more:
+                _, k = max(more, key=lambda m: m[0])   # the biggest (the first of them)
+                live.append(f"{mk.name_of(k)} 每场占用 ${old.for_market(k).window_usd:.2f} → ${new.for_market(k).window_usd:.2f}"
+                            + (f"（共 {len(more)} 个市场变多）" if len(more) > 1 else ""))
+        loose = loosened_text(old, new)
+        parts = [f"实盘：{'；'.join(live)}。" + ("" if loose else "确定保存？")] if live else []
+        return "\n\n".join(parts + ([loose] if loose else []))
+
     def notify(self, text: str) -> None:
         LOG.info(text)
         if self.notify_cb:
@@ -525,6 +602,8 @@ class Console:
             # switch itself was confirmed: the page asks so, and says from what to what
             return False, (f"没保存：这会把模式从「{old.mode()}」切到「{new.mode()}」（环境变量 LIVE），要先确认："
                            "在网页上点「恢复」时会问")
+        if self.previewing:   # shown to the page before it asks (preview): nothing saved or switched
+            return self.stop_here(old, new)
         if old.live and not new.live:
             # leaving live trading: LIVE=off is saved only once no live order may rest (switch_live). Saved first, a
             # restart in the middle (a deploy, a crash) came back in paper mode with live orders resting unwatched
@@ -664,6 +743,8 @@ class Console:
         except ConfigError as error:
             return False, f"没保存：{error}"
         old = self.engine.s
+        if self.previewing:   # shown to the page before it asks (preview): nothing saved
+            return self.stop_here(old, new)
         diff = settings_diff(old, new)
         try:
             config.save_overrides(self.path, trial)

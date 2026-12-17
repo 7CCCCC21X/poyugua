@@ -4,7 +4,10 @@ fills and the problems, and pause / resume.
     GET  /             the page (no data in it; the data comes from /api/status)
     GET  /health       "ok", no sign-in
     POST /api/login    {"key": WEB_KEY} -> a session cookie
-    GET  /api/status   the engine's report (signed in)
+    POST /api/logout   this browser's session ended (its cookie cleared, its token refused from then on); {"all": true}:
+                       every session issued till then (Revoked)
+    GET  /api/status   the engine's report (signed in), and how this request signed in ("via")
+    POST /api/settings a settings change; /api/settings/preview: what it would do, nothing saved, and what to ask first
     POST /api/action   {"action": "pause" | "resume" | "emergency" | "withdraw" | "rebind"} (signed in); a resume names
                        the pause it lifts: {"action": "resume", "mark": /api/status's pause_mark}
 
@@ -74,8 +77,12 @@ DOOR_SHOWN = 15                     # ...the newest this many of each part in th
                                     # did not): the longest lines of both within a Telegram message
 DOOR_SAVE_S = 15                    # ...written to its file (in a thread) this long after a change, and at the exit
 DOOR_FILE_MAX = 512 * 1024          # ...a file of more bytes than this is not read
-DOOR_MERGE_S = {"login": 3600, "bearer": 86400, "wrong": 3600, "closed": 600, "telegram": 86400}   # one line for
-                                    # the same kind and source (a sign-in: and device; Telegram's: account) this close
+DOOR_MERGE_S = {"login": 3600, "bearer": 86400, "wrong": 3600, "closed": 600, "telegram": 86400, "logout": 600}   # one
+                                    # line for the same kind and source (a sign-in: and device; Telegram's: account)
+                                    # this close ("logout": 退出所有设备)
+REVOKED_MAX = 2000                  # browser sessions ended one by one kept at most (each till it would end anyway);
+                                    # past it every session issued so far is refused instead, as 退出所有设备 does
+REVOKED_FILE_MAX = 256 * 1024       # ...a file of more bytes than this is not read
 DEVICES = ("iPhone", "iPad", "安卓", "Windows", "Mac", "Linux", "脚本或别的设备", "没报设备", "多种设备")   # device_of's
 BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 MAX_BODY = 16 * 1024
@@ -341,7 +348,8 @@ class DoorLog:
     its User-Agent names (in words of ours). Kept DOOR_DAYS days, in a file of its own beside the ledger (`path`;
     None: in memory only), the live and the paper mode's alike, written in a thread DOOR_SAVE_S after a change and at
     the exit: a restart (every deploy) keeps it. The operator's own ways in are not in it: the Mini App (Telegram
-    signs them in) and a browser's session (its login is)."""
+    signs them in) and a browser's session (its login is). A 退出所有设备 is (12-17): when the sessions of every browser
+    were ended, and from where."""
 
     def __init__(self, path: str | os.PathLike | None = None, now: float | None = None):
         self.path = Path(path) if path else None
@@ -373,7 +381,7 @@ class DoorLog:
                 break
         else:
             e = {"kind": kind, "at": now, "last": now, "n": 1, **key}
-            if kind in ("login", "bearer", "wrong"):
+            if kind in ("login", "bearer", "wrong", "logout"):
                 device = e.get("device") or device
                 e["device"] = device if device in DEVICES else "没报设备"
             if kind == "wrong":
@@ -397,6 +405,10 @@ class DoorLog:
     def closed(self, now: float) -> None:
         """Too many wrong keys from everywhere: every key refused unlooked at for a while (LOGIN_FAILS_CAP)."""
         self.note("closed", now, {})
+
+    def logout_all(self, source: str, device: str, now: float) -> None:
+        """退出所有设备 (12-17): every browser's session ended, from this source and device."""
+        self.note("logout", now, {"source": source}, device)
 
     def telegram(self, uid: str, handle: str, name: str, now: float) -> None:
         e = self.note("telegram", now, {"uid": uid})   # a line an account a day, named as it is now
@@ -426,7 +438,9 @@ class DoorLog:
         shut = {e["source"] for e in wrong if e.get("shut")}
         others = {e["uid"] for e in recent if e["kind"] == "telegram"}
         closed = sum(1 for e in recent if e["kind"] == "closed")
-        came_in = f"用 WEB_KEY 登录 {logins} 次" + (f"，程序带 WEB_KEY 访问 {len(programs)} 个来源" if programs else "")
+        logouts = sum(e["n"] for e in recent if e["kind"] == "logout")
+        came_in = (f"用 WEB_KEY 登录 {logins} 次" + (f"，程序带 WEB_KEY 访问 {len(programs)} 个来源" if programs else "")
+                   + (f"，退出所有设备 {logouts} 次" if logouts else ""))
         kept_out = (f"输错 {n_wrong} 次"
                     + (f"（{len(sources)} 个来源" + (f"，{len(shut)} 个被挡过" if shut else "") + "）" if n_wrong > 1 else "")
                     + (f"，别的 Telegram 账号 {len(others)} 个" if others else "")
@@ -450,6 +464,9 @@ class DoorLog:
                     + f" · {e['source']} · {e['device']}")
         elif kind == "closed":
             what = f"🚧 {LOGIN_WINDOW_S // 60} 分钟内各处共输错 {LOGIN_FAILS_CAP} 次：登录关了一阵，输对也进不来"
+        elif kind == "logout":
+            what = ("🚪 退出所有设备" + (f" {n} 次" if n > 1 else "") + "：之前登录的浏览器都要重新输入 WEB_KEY"
+                    + f" · {e['source']} · {e['device']}")
         else:
             who = " · ".join(part for part in (f"ID {e['uid']}", f"@{e['handle']}" if e.get("handle") else "",
                                               f"名字「{e['name']}」" if e.get("name") else "") if part)
@@ -471,7 +488,7 @@ class DoorLog:
         if self.viewed:
             fresh = sum(1 for e in recent if e["last"] > self.viewed)
             lines.append(f"上次查看（{beijing(self.viewed)}）以来：" + (f"{fresh} 条有新动静，标了 🆕" if fresh else "没有新的"))
-        for title, sums, kinds in (("进来的", came_in, ("login", "bearer")),
+        for title, sums, kinds in (("进来的", came_in, ("login", "bearer", "logout")),
                                    ("没进来的", kept_out, ("wrong", "closed", "telegram"))):
             part = [e for e in recent if e["kind"] in kinds]
             lines += ["", f"【{title}】{sums}"]
@@ -501,7 +518,7 @@ class DoorLog:
         if not (finite(at) and finite(last) and at <= last and isinstance(n, int) and not isinstance(n, bool) and n >= 1):
             return None
         e: dict = {"kind": raw["kind"], "at": float(at), "last": float(last), "n": min(n, 10 ** 9)}
-        if e["kind"] in ("login", "bearer", "wrong"):
+        if e["kind"] in ("login", "bearer", "wrong", "logout"):
             e["source"] = plain_source(raw.get("source"))
             e["device"] = raw.get("device") if raw.get("device") in DEVICES else "没报设备"
         if e["kind"] == "wrong":
@@ -614,21 +631,128 @@ class DoorLog:
                 self.failing = False
 
 
+class Revoked:
+    """The browser sessions ended before their time (12-17: 退出登录, 退出所有设备). A session is a signed cookie the
+    server keeps nothing of (session_token), so ending one means remembering it: by its token's digest (never the token),
+    till it would have ended anyway (SESSION_S after it was issued); 退出所有设备 remembers a moment instead, and every
+    session issued up to it is refused (a sign-in after it is issued later: WebServer's login). Kept in a file of its own
+    beside the ledger (`path`; None: in memory only), the live and the paper mode's alike, written before the answer
+    (a file beside it put in its place, in a thread): a restart (every deploy) keeps them refused. A write that fails is
+    logged and the refusal holds in memory for the run. A file that cannot be read ends every session issued before
+    this start: what it held stays ended, at the price of signing in once more."""
+
+    def __init__(self, path: str | os.PathLike | None = None, now: float | None = None):
+        self.path = Path(path) if path else None
+        self.before = 0                    # every session issued at or before this second is refused (0: none)
+        self.tokens: dict[str, int] = {}   # an ended session's digest -> when it would have ended anyway
+        self.issued = 0                    # the last session issued in this run (a clock set back is no way past end_all)
+        self.saving: asyncio.Lock | None = None   # one write at a time (made on the loop that writes)
+        if self.path is not None:
+            self.load(time.time() if now is None else now)
+
+    @staticmethod
+    def digest(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8", "surrogatepass")).hexdigest()
+
+    def refused(self, token: str) -> bool:
+        """A session this server issued (session_ok said so) that was ended."""
+        issued = token.partition(".")[0]
+        return (issued.isdigit() and int(issued) <= self.before) or self.digest(token) in self.tokens
+
+    def end(self, token: str, now: float) -> None:
+        """退出登录: this session refused from now on, a copy of its cookie too."""
+        self.tokens[self.digest(token)] = int(token.partition(".")[0]) + SESSION_S
+        self.trim(now)
+
+    def end_all(self, now: float) -> None:
+        """退出所有设备: every session issued so far refused (one issued in this second after an earlier 退出所有设备
+        too: those are issued a second after it, issue())."""
+        self.before = max(int(now), self.before + 1, self.issued)
+        self.tokens.clear()   # all of them issued before it
+
+    def issue(self, now: float) -> int:
+        """When a session signed in now is issued (its token is that second's, signed): after the last 退出所有设备,
+        whose second it may share, and after the one issued before it, never in a second whose token was ended (a
+        sign-in right after 退出登录 got the very token just ended, and was refused at once)."""
+        n, ended = max(int(now), self.before + 1, self.issued + 1), {ends - SESSION_S for ends in self.tokens.values()}
+        while n in ended:
+            n += 1
+        self.issued = n
+        return n
+
+    def trim(self, now: float) -> None:
+        """What a session's own age refuses anyway goes (session_ok: SESSION_S); past REVOKED_MAX, all of them."""
+        if any(ends < now for ends in self.tokens.values()):
+            self.tokens = {d: ends for d, ends in self.tokens.items() if ends >= now}
+        if self.before and self.before + SESSION_S < now:
+            self.before = 0
+        if len(self.tokens) > REVOKED_MAX:
+            self.end_all(now)
+
+    def dump(self) -> bytes:
+        return json.dumps({"before": self.before, "tokens": self.tokens}, separators=(",", ":")).encode()
+
+    def load(self, now: float) -> None:
+        try:
+            raw = read_private(self.path, REVOKED_FILE_MAX)
+        except FileNotFoundError:
+            return
+        data: Any = None
+        if raw is not None:
+            try:
+                data = json.loads(raw)
+            except (ValueError, RecursionError):
+                data = None
+        before = data.get("before") if isinstance(data, dict) else None
+        tokens = data.get("tokens") if isinstance(data, dict) else None
+        whole = lambda n: isinstance(n, int) and not isinstance(n, bool) and n >= 0   # noqa: E731
+        if not (whole(before) and isinstance(tokens, dict) and all(
+                isinstance(d, str) and len(d) == 64 and all(c in "0123456789abcdef" for c in d) and whole(ends)
+                for d, ends in tokens.items())):
+            LOG.warning("网页登录的作废记录 %s 读不了（坏了、太大或不是普通文件）：在这之前登录的浏览器都要重新登录", self.path.name)
+            self.end_all(now)
+            try:   # written as it is now, so the next start does not end the sessions issued since
+                write_private(self.path, self.dump())
+            except OSError as error:
+                LOG.warning("网页登录的作废记录没写进 %s：%s", self.path.name, error)
+            return
+        self.before, self.tokens = before, dict(tokens)
+        self.trim(now)
+
+    async def save(self) -> bool:
+        """Written now, before the answer (in a thread: the trading loop is not held for the disk); whether it was. One
+        write at a time, each of the state as it is when its turn comes."""
+        if self.path is None:
+            return True
+        if self.saving is None:
+            self.saving = asyncio.Lock()
+        async with self.saving:
+            try:
+                await asyncio.to_thread(write_private, self.path, self.dump())
+            except OSError as error:
+                LOG.warning("网页登录的作废记录没写进 %s（%s）：这次运行里照样作废，重启后不算", self.path.name, error)
+                return False
+        return True
+
+
 class WebServer:
     """`app` is the console back end (console.Console): report(), settings(), orders(tab, coin, limit), and the
     coroutines review(query), price_detail(query), csv(kind, query), xlsx(query) (query: the review's filter: time,
     coins, sort), change(body) and action(body). `alert(text)` tells the operator (Telegram) who is at the door: wrong
     keys, a sign-in with the key, another Telegram account opening the console. `door` keeps them for the 🔐 登录记录
-    button (DoorLog; one in memory alone when none is given)."""
+    button (DoorLog; one in memory alone when none is given). `revoked` holds the browser sessions ended before their
+    time (Revoked; one in memory alone when none is given)."""
 
     def __init__(self, port: int, app: Any, web_key: str = "", bot_token: str = "", admin_id: str = "", host: str = "0.0.0.0",
-                 session_secret: bytes | None = None, alert: Callable[[str], Any] | None = None, door: DoorLog | None = None):
+                 session_secret: bytes | None = None, alert: Callable[[str], Any] | None = None, door: DoorLog | None = None,
+                 revoked: Revoked | None = None):
         self.port, self.host = port, host
         self.app = app
         self.web_key, self.bot_token, self.admin_id = web_key, bot_token, admin_id
         self.secret = session_secret or os.urandom(32)   # the sessions' signing secret (main keeps one in a file)
         self.alert = alert
         self.door = door if door is not None else DoorLog()
+        self.revoked = revoked if revoked is not None else Revoked()   # the sessions ended (退出登录; main keeps a file)
         self.server: asyncio.base_events.Server | None = None
         self.fails: dict[str, collections.deque[float]] = {}   # source -> when its keys were wrong (a login, a Bearer
         self.fails_all: collections.deque[float] = collections.deque()   # header), oldest first; all sources' together
@@ -685,14 +809,20 @@ class WebServer:
             return "telegram"
         if not self.web_key:
             return ""
-        cookies = dict(part.strip().split("=", 1) for part in headers.get("cookie", "").split(";") if "=" in part)
-        if session_ok(cookies.get(COOKIE, ""), self.web_key, self.secret, time.time()):
+        token = self.cookie(headers)
+        if session_ok(token, self.web_key, self.secret, time.time()) and not self.revoked.refused(token):
             return "cookie"
         bearer = headers.get("authorization", "")
         return "bearer" if bearer.startswith("Bearer ") and same(bearer[7:].strip(), self.web_key) else ""
 
     def authorized(self, headers: dict[str, str]) -> bool:
         return bool(self.signed_in(headers))
+
+    @staticmethod
+    def cookie(headers: dict[str, str]) -> str:
+        """The session cookie a request came with ("" for none)."""
+        cookies = dict(part.strip().split("=", 1) for part in headers.get("cookie", "").split(";") if "=" in part)
+        return cookies.get(COOKIE, "")
 
     @staticmethod
     def source(headers: dict[str, str]) -> str:
@@ -916,6 +1046,27 @@ class WebServer:
         LOG.exception("网页请求出错" + (f"（上次记下以来另有 {self.trouble_quiet} 次没记）" if self.trouble_quiet else ""))
         self.trouble_at, self.trouble_quiet = now, 0
 
+    async def logout(self, data: dict, headers: dict[str, str]) -> tuple[int, str, bytes, list[tuple[str, str]]]:
+        """退出登录: this browser's session refused from now on (a copy of its cookie too) and its cookie cleared;
+        {"all": true} (退出所有设备): every session issued till now, kept in the 🔐 登录记录 and told to the operator.
+        Written before the answer; a write that fails holds for this run (Revoked.save: "saved" false)."""
+        now, token = time.time(), self.cookie(headers)
+        if data.get("all") is True:
+            source, device = self.source(headers), device_of(headers.get("user-agent", ""))
+            self.revoked.end_all(now)
+            self.door.logout_all(source, device, now)
+            if self.fresh("logout", "", now):
+                self.say(f"🚪 网页控制台：有人点了「退出所有设备」（来源 {source}，{device}），之前登录的浏览器都要重新输入 WEB_KEY。"
+                         "Telegram 里的不受影响。不是你点的：马上换一个 WEB_KEY（Railway 的 Variables 里）")
+            saved = await self.revoked.save()
+        elif session_ok(token, self.web_key, self.secret, now) and not self.revoked.refused(token):
+            self.revoked.end(token, now)
+            saved = await self.revoked.save()
+        else:   # signed in another way (Telegram, a Bearer header): no session of this browser's to end
+            saved = True
+        cleared = f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"   # the login's attributes
+        return self._json(200, {"ok": True, "saved": saved}, [("Set-Cookie", cleared)])
+
     @staticmethod
     def cross_site(headers: dict[str, str]) -> str:
         """Why a request signed in by its cookie is not taken: one the browser says came from another site, or whose
@@ -947,10 +1098,10 @@ class WebServer:
     async def respond(self, method: str, target: str, headers: dict[str, str], body: bytes) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         """One request: gate() on its head, then route() with its body."""
         parts = urllib.parse.urlsplit(target)
-        answer, _ = await self.gate(method, parts.path, headers)
+        answer, how = await self.gate(method, parts.path, headers)
         if answer is not None:
             return answer
-        return await self.route(method, parts, headers, body)
+        return await self.route(method, parts, {**headers, "_how": how}, body)
 
     async def gate(self, method: str, path: str, headers: dict[str, str]) -> tuple[tuple[int, str, bytes, list[tuple[str, str]]] | None, str]:
         """What a request's head decides alone, its body not waited for: the answer (the page, /health, not found, not
@@ -1018,13 +1169,15 @@ class WebServer:
             if not self.web_key or not same(key, self.web_key):
                 self.failed(source, now, device_of(headers.get("user-agent", "")))
                 return self._json(401, {"error": "wrong key", "told": bool(self.alert)})
-            cookie = (f"{COOKIE}={session_token(self.web_key, self.secret, int(now))}; Path=/; Max-Age={SESSION_S}; HttpOnly; "
+            issued = self.revoked.issue(now)   # after a 退出所有设备 in this second too
+            cookie = (f"{COOKIE}={session_token(self.web_key, self.secret, issued)}; Path=/; Max-Age={SESSION_S}; HttpOnly; "
                       "Secure; SameSite=Lax")
             self.entered("login", source, headers, now)
             return self._json(200, {"ok": True}, [("Set-Cookie", cookie)])
         if method == "GET":
-            if path == "/api/status":  # with the page's version: a page left open across a deploy reloads itself
-                return self._json(200, {**self.app.report(), "page": PAGE_VERSION})
+            if path == "/api/status":  # with the page's version: a page left open across a deploy reloads itself; how
+                # this request signed in (the page offers 退出登录 to a browser signed in by its cookie)
+                return self._json(200, {**self.app.report(), "page": PAGE_VERSION, "via": headers.get("_how", "")})
             if path == "/api/settings":
                 return self._json(200, self.app.settings())
             if path == "/api/orders":
@@ -1066,6 +1219,12 @@ class WebServer:
         if path == "/api/settings":
             ok, message = await self.app.change(data)
             return self._json(200 if ok else 400, {"ok": ok, "message": message, "settings": self.app.settings()})
+        if path == "/api/settings/preview":   # what that change would do and what to ask first: nothing saved (a path of
+            # its own: a server without it answers 404, not the change itself)
+            answer = await self.app.preview(data)
+            return self._json(200 if answer.get("ok") else 400, answer)
+        if path == "/api/logout":
+            return await self.logout(data, headers)
         if path == "/api/action":
             if str(data.get("action") or "") not in getattr(self.app, "ACTIONS", ()):
                 return self._json(400, {"error": "unknown action"})
@@ -1148,6 +1307,7 @@ class WebServer:
             headers["_peer"] = str(peer[0]) if isinstance(peer, tuple) and peer else ""   # set here, never by the client
             parts = urllib.parse.urlsplit(target)
             answer, how = await self.gate(method, parts.path, headers)
+            headers["_how"] = how   # how it signed in, for route() (never the client's: _read_head drops such names)
             if answer is not None:   # decided by the head: its body (if any) not waited for
                 if length:
                     await self._skip_input(reader)
@@ -1211,6 +1371,15 @@ h1 { font-size:17px; margin:0 6px 0 0; }
 .badge { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; background:var(--line); color:var(--text); }
 .badge.live, .badge.stop { background:var(--fill-bad); color:#fff; } .badge.paper { background:var(--fill-accent); color:#fff; } .badge.pause, .badge.hold { background:var(--fill-warn); color:#fff; } .badge.run { background:var(--fill-good); color:#fff; } .badge.stale { background:var(--fill-muted); color:#fff; }
 .bar { display:flex; flex-wrap:wrap; gap:4px 14px; font-size:12px; color:var(--muted); margin-top:4px; } .bar b { color:var(--text); font-weight:600; }
+.acct { margin-left:auto; display:flex; align-items:center; gap:10px; }   /* 退出登录: a browser signed in by its cookie */
+.health { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:12px; }   /* the overview's health strip */
+.hitem { padding:3px 10px; border-radius:999px; border:1px solid var(--line); background:var(--card); color:var(--text); font-size:13px; line-height:1.4; cursor:pointer; }
+.hitem.bad { border-color:var(--bad); color:var(--bad); font-weight:600; } .hitem.warn { border-color:var(--warn); color:var(--warn); } .hitem.info { color:var(--muted); }
+.hitem[aria-expanded="true"] { box-shadow:inset 0 0 0 1px currentColor; }
+.hcalm { color:var(--good); font-size:13px; font-weight:600; margin-right:4px; }
+#healthMore { margin-top:-6px; font-size:13px; }
+#blocked, #hold, #pendingSec { scroll-margin-top:calc(var(--stick, 130px) + 10px); }
+.flash { box-shadow:0 0 0 2px var(--accent); transition:box-shadow .3s; }
 nav { display:flex; gap:6px; margin-top:8px; overflow-x:auto; }
 nav a { padding:6px 14px; border-radius:999px; text-decoration:none; color:var(--text); background:var(--card); border:1px solid var(--line); white-space:nowrap; }
 nav a.on { background:var(--fill-accent); color:#fff; border-color:var(--fill-accent); }
@@ -1365,7 +1534,7 @@ p.more { margin:6px 0 0; }
   <div id="app" hidden>
     <div class="top" id="top">
       <div class="head">
-        <div class="title"><h1>Polymarket 涨跌预挂</h1><span id="mode" class="badge"></span><span id="runstate" class="badge"></span></div>
+        <div class="title"><h1>Polymarket 涨跌预挂</h1><span id="mode" class="badge"></span><span id="runstate" class="badge"></span><span id="acct" class="acct" hidden><button type="button" id="logoutBtn" class="secondary small">退出登录</button><button type="button" id="logoutAllBtn" class="link">退出所有设备</button></span></div>
         <div class="bar" id="bar"></div>
       </div>
       <div class="stick" id="stick">
@@ -1377,12 +1546,14 @@ p.more { margin:6px 0 0; }
     <div class="ops"><button id="pauseBtn" class="secondary">⏸ 暂停并撤单</button><button id="resumeBtn">▶️ 恢复挂单</button><button id="emergencyBtn" class="danger">🛑 紧急停止</button></div>
 
     <div id="tab-overview">
+      <div id="health" class="health" role="status" aria-label="体检"></div>
+      <div id="healthMore" class="notice" hidden></div>
       <div id="blocked" class="notice" hidden><span id="blockedText"></span> <button id="rebindBtn" class="danger">改绑当前账户</button></div>
       <div id="hold" class="notice" hidden></div>
       <div class="cards" id="cards"></div>
       <div class="grid2">
         <section><h2>运行情况</h2><div class="kv" id="info"></div></section>
-        <section><h2>待处理</h2><div id="pending"></div></section>
+        <section id="pendingSec"><h2>待处理</h2><div id="pending"></div></section>
       </div>
       <section><h2>挂着的单（开场最近的 40 档）<a class="link" href="#orders" data-goto="orders">全部订单 →</a></h2><div class="scroll"><table id="upcoming"></table></div></section>
       <section><h2>有成交的场次<a class="link" href="#journal" data-goto="journal">复盘 →</a></h2><div class="scroll"><table id="fills"></table></div></section>
@@ -1563,12 +1734,15 @@ function said(r, done) {
 const LOST = "没收到结果（超时或断网）：可能已经生效，刷新后核对";
 function showLogin(info) {
   $("app").hidden = true; $("login").hidden = false;
+  let out = ""; try { out = sessionStorage.getItem("loggedOut") || ""; sessionStorage.removeItem("loggedOut"); } catch (e) {}   // logout()
   // Telegram's sign-in data is taken for 7 days from when the page was opened (INIT_DATA_MAX_AGE_S): a page kept open
   // longer is told that, not to check TELEGRAM_CHAT_ID
   const signedAt = initData ? Number(new URLSearchParams(initData).get("auth_date")) || 0 : 0;
   if (initData) $("loginHint").textContent = signedAt && Date.now() / 1000 - signedAt > 7 * 86400 ? "这个页面开了 7 天以上，Telegram 的验证过期了：关掉后从机器人重新打开；或输入 WEB_KEY。"
     : "Telegram 验证没通过：确认 TELEGRAM_CHAT_ID 是你自己的用户 ID；或输入 WEB_KEY。";
   else if (info && info.web_key === false) $("loginHint").textContent = "还没设置 WEB_KEY：在 Railway 的 Variables 里加上 WEB_KEY（至少 12 位）后重新部署。";
+  else if (out) $("loginHint").textContent = (out.startsWith("all") ? "已退出所有设备：所有浏览器都要重新输入 WEB_KEY 登录。" : "已退出登录。") +
+    (out.endsWith("unsaved") ? "（作废记录没写进磁盘：服务重启前一直作废，重启后旧的登录又能用；要彻底作废就换 WEB_KEY）" : "");
 }
 $("loginBtn").onclick = async () => {
   if ($("loginBtn").disabled) return;
@@ -1592,6 +1766,20 @@ $("loginBtn").onclick = async () => {
   finally { $("loginBtn").disabled = false; }
 };
 $("key").addEventListener("keydown", (e) => { if (e.key === "Enter") $("loginBtn").click(); });
+// 退出登录 (12-17): this browser's session ended on the server (a copy of its cookie is refused too) and its cookie
+// cleared; 退出所有设备: every browser's. The page is loaded again: none of the data stays in it, and the login form
+// says what happened. Offered to a browser signed in by its cookie alone (renderTop): Telegram signs its own in.
+async function logout(all) {
+  if (all && !(await ask("所有浏览器都要重新输入 WEB_KEY 登录（Telegram 里的不受影响），确定？"))) return;
+  let r;
+  try { r = await api("/api/logout", {method: "POST", body: JSON.stringify(all ? {all: true} : {})}); }
+  catch (e) { if (String(e.message) !== "sign in") toast("没退出：连不上服务器，稍后再试", true); return; }
+  if (r.status !== 200 || !r.data || r.data.ok !== true) { toast(`没退出（HTTP ${r.status}），稍后再试`, true); return; }
+  try { sessionStorage.setItem("loggedOut", (all ? "all" : "one") + (r.data.saved === false ? "-unsaved" : "")); } catch (e) {}
+  location.reload();
+}
+$("logoutBtn").onclick = () => logout(false);
+$("logoutAllBtn").onclick = () => logout(true);
 
 // how tall the part of the header that stays in sight is (all of it on a wide screen, the tabs and the notices on a
 // phone): what sticks under it, and what is jumped to, clears it
@@ -1671,6 +1859,7 @@ function renderStale() {
 
 function renderTop(d) {
   $("mode").textContent = d.mode; $("mode").className = "badge " + (d.live ? "live" : "paper");
+  $("acct").hidden = d.via !== "cookie" || inTelegram;   // 退出登录: a browser's own session (not Telegram's, not a Bearer key)
   // the process running is not the same as new orders being placed: a hold (risk, cooldown) or a block says so here,
   // on every tab, and the other tabs say why under the header (the overview says it in full)
   const hold = !d.blocked && !d.paused ? (d.hold || d.cooldown || "") : "";
@@ -1705,7 +1894,65 @@ function claimCell(q) {
     (note ? `<div class="muted small">${esc(note.length > 60 ? note.slice(0, 60) + "…" : note)}</div>` : "") + "</td>";
 }
 const STATE = {open:"挂着", placing:"发送中", unknown:"状态不明", gone:"已撤/核对中", final:"已结束", rejected:"被拒", not_sent:"没发出", not_found:"没挂上"};
+// The overview's health strip (12-17): what needs a look, a few words each, coloured by how much (bad: no new orders
+// or a stop; warn: look at it; info: how the bot works now). A tap opens what it is about under the strip, or goes to
+// where the page says it in full (the notices under it, 待处理). Nothing to look at: one calm line. What one cause
+// says twice is said once: the hold's own chip only when no other chip names its cause, the funds' when they are full.
+function healthItems(d) {
+  const out = [], add = (key, sev, label, more, go) => out.push({key, sev, label, more: more || "", go: go || ""});
+  if (d.blocked) add("blocked", d.starting ? "info" : "bad", d.starting ? "⏳ 启动中" : "⛔ 不工作", "", "blocked");
+  if (d.paused && !d.blocked) add("paused", "warn", "⏸ 已暂停", "", "hold");
+  if (d.risk) add("risk", "bad", "⛔ 风控：暂不新挂", d.risk);
+  if (d.cooldown) add("cooldown", d.cooldown_pause ? "bad" : "warn", d.cooldown_pause ? "⛔ 交易所暂停收新单" : "⏳ 接口冷却",
+    (d.cooldown_pause ? "交易所暂停收新单（不是限流；已挂的单不受影响）：" : "接口冷却：") + d.cooldown);
+  if (d.refused) add("refused", "bad", "⛔ 交易所拒单", "", "pendingSec");
+  else if (d.refused_hour) add("refused", "warn", `🧾 1 小时拒单 ${d.refused_hour} 次`, "", "pendingSec");
+  if (d.v2) add("v2", "bad", "⛔ V2 市场不挂", d.v2);
+  if (d.twins >= 6) add("twins", "bad", "⛔ 像是还有一个机器人", "", "pendingSec");
+  if (d.unknown) add("unknown", "warn", `⚠️ 状态不明 ${d.unknown} 张`, `${d.unknown} 张单状态不明：按订单哈希核对中，约 2 分钟内有结论`);
+  if (d.balance_stale) add("balance", "warn", "⚠️ 余额过期", `余额 ${d.balance_age} 秒没读到新的（读余额一直失败）：不按过期的余额新挂`);
+  if (d.snapshot_stale) add("snapshot", "warn", "⚠️ 账户快照过期", `账户快照是 ${d.snapshot_age} 秒前的：不按过期的快照新挂`);
+  if (d.hold && !d.blocked && !d.paused && !d.risk && !d.cooldown && !d.refused && !d.balance_stale && !d.snapshot_stale)
+    add("hold", "warn", "⏳ 暂不新挂", "", "hold");
+  if (d.feed_down != null && d.feed_down >= 60) add("feed", "warn", `📡 新市场推送断了 ${secs(d.feed_down)}`,
+    `新市场推送：${d.feed}。这期间第一张单按固定秒数发，排队可能靠后；自动重连`);
+  if (d.rate && d.rate.limited_hour) add("rate", "warn", `🐢 1 小时限流 ${d.rate.limited_hour} 次`, "", "pendingSec");
+  const full = d.funds_shared && d.shared_room != null && d.shared_room <= 0;
+  if (d.funds_shared) add("funds", full ? "warn" : "info", full ? "💰 挂单占满余额" : "💰 按整个账户核对余额",
+    "交易所按整个账户核对余额：所有挂单合计不超过余额，开场最近的先挂" + (full ? "；挂单已占满余额，其余场次等前面的撤单" :
+      d.shared_room != null ? `；还能再挂 ${money(d.shared_room)}` : "") + (d.budget_note ? "。资金：" + d.budget_note : ""));
+  if (d.budget_note && !full) {
+    const first = d.budget_note.split("；")[0].split(/[（：]/)[0], more = d.budget_note.includes("；");
+    add("budget", /在换单/.test(first) && !more ? "info" : "warn", "💰 " + first + (more ? " 等" : ""), "", "hold");
+  }
+  const lim = d.order_limit;
+  if (lim) add("slots", lim.room < 2 ? "warn" : "info", `📋 挂单数 ${lim.open}/${lim.limit}`,
+    `交易所的挂单数上限按 ${lim.limit} 张算（${lim.at} 被拒时记下），现在 ${lim.open} 张，留 ${lim.margin} 张余量` +
+    (lim.room < 2 ? "：没有空位了，开场最近的场次先挂，前面的撤单后再挂后面的" : `，还能挂 ${lim.room} 张`) + `；${lim.until} 后再试更多`);
+  return out;
+}
+let healthHtml = "";
+function renderHealth(d) {
+  const items = healthItems(d), calm = !d.blocked && !d.hold && !items.some((x) => x.sev !== "info");
+  state.health = items;
+  if (!items.some((x) => x.key === state.healthOpen && x.more)) state.healthOpen = "";
+  const html = (calm ? '<span class="hcalm">✅ 一切正常</span>' : "") + items.map((x) =>
+    `<button type="button" class="hitem ${x.sev}" data-h="${x.key}"${x.more ? ` aria-expanded="${x.key === state.healthOpen}"` : ""}>${esc(x.label)}${x.go ? " ›" : ""}</button>`).join("");
+  if (html !== healthHtml) { $("health").innerHTML = html; healthHtml = html; }   // drawn again only when it changed
+  const open = items.find((x) => x.key === state.healthOpen);
+  $("healthMore").hidden = !open; $("healthMore").textContent = open ? open.more : "";
+}
+$("health").onclick = (e) => {
+  const b = e.target.closest("[data-h]"), x = b && (state.health || []).find((i) => i.key === b.dataset.h);
+  if (!x) return;
+  if (x.more) { state.healthOpen = state.healthOpen === x.key ? "" : x.key; renderHealth(state.report); return; }
+  const to = $(x.go);
+  if (!to || to.hidden) return;
+  to.scrollIntoView({behavior: "smooth", block: "start"});
+  to.classList.add("flash"); setTimeout(() => to.classList.remove("flash"), 1600);
+};
 function renderOverview(d) {
+  renderHealth(d);
   $("blocked").hidden = !d.blocked; $("blockedText").textContent = d.blocked ? (d.starting ? "⏳ " : "⛔ ") + d.blocked : "";
   $("rebindBtn").hidden = !!d.starting;
   const hold = d.blocked ? "" : (d.hold || d.cooldown);
@@ -2284,33 +2531,48 @@ function toggleKind(tag, wanted) {   // tag: group|length (a row of the picker)
   saveMarkets(wanted ? on.concat(keys.filter((x) => !on.includes(x))) : on.filter((x) => !keys.includes(x)));
 }
 async function saveSetting(name, value) {
-  if (name === "LIVE") {
+  if (name === "LIVE") {   // the switch's own question, in the one dialog of the change (confirmChange)
     const q = value === "on" ? "切到真实下单？程序会自动重启，之后用真钱挂单。" : "切到模拟盘？会先撤掉本程序的全部真实挂单（PREOPEN_KEY_EXCLUSIVE=on 时撤掉这个 API Key 的全部挂单），然后程序自动重启。";
-    if (!(await ask(q))) return false;
-    return change({name, value, confirm_live: true});
+    return change({name, value, confirm_live: true}, q);
   }
-  return change({name, value}, loosened(name, value));
+  return change({name, value});
 }
-// A risk limit loosened (to 0, no limit, or higher) is asked first; one tightened goes at once (audit f5e3843: the
-// 0（不限） chip is the first of its row, and a tap brushed on a phone took the limit off at once)
+// A risk limit loosened (to 0, no limit, or higher) is asked first, in either mode; one tightened goes at once (audit
+// f5e3843: the 0（不限） chip is the first of its row, and a tap brushed on a phone took the limit off at once). Since
+// 12-17 the server words it (Console.question), in the one question that says everything the change does.
 const LIMITS = ["PREOPEN_MAX_OPEN_USD", "PREOPEN_MAX_EXPOSURE_USD", "PREOPEN_MAX_DAILY_LOSS_USD"];
-function loosened(name, value) {
-  const it = LIMITS.includes(name) && settingsData && settingsData.items.find((x) => x.name === name);
-  const now = it ? Number(it.value) : 0, next = String(value).trim() === "" ? 0 : Number(value);   // empty: the default, 0
-  if (!it || !(now > 0) || !isFinite(next) || (next !== 0 && next <= now)) return "";
-  return `把「${it.label}」从 ${optionLabel(it.form, it.value)} 改成 ${optionLabel(it.form, String(value).trim() || "0")}？风控放宽，保存后立即生效。`;
+// A change the server is asked about first: in live trading every one (what it withdraws, the markets it starts with
+// real money, a window's money up), in paper trading one that may loosen a risk limit. Whatever the body is (a new
+// kind of change is previewed as it is sent).
+const weighs = (body) => !!((settingsData && settingsData.live) || (state.report && state.report.live)) ||
+  LIMITS.includes(body.name) || LIMITS.includes(body.reset) || !!body.reset_all;
+// One question before a change (12-17): the caller's own (a reset's, the mode switch's) and what the server says the
+// change would do (POST /api/settings/preview: worked out as the change itself, nothing saved). A chip brushed in live
+// trading withdrew and re-placed every resting order, their queue places lost, unasked. A preview that cannot be had
+// is no change: said so, nothing sent; one the server refuses says why, as the change would.
+async function confirmChange(body, question) {
+  let q = question || "";
+  if (weighs(body)) {
+    let r;
+    try { r = await api("/api/settings/preview", {method: "POST", timeout: 90000, body: JSON.stringify(body)}); }
+    catch (e) { if (String(e.message) !== "sign in") toast("没保存：连不上服务器（超时或断网），稍后再试", true); return false; }
+    const p = r.data;
+    if (!p || typeof p !== "object" || typeof p.question !== "string") { toast(`没保存：服务器没能核对这次修改（HTTP ${r.status}），刷新页面后再试`, true); return false; }
+    if (p.ok !== true) { toast(p.text || `没保存（HTTP ${r.status}）`, true); return false; }
+    q = [q, p.question].filter(Boolean).join("\n\n");
+  }
+  return !q || await ask(native && q.length > 256 ? q.slice(0, 255) + "…" : q);   // Telegram's dialog: 256 letters at most
 }
-// The page's settings writes go one at a time, in the order asked: a second one waits for the first's answer.
+// The page's settings writes go one at a time, in the order asked: a second one waits for the first's answer, and its
+// question is asked once the first is done (as it would then be made).
 let writes = Promise.resolve();
 function queueWrite(fn) { const p = writes.then(fn, fn); writes = p.catch(() => {}); return p; }
-async function change(body, question) {
-  if (question && !(await ask(question))) return false;
-  return queueWrite(() => sendChange(body));
-}
+function change(body, question) { return queueWrite(() => sendChange(body, question)); }
 let writesOut = 0, writeSeq = 0;   // the saves out, and one more at each save sent or answered (loadSettings)
-async function sendChange(body) {
+async function sendChange(body, question) {
   writesOut++; writeSeq++;
   try {
+    if (!(await confirmChange(body, question))) return false;   // asked first (a settings redraw waits meanwhile)
     const r = await api("/api/settings", {method: "POST", timeout: 90000, body: JSON.stringify(body)});   // a mode switch takes up to ~45 s
     const a = said(r, "完成"); toast(a.text, !a.ok);
     if (r.data && r.data.settings) showSettings(r.data.settings, true);

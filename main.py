@@ -39,7 +39,7 @@ from preopen.probe import probe
 from preopen.redact import clip, redact, register
 from preopen.telegram import CONFIRM_PAUSE, CONFIRM_RESUME, CONFIRM_TTL_S, HELP, Reply, Telegram, confirm_markup, web_markup
 from preopen.console import Console
-from preopen.web import DoorLog, WebServer, door_text, weak_key
+from preopen.web import DoorLog, Revoked, WebServer, door_text, weak_key
 
 LOG = logging.getLogger("preopen")
 
@@ -90,6 +90,13 @@ def door_log_path(db_path: str) -> Path:
     """The console's door log (web.DoorLog, the 🔐 登录记录 button): beside the ledger, the live and the paper mode's."""
     p = Path(db_path or "data/preopen.sqlite3")
     return p.with_name(p.stem + ".web.logins.json")
+
+
+def web_revoked_path(db_path: str) -> Path:
+    """The browser sessions ended before their time (web.Revoked: 退出登录, 退出所有设备): beside the ledger, as the
+    door log, so a restart keeps them refused."""
+    p = Path(db_path or "data/preopen.sqlite3")
+    return p.with_name(p.stem + ".web.revoked.json")
 
 
 OLD_SECRET_KEY = "web_session_secret"   # where 12-07 kept the web secret: in each mode's ledger
@@ -182,7 +189,8 @@ def tighten(base: config.Settings) -> None:
     """The files of the ledgers, the saved settings and the web secret made this user's alone (0600). The umask makes
     new ones so since 12-08; those made before kept the shell's mode, readable by every user of the machine (audit
     96203d7). Regular files only; one that cannot be changed is left as it is."""
-    paths = [config.control_path(base.db_path), web_secret_path(base.db_path), door_log_path(base.db_path)]
+    paths = [config.control_path(base.db_path), web_secret_path(base.db_path), door_log_path(base.db_path),
+             web_revoked_path(base.db_path)]
     paths.append(paths[0].with_name(paths[0].name + ".bad"))
     for db in {base.db_path, replace(base, live=False).ledger_path}:
         if db != ":memory:":
@@ -762,7 +770,8 @@ async def run(settings: config.Settings, env: dict[str, str] | None = None, over
         web = WebServer(settings.web_port, console, web_key=settings.web_key, bot_token=settings.telegram_token,
                         admin_id=settings.telegram_admins, session_secret=secret,
                         alert=(lambda text: tg.send(text)) if tg else None,   # wrong keys told (audit 12-08)
-                        door=DoorLog(door_log_path(settings.db_path) if settings.db_path != ":memory:" else None))
+                        door=DoorLog(door_log_path(settings.db_path) if settings.db_path != ":memory:" else None),
+                        revoked=Revoked(web_revoked_path(settings.db_path) if settings.db_path != ":memory:" else None))
         try:
             await web.start()
         except OSError as error:
