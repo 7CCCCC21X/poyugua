@@ -1258,6 +1258,10 @@ select { font:inherit; padding:5px 8px; border-radius:8px; border:1px solid var(
 .mform .mrow { border-top:1px solid var(--line); padding:8px 0; } .mform .own { color:var(--accent); font-size:12px; }
 .mform { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:0 18px; }
 .mhead { margin:10px 0 2px; font-size:13px; }
+.mladder { border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin:8px 0 6px; }
+.mladder .head { display:flex; justify-content:space-between; gap:8px; align-items:baseline; flex-wrap:wrap; margin-bottom:6px; }
+.mladder .name { font-weight:600; font-size:13px; } .mladnote { margin-top:6px; line-height:1.5; }
+.mladder .custom { align-items:flex-start; } .mladder textarea { flex:1; min-width:0; padding:6px 8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); font:inherit; resize:vertical; line-height:1.4; }
 .mform .head { display:flex; justify-content:space-between; gap:8px; align-items:baseline; flex-wrap:wrap; margin-bottom:4px; }
 .mform .name { font-weight:600; font-size:13px; } .mform .val { font-weight:600; color:var(--accent); }
 .help.clamp { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; cursor:pointer; }
@@ -1772,7 +1776,7 @@ async function loadSettings(quiet) {
 function settingsBusy() {
   const a = document.activeElement;
   if (a && $("settingsBody").contains(a) && ["INPUT", "SELECT", "TEXTAREA"].includes(a.tagName)) return true;
-  return Array.from(document.querySelectorAll("#settingsBody input")).some((el) => el.value !== el.defaultValue);
+  return Array.from(document.querySelectorAll("#settingsBody input, #settingsBody textarea")).some((el) => el.value !== el.defaultValue);
 }
 function showSettings(data, always) {
   const text = JSON.stringify(data);
@@ -1853,9 +1857,73 @@ function renderSettings() {
   for (const el of document.querySelectorAll("[data-mset]")) el.onclick = () => change({market: state.mkt, name: el.dataset.mset, value: el.dataset.value});
   for (const el of document.querySelectorAll("[data-msave]")) el.onclick = () => change({market: state.mkt, name: el.dataset.msave, value: $("min-" + state.mkt + "-" + el.dataset.msave).value});
   for (const el of document.querySelectorAll("[data-mreset]")) el.onclick = () => change({market: state.mkt, reset: el.dataset.mreset});
+  for (const el of document.querySelectorAll("[data-mladder]")) {
+    const input = $("mlad-" + state.mkt), note = $("mladNote-" + state.mkt), item = settingsData.items.find((x) => x.name === "PREOPEN_MARKET_SETTINGS");
+    const show = () => { const r = parseLadder(input.value, item && item.form.ladder); note.innerHTML = ladderNote(r); el.disabled = !!r.error; return r; };
+    input.oninput = show; show();
+    el.onclick = () => { if (!show().error) change({market: state.mkt, ladder: input.value}); };
+    input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); el.click(); } };   // Shift+Enter: a new line
+  }
   for (const el of document.querySelectorAll("[data-mresetall]")) el.onclick = () => change({market: state.mkt, reset_market: true}, "这个市场的单独设置全部改回跟随全局？");
 }
 const kindOf = (key) => key.includes(":") ? key.split(":")[1] : "5m";
+// a market's levels now as one line: the first level, then the deeper ones as written (47x19,46x24,45-43x30)
+const ladderNow = (v) => `${v.PREOPEN_PRICE_CENTS}x${v.PREOPEN_SHARES}` + (v.PREOPEN_LEVELS ? "," + v.PREOPEN_LEVELS : "");
+const ladderNum = (x) => Math.round(x * 1e6) / 1e6;
+// A whole ladder as pasted, read as config.ladder_levels reads it (its preview; the server reads the text again): the
+// levels [cents, shares] the highest first, what was read otherwise than written, or why it cannot be read.
+function parseLadder(raw, lim) {
+  lim = Object.assign({max: 20, min_shares: 5, max_shares: 100000, max_cents: 50, min_cents: 0.1, max_chars: 2000}, lim || {});
+  const fail = (error) => ({levels: [], notes: [], error});
+  let text = String(raw ?? "").normalize("NFKC").toLowerCase();
+  if (text.length > lim.max_chars) return fail(`太长（${text.length} 个字符，最多 ${lim.max_chars}）`);
+  text = text.replace(/[^\S\r\n]+/g, " ").replace(/(\d) ?(?:¢|c|美分)/g, "$1").replace(/份/g, "").replace(/\$/g, "");
+  const parts = [];
+  for (const raw of text.split(/[\r\n]+/)) {
+    const line = raw.replace(/^[,;、 ]+/, "").replace(/[,;、 ]+$/, "");
+    if (!line) continue;
+    const two = line.match(/^(\d+(?:\.\d+)?) (\d+(?:\.\d+)?)$/);
+    if (two) { parts.push([two[1], null, two[2], line]); continue; }
+    for (const part of line.replace(/ ?([-~～x×*]) ?/g, "$1").split(/[,;、 ]+/)) {
+      if (!part) continue;
+      const m = part.match(/^(\d+(?:\.\d+)?)(?:[-~～](\d+(?:\.\d+)?))?[x×*](\d+(?:\.\d+)?)$/);
+      if (!m) return fail(`「${part.slice(0, 20)}」认不出：每档写 价格x份数，如 47x19；连续每 1¢ 一档可以写成 48-40x20`);
+      parts.push([m[1], m[2] ?? null, m[3], part]);
+    }
+  }
+  if (!parts.length) return fail("没有档位：每档写 价格x份数，如 47x19,46x24");
+  const dollars = parts.every(([top, low]) => Number(top) < 1 && (low == null || Number(low) < 1)), scale = dollars ? 100 : 1;
+  const levels = [];
+  for (const [top, low, sh, part] of parts) {
+    let hi = ladderNum(Number(top) * scale), lo = low == null ? hi : ladderNum(Number(low) * scale);
+    [hi, lo] = [Math.max(hi, lo), Math.min(hi, lo)];
+    if (Math.abs(hi - lo - Math.round(hi - lo)) > 1e-9) return fail(`「${part}」：每 1¢ 一档，两头要差整数个 1¢（如 48-40x20）`);
+    if (levels.length + Math.min(Math.round(hi - lo), lim.max) + 1 > lim.max) return fail(`最多 ${lim.max} 档（第一档加 ${lim.max - 1} 个深档），写了 ${lim.max} 档以上`);
+    for (let k = 0; k <= Math.round(hi - lo); k++) levels.push([ladderNum(hi - k), Number(sh)]);
+  }
+  const ordered = levels.slice().sort((a, b) => b[0] - a[0]);
+  const notes = (dollars ? ["价格按美元读（0.47 = 47¢）"] : []).concat(ordered.some((x, i) => x !== levels[i]) ? ["已按价格从高到低排好"] : []);
+  for (let i = 0; i < ordered.length; i++) {
+    const [p, n] = ordered[i];
+    if (i && p === ordered[i - 1][0]) return fail(`价格 ${p}¢ 写了两次`);
+    if (p > lim.max_cents) return fail(`价格 ${p}¢ 超过 ${lim.max_cents}¢（两边都成交就亏）`);
+    if (p < lim.min_cents) return fail(`价格 ${p}¢ 太低（最低 ${lim.min_cents}¢）`);
+    if (n < lim.min_shares || n > lim.max_shares) return fail(`${p}¢ 那档 ${n} 份：每档 ${lim.min_shares}～${lim.max_shares} 份（Polymarket 最少 ${lim.min_shares} 份）`);
+  }
+  for (const [p, n] of ordered) {   // parse_levels' own: shares to the cent of a share, prices to the hundredth of a cent
+    if (Math.abs(n * 100 - Math.round(n * 100)) > 1e-6) return fail(`份数 ${n} 最多两位小数`);
+    if (Math.abs(p * 100 - Math.round(p * 100)) > 1e-6) return fail(`价格 ${p}¢ 太细`);
+  }
+  return {levels: ordered, notes, error: ""};
+}
+function ladderNote(r) {
+  if (r.error) return `<span class="warn">⚠️ ${esc(r.error)}</span>`;
+  const one = ([p, n]) => `${p}¢×${n}`, [first, ...rest] = r.levels;
+  const usd = 2 * r.levels.reduce((s, [p, n]) => s + p * n / 100, 0);
+  const deep = rest.length ? `深档 ${rest.length} 档：${rest.slice(0, 4).map(one).join("、")}${rest.length > 4 ? " … " + one(rest[rest.length - 1]) : ""}` : "没有深档（只挂第一档）";
+  return `识别为 ${r.levels.length} 档：第一档 <b>${one(first)}</b>；${esc(deep)}；每场占用 <b>${money(usd)}</b>（两边）` +
+    (r.notes.length ? `<br><span class="muted">${esc(r.notes.join("；"))}</span>` : "");
+}
 function marketsCard(it) {
   // 按市场单独设置: a market chosen (those on, and those with values of their own), its values one by one
   const M = (settingsData.markets || []).filter((m) => m.on || Object.keys(m.own).length);
@@ -1869,6 +1937,12 @@ function marketsCard(it) {
       xs.map((x) => `<button type="button" class="chip ${x.key === state.mkt ? "on" : ""}" aria-pressed="${x.key === state.mkt}" aria-label="${esc(x.label)}" data-mkt="${esc(x.key)}">${esc(x.label.split(" ")[0])}${Object.keys(x.own).length ? " ●" : ""}</button>`).join("") + "</div></div>").join("");
   const n = Object.keys(m.own).length;
   html += `<p class="mhead">正在设：<b>${esc(m.label)}</b>${n ? ` · 单独设了 ${n} 项（● = 有单独设置的市场）` : " · 全部跟随全局"}</p>`;
+  // the whole ladder at once (12-17): the market's levels now, as one line to edit or paste over
+  html += `<div class="mladder"><div class="head"><span class="name">一次填好全部档位</span><span class="muted small">第一个是第一档，后面是深档；保存后这个市场的价格、份数、深档都按这里的</span></div>` +
+    // a textarea: an <input> drops the new lines of what is pasted (a spreadsheet's rows ran together)
+    `<div class="custom"><textarea id="mlad-${esc(m.key)}" rows="2" autocomplete="off" spellcheck="false" aria-label="${esc(m.label)} 的全部档位" placeholder="如 47x19,46x24,45x25,44x33；也可以从表格复制两列（价格 份数）">${esc(ladderNow(m.values))}</textarea>` +
+    `<button class="small" data-mladder="1" aria-label="识别并保存 ${esc(m.label)} 的全部档位">识别并保存</button></div>` +
+    `<div class="small mladnote" id="mladNote-${esc(m.key)}" aria-live="polite"></div></div>`;
   html += '<div class="mform">' + it.form.keys.map((name) => {
     const g = settingsData.items.find((x) => x.name === name); if (!g) return "";
     const f = g.form, v = m.values[name], own = name in m.own;

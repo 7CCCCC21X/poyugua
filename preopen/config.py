@@ -9,6 +9,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from dataclasses import dataclass, field, replace
 from decimal import Decimal as D, InvalidOperation
 from pathlib import Path
@@ -553,6 +554,85 @@ def parse_levels(price_raw: str | None, shares_raw: str | None, levels_raw: str 
     return tuple(levels)
 
 
+LADDER_MAX_CHARS = 2000   # a whole ladder pasted on a market's card: 20 levels take a tenth of it, a spreadsheet's too
+
+
+def ladder_number(text: str) -> D:
+    value = D(text)
+    if not value.is_finite() or not -40 <= value.adjusted() <= 40:   # a number of any size refused (as parse_decimal)
+        raise ConfigError(f"「{text[:20]}」不是正常的数字")
+    return value
+
+
+def ladder_levels(raw: str | None) -> tuple[list[tuple[D, D]], list[str]]:
+    """A whole ladder as the operator pastes it on a market's card (12-17: "我输入 47x19,46x24,45x25,… 就不用一个个
+    输入第一个档，深档了"): (price in cents, shares) of every level, the highest price first (the first level, then the
+    deeper ones), and what was read otherwise than written. A level is 价格x份数 (47x19; 47×19, 47*19, 47X19,
+    47¢×19份, 47 x 19 alike) or a run 1¢ apart of the same shares (48-40x20); levels are separated by commas, 、, ; or
+    new lines, and a line of two numbers alone is one level (a spreadsheet's price and shares columns: "47<tab>19").
+    Prices all under 1 are dollars (0.47 = 47¢, as Polymarket shows them). In any order: sorted, a price twice
+    refused. In linear time (spaces collapsed before any pattern that could backtrack over them: audit 12-09). The
+    page's parseLadder reads it the same way for its preview; the levels' own rules are parse_levels' (ladder_values)."""
+    text = unicodedata.normalize("NFKC", str(raw or "")).lower()   # full-width digits and signs as plain ones
+    if len(text) > LADDER_MAX_CHARS:
+        raise ConfigError(f"太长（{len(text)} 个字符，最多 {LADDER_MAX_CHARS}）")
+    text = re.sub(r"(\d) ?(?:¢|c|美分)", r"\1", re.sub(r"[^\S\r\n]+", " ", text)).replace("份", "").replace("$", "")
+    parts: list[tuple[str, str | None, str, str]] = []   # (price, the run's other end or None, shares, as written)
+    for line in re.split(r"[\r\n]+", text):
+        line = line.strip(",;、 ")
+        if not line:
+            continue
+        two = re.fullmatch(r"(\d+(?:\.\d+)?) (\d+(?:\.\d+)?)", line)
+        if two:
+            parts.append((two.group(1), None, two.group(2), line))
+            continue
+        for part in re.split(r"[,;、 ]+", re.sub(r" ?([-~～x×*]) ?", r"\1", line)):
+            if not part:
+                continue
+            m = LEVEL_PART.fullmatch(part)
+            if not m:
+                raise ConfigError(f"「{part[:20]}」认不出：每档写 价格x份数，如 47x19；连续每 1¢ 一档可以写成 48-40x20")
+            parts.append((m.group(1), m.group(2), m.group(3), part))
+    if not parts:
+        raise ConfigError("没有档位：每档写 价格x份数，如 47x19,46x24")
+    dollars = all(ladder_number(v) < 1 for top, low, _, _ in parts for v in (top, low) if v is not None)
+    scale = D(100) if dollars else D(1)
+    levels: list[tuple[D, D]] = []
+    for top, low, shares_text, part in parts:
+        hi, shares = ladder_number(top) * scale, ladder_number(shares_text)
+        lo = hi if low is None else ladder_number(low) * scale
+        hi, lo = max(hi, lo), min(hi, lo)
+        if hi - lo != (hi - lo).to_integral_value():
+            raise ConfigError(f"「{part}」：每 1¢ 一档，两头要差整数个 1¢（如 48-40x20）")
+        if len(levels) + int(min(hi - lo, MAX_LEVELS)) + 1 > MAX_LEVELS:   # counted before a run is built
+            raise ConfigError(f"最多 {MAX_LEVELS} 档（第一档加 {MAX_LEVELS - 1} 个深档），写了 {MAX_LEVELS} 档以上")
+        levels += [(hi - k, shares) for k in range(int(hi - lo) + 1)]
+    ordered = sorted(levels, key=lambda lv: -lv[0])
+    notes = (["价格按美元读（0.47 = 47¢）"] if dollars else []) + (["已按价格从高到低排好"] if ordered != levels else [])
+    for (price, shares), (before, _) in zip(ordered, [(None, None)] + ordered):
+        if price == before:
+            raise ConfigError(f"价格 {fmt_num(price)}¢ 写了两次")
+        if price > 50:
+            raise ConfigError(f"价格 {fmt_num(price)}¢ 超过 50¢（两边都成交就亏）")
+        if price < D("0.1"):
+            raise ConfigError(f"价格 {fmt_num(price)}¢ 太低（最低 0.1¢）")
+        if not MIN_SHARES <= shares <= 100000:
+            raise ConfigError(f"{fmt_num(price)}¢ 那档 {fmt_num(shares)} 份：每档 {fmt_num(MIN_SHARES)}～100000 份（Polymarket 最少 {fmt_num(MIN_SHARES)} 份）")
+    return ordered, notes
+
+
+def ladder_values(raw: str | None) -> tuple[dict[str, str], str, list[str]]:
+    """A whole ladder (ladder_levels) as the three settings it sets: the first level's price and shares, the deeper
+    levels (PREOPEN_LEVELS as written: runs of three or more as 48-46x20; none left = only the first level), checked by
+    parse_levels; with the ladder as it reads now (47x19,46x24,...) and what was read otherwise than written."""
+    levels, notes = ladder_levels(raw)
+    lv = [Level(price / 100, shares) for price, shares in levels]
+    values = {"PREOPEN_PRICE_CENTS": fmt_num(levels[0][0]), "PREOPEN_SHARES": fmt_num(levels[0][1]),
+              "PREOPEN_LEVELS": levels_value(lv[1:])}
+    parse_levels(values["PREOPEN_PRICE_CENTS"], values["PREOPEN_SHARES"], values["PREOPEN_LEVELS"])
+    return values, levels_value(lv), notes
+
+
 def parse_admins(raw: str | None, chat: str) -> tuple[str, ...]:
     """TELEGRAM_ADMIN_IDS: the user ids allowed to command the bot (comma or space separated). Unset, the private chat's
     id (TELEGRAM_CHAT_ID of a private chat is its user's id); a group's id (negative) names no user."""
@@ -742,7 +822,10 @@ CONTROL_FORMS: dict[str, dict] = {
                         "kinds": [[k, KIND_CN[k]] for k in KINDS], "all": list(COINS),
                         "groups": [[g, note, [k for k in KNOWN_MARKETS if ASSETS[k.partition(":")[0]].group == g]]
                                    for g, note in ASSET_GROUPS]},
-    "PREOPEN_MARKET_SETTINGS": {"kind": "markets", "group": "预挂", "keys": list(MARKET_KEYS)},
+    "PREOPEN_MARKET_SETTINGS": {"kind": "markets", "group": "预挂", "keys": list(MARKET_KEYS),
+                                # the whole ladder pasted at once (ladder_levels; the page's preview reads it by these)
+                                "ladder": {"max": MAX_LEVELS, "min_shares": float(MIN_SHARES), "max_shares": 100000,
+                                           "max_cents": 50, "min_cents": 0.1, "max_chars": LADDER_MAX_CHARS}},
     "PREOPEN_PRICE_CENTS": {"kind": "number", "group": "预挂", "presets": ["45", "47", "48", "49", "50"], "unit": "¢"},
     "PREOPEN_SHARES": {"kind": "number", "group": "预挂", "presets": ["5", "10", "20", "50", "100"], "unit": "份"},
     "PREOPEN_LEVELS": {"kind": "text", "group": "预挂", "presets": ["", "48x20", "48x20,47x40", "48x10,47x20,46x40", "48-44x20"], "empty": "只挂第一档"},

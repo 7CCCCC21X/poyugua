@@ -472,6 +472,13 @@ class Console:
                 return await self.change_market(market, None, f"{mk.name_of(market)} 全部跟随全局设置", "网页", reset_all=True)
             if body.get("reset"):
                 return await self.change_market(market, None, f"{mk.name_of(market)} 的{label}跟随全局", "网页", reset=[name])
+            if "ladder" in body:   # the whole ladder pasted (12-17): the first level and the deeper ones at once
+                try:
+                    values, ladder, notes = config.ladder_values(str(body.get("ladder") or ""))
+                except ConfigError as error:
+                    return False, f"没保存：{mk.name_of(market)} 的档位：{error}"
+                return await self.change_market(market, values, f"{mk.name_of(market)} 的全部档位={ladder}"
+                                                + (f"（{'；'.join(notes)}）" if notes else ""), "网页")
             value = str(body.get("value") if body.get("value") is not None else "").strip()
             return await self.change_market(market, {name: value}, f"{mk.name_of(market)} 的{label}={value or '（空）'}", "网页")
         trial = dict(self.overrides)
