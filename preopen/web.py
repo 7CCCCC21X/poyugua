@@ -1224,6 +1224,9 @@ section h2 { font-size:15px; margin:0 0 8px; display:flex; justify-content:space
 table { width:100%; border-collapse:collapse; font-size:13px; white-space:nowrap; }
 th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
 th { color:var(--muted); font-weight:500; }
+th button.thsort { background:none; border:0; border-radius:4px; padding:0; color:inherit; font:inherit; cursor:pointer; white-space:nowrap; }
+th button.thsort .sortmark { margin-left:3px; font-size:11px; opacity:.55; }
+th[aria-sort="ascending"] .sortmark, th[aria-sort="descending"] .sortmark { opacity:1; color:var(--accent); }
 .good { color:var(--good); } .bad { color:var(--bad); } .warn { color:var(--warn); } .muted { color:var(--muted); } .small { font-size:12px; }
 button { font:inherit; border:0; border-radius:10px; padding:8px 14px; cursor:pointer; background:var(--fill-accent); color:#fff; }
 button.secondary { background:var(--line); color:var(--text); } button.danger { background:var(--fill-bad); } button.small { padding:3px 10px; font-size:12px; border-radius:8px; }
@@ -2173,11 +2176,47 @@ const shownQuery = () => state.jShown != null ? state.jShown : jQuery();   // th
 // were there from the start: on a phone a swipe over one moved the table and not the page, 500 rows deep.)
 const CAPS = {jDay: 10, jMarket: 12, jDetail: 12, jWeekendEach: 6, jPriceRows: 12};
 const opened = new Set(), tables = {};
+// The P&L columns sort (12-17: "复盘里面的盈亏可以升降序"): a click on 盈亏 (已结算盈亏, 单场均, 收益率 …) sorts the rows
+// by it, the most first (▼), again the least first (▲), a third time back as they came. A row without a figure (—,
+// 待结算) goes last either way; a row marked data-keep stays at its end (a total, the actual result). Kept while the page
+// is open: the next refresh is sorted alike. 按市场 sorts on the server, over every window (its chips 赚最多 / 亏最多).
+const SORTABLE = /盈亏|单场均|收益率/, sorts = {};   // sorts: table id -> [column, 1 the most first | -1 the least first]
+const SERVER_SORT = {jMarket: {get: () => ({gain: 1, loss: -1})[state.mSort] || 0, set: (dir) => loadJournal({sort: dir > 0 ? "gain" : dir < 0 ? "loss" : "time"})}};
+const headText = (h) => String(h).replace(/<[^>]*>/g, "");
+function cellNumber(td) {   // +$12.34, -$5.00, 12.3%: the first number in the cell; none (—, 待结算, empty): null
+  const m = td ? td.textContent.replace(/[$,\s]/g, "").replace(/\u2212/g, "-").match(/[-+]?\d+(?:\.\d+)?/) : null;
+  return m ? Number(m[0]) : null;
+}
+function sortRows(rows, col, dir) {
+  const tpl = document.createElement("template");
+  const keyed = rows.map((html, i) => {
+    tpl.innerHTML = html;
+    const tr = tpl.content.firstElementChild;
+    return {html, i, keep: (tr && tr.getAttribute("data-keep")) || "", v: tr ? cellNumber(tr.children[col]) : null};
+  });
+  const mid = keyed.filter((x) => !x.keep).sort((a, b) => ((a.v == null) - (b.v == null)) || (a.v == null ? 0 : dir * (b.v - a.v)) || a.i - b.i);
+  return keyed.filter((x) => x.keep === "start").concat(mid, keyed.filter((x) => x.keep && x.keep !== "start")).map((x) => x.html);
+}
+function headCell(h, i, dir) {
+  if (!SORTABLE.test(headText(h))) return `<th>${h}</th>`;
+  return `<th aria-sort="${dir > 0 ? "descending" : dir < 0 ? "ascending" : "none"}"><button type="button" class="thsort" data-sort="${i}" ` +
+    `title="点一下从高到低排，再点从低到高，第三下恢复原来的顺序">${h}<span class="sortmark" aria-hidden="true">${dir > 0 ? "▼" : dir < 0 ? "▲" : "↕"}</span></button></th>`;
+}
 function table(id, head, rows, empty) {
   const t = $(id); if (!t) return;
   const cap = CAPS[id] || 0, long = cap > 0 && rows.length > cap + 2, open = long && opened.has(id);
   tables[id] = [head, rows, empty];
-  t.innerHTML = "<tr>" + head.map((h) => `<th>${h}</th>`).join("") + "</tr>" + ((long && !open ? rows.slice(0, cap) : rows).join("") || `<tr><td colspan="${head.length}" class="muted">${empty || "这段时间没有记录"}</td></tr>`);
+  const server = SERVER_SORT[id];
+  const [col, dir] = server ? [head.findIndex((h) => SORTABLE.test(headText(h))), server.get()] : (sorts[id] || [-1, 0]);
+  const list = !server && dir && col >= 0 && col < head.length ? sortRows(rows, col, dir) : rows;
+  t.innerHTML = "<tr>" + head.map((h, i) => headCell(h, i, i === col ? dir : 0)).join("") + "</tr>" + ((long && !open ? list.slice(0, cap) : list).join("") || `<tr><td colspan="${head.length}" class="muted">${empty || "这段时间没有记录"}</td></tr>`);
+  for (const b of t.querySelectorAll("button[data-sort]")) b.onclick = () => {
+    const i = Number(b.dataset.sort), now = i === col ? dir : 0, next = now > 0 ? -1 : now < 0 ? 0 : 1;   // ▼, then ▲, then as they came
+    if (server) return server.set(next);
+    if (next) sorts[id] = [i, next]; else delete sorts[id];
+    table(id, ...tables[id]); edges();
+    const again = $(id) && $(id).querySelector(`button[data-sort="${i}"]`); if (again) again.focus();   // the keyboard stays on it
+  };
   if (!cap) return;
   const box = t.parentElement; box.classList.toggle("tall", open);
   let more = box.nextElementSibling;
@@ -2365,7 +2404,7 @@ function renderModel() {
   const T = M.total, sigma = (z) => z == null ? "—" : `<span class="${z <= -2 ? "bad" : z >= 2 ? "good" : ""}">${z >= 0 ? "+" : "-"}${Math.abs(z).toFixed(1)}σ</span>`;
   $("jModelVerdict").innerHTML = "<b>结论：" + esc(M.verdict) + "</b>";
   table("jModelCoin", ["币种", "实际盈亏", "模型 EV", "实际 − 模型", "z 值", "成交场次", "份数", "成本"], M.by_coin.concat(M.by_coin.length > 1 ? [T] : []).map((r) =>
-    `<tr${r === T ? ' class="cur"' : ""}><td>${esc(r.name)}</td><td>${signed(r.pnl)}</td><td>${signed(r.ev)}</td><td>${signed(r.diff)}</td><td>${sigma(r.z)}</td><td>${r.windows}</td><td>${shares(r.shares)}</td><td>${money(r.cost)}</td></tr>`));
+    `<tr${r === T ? ' class="cur" data-keep="end"' : ""}><td>${esc(r.name)}</td><td>${signed(r.pnl)}</td><td>${signed(r.ev)}</td><td>${signed(r.diff)}</td><td>${sigma(r.z)}</td><td>${r.windows}</td><td>${shares(r.shares)}</td><td>${money(r.cost)}</td></tr>`));
   $("jModelNote").textContent = "模型：开场前这一场的价格基准还没定，每一边按 50% 胜率，47¢ 买到的一份预期值 50¢，所以模型 EV = 0.5 ×（涨的份数 + 跌的份数）− 成本。" +
     "阴影是运气能解释的范围（模型 ±2σ；一场只买到一边时要么全赢要么全输，同一场各个币的结果又往往同方向，都算进去了）。" +
     "实际曲线在阴影里：和五五开分不出差别；掉到阴影下面（z 值低于 −2）：买到的那一边赢得比五五开少，是被知道方向的人吃了单。" +
@@ -2565,7 +2604,7 @@ function renderReplay(C) {
   const A = C.actual, base = C.baseline;
   const span = (g) => (g.from === g.to ? g.from + " 秒" : `${g.from}～${g.to} 秒`) + (g.current ? "（现在）" : "");
   table("cRows", ["开场前几秒撤", "盈亏", base ? "比" + esc(base.name) : "差", "有成交", "双边", "成交份数", "可比场次"],
-    (A ? [`<tr><td><b>实际发生的</b><br><span class="muted small">当时的撤单</span></td><td>${signed(A.pnl)}</td><td>${base ? plus(A.pnl - base.pnl) : ""}</td><td>${A.filled}</td><td>${A.both}</td><td>${shares(A.shares)}</td><td>${A.windows}</td></tr>`] : [])
+    (A ? [`<tr data-keep="start"><td><b>实际发生的</b><br><span class="muted small">当时的撤单</span></td><td>${signed(A.pnl)}</td><td>${base ? plus(A.pnl - base.pnl) : ""}</td><td>${A.filled}</td><td>${A.both}</td><td>${shares(A.shares)}</td><td>${A.windows}</td></tr>`] : [])
       .concat((C.groups || []).map((g) => `<tr${g.current ? ' class="cur"' : ""}><td>${span(g)}${g.best ? " ★" : ""}</td><td>${signed(g.pnl)}</td>` +
         `<td>${g.current ? '<span class="muted">基准</span>' : plus(g.delta)}</td><td>${g.filled}</td><td>${g.both}</td><td>${shares(g.shares)}</td><td>${C.windows}</td></tr>`)), "还没有结束的场次");
   const M = C.by_market || [];
@@ -2633,7 +2672,7 @@ function renderJournal() {
     `<tr><td>${x.filled ? `<button type="button" class="link" data-price="${x.price}">${x.price}¢ 看场次</button>` : x.price + "¢"}</td><td>${signed(x.pnl)}</td>` +
     `<td class="${x.win_rate == null ? "" : x.win_rate >= x.breakeven ? "good" : "bad"}">${x.win_rate == null ? "—" : x.win_rate + "%"} / ${x.breakeven}%</td>` +
     `<td>${pct(x.fill_rate)}</td><td>${x.quotes}${x.upcoming ? `<span class="muted">（+${x.upcoming} 未开场）</span>` : ""}</td><td>${x.both}</td><td>${shares(x.shares)}</td><td>${esc(x.levels)}</td></tr>`));
-  for (const el of document.querySelectorAll("[data-price]")) el.onclick = () => openPrice(el.dataset.price);
+  $("jPrice").onclick = (ev) => { const b = ev.target.closest && ev.target.closest("[data-price]"); if (b) openPrice(b.dataset.price); };   // on the table: a sort writes its rows again
   renderChanges(d.changes, d.labels);
   // settled: the windows settled, won and lost; waiting: filled and not settled yet, at what their fills cost
   const settledOf = (x) => x.wins + x.losses + x.evens;
