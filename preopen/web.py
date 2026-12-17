@@ -1257,7 +1257,13 @@ select { font:inherit; padding:5px 8px; border-radius:8px; border:1px solid var(
 .frow { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
 .frow .chips { margin-bottom:0; }
 .krow { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; } .krow > b { min-width:52px; font-size:13px; }
-.kgroup { margin:10px 0 4px; font-size:13px; } .kgroup:first-child { margin-top:0; }
+details.kgroup { border-top:1px solid var(--line); } details.kgroup:first-child { border-top:0; } details.kgroup[open] { padding-bottom:6px; }
+details.kgroup > summary { margin:0; padding:7px 0; font-size:13px; color:var(--text); } .kgroup .knote { margin:-2px 0 6px; font-size:12px; }
+.msearch { display:flex; align-items:center; gap:4px 10px; flex-wrap:wrap; margin:0 0 4px; }
+.msearch input { flex:0 1 340px; min-width:0; padding:6px 8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); font:inherit; }
+@media (max-width:640px) { .msearch input { flex:1 1 100%; } }   /* a phone: the search the whole width */
+.mapply { border-top:1px dashed var(--line); margin-top:8px; padding-top:8px; } .mapply .krow > b { min-width:92px; }
+.chip.off { border-style:dashed; } .chip.off.on { border-color:rgba(255,255,255,.85); }   /* 套用到其他市场: a market not on (its values kept for when it is), picked too */
 .mform .mrow { border-top:1px solid var(--line); padding:8px 0; } .mform .own { color:var(--accent); font-size:12px; }
 .mform { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:0 18px; }
 .mhead { margin:10px 0 2px; font-size:13px; }
@@ -1271,6 +1277,7 @@ select { font:inherit; padding:5px 8px; border-radius:8px; border:1px solid var(
 .help.clamp { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; cursor:pointer; }
 .help.clamp.open { display:block; -webkit-line-clamp:unset; }
 .setting .reset, .sec > .reset { font-size:12px; margin:-4px 0 8px; }
+.reset button.link { overflow-wrap:anywhere; text-align:left; }   /* 恢复环境变量（btc,eth,btc:15m,…）: a long list wraps (12-17b: it ran 30 px past a phone) */
 .sec { scroll-margin-top:calc(var(--stick, 130px) + 10px); } #tab-journal .sec { scroll-margin-top:calc(var(--stick, 96px) + 52px); }
 .sgrid { display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr)); gap:10px; align-items:start; }
 .sgrid .setting { padding:10px 12px; }
@@ -1838,6 +1845,9 @@ function renderSettings() {
   }
   const advOpen = !!($("sec-adv") && $("sec-adv").open);
   const opened = new Set(Array.from(document.querySelectorAll("#settingsBody .help.clamp.open")).map((el) => el.dataset.help));
+  // a market search being typed in keeps the focus and the caret (12-17); its text, the groups folded and the chooser
+  // of 套用到其他市场 are kept by the pickers themselves (mktQuery, groupOpen, applyTo)
+  const a = document.activeElement, typing = a && a.dataset && a.dataset.mq ? [a.dataset.mq, a.selectionStart, a.selectionEnd] : null;
   const d = settingsData, named = new Set(SECTIONS.flatMap((x) => x[3]));
   const byName = Object.fromEntries(d.items.map((x) => [x.name, x]));
   let html = settingsSummary(d);
@@ -1856,10 +1866,12 @@ function renderSettings() {
     if (!el) continue;   // another market's, kept till that market is shown again
     if (el.defaultValue === over) el.value = v; else delete drafts[id];
   }
-  for (const el of document.querySelectorAll("[data-mkt]")) {   // the markets with something typed and not saved
+  for (const el of document.querySelectorAll("#settingsBody [data-mkt]")) {   // the markets with something typed and not saved
     const k = el.dataset.mkt;
     if (Object.keys(drafts).some((id) => id === "mlad-" + k || id.startsWith("min-" + k + "-"))) { el.textContent += " ✎"; el.title = "有没保存的输入"; }
   }
+  // ...and their group's title, said while it is folded (12-17)
+  for (const el of document.querySelectorAll('#settingsBody details.kgroup[data-fold="own"]')) if (el.querySelector("[data-mkt][title]")) el.querySelector("summary").append(" ✎");
   if (advOpen && $("sec-adv")) $("sec-adv").open = true;
   for (const el of document.querySelectorAll(".help.clamp")) {
     if (opened.has(el.dataset.help)) el.classList.add("open");
@@ -1879,7 +1891,7 @@ function renderSettings() {
   for (const el of document.querySelectorAll("[data-coin]")) el.onclick = () => toggleCoin(el.dataset.coin);
   for (const el of document.querySelectorAll("[data-kon]")) el.onclick = () => toggleKind(el.dataset.kon, true);
   for (const el of document.querySelectorAll("[data-koff]")) el.onclick = () => toggleKind(el.dataset.koff, false);
-  for (const el of document.querySelectorAll("[data-mkt]")) el.onclick = () => { state.mkt = el.dataset.mkt; renderSettings(); };
+  for (const el of document.querySelectorAll("#settingsBody [data-mkt]")) el.onclick = () => { state.mkt = el.dataset.mkt; renderSettings(); };
   for (const el of document.querySelectorAll("[data-mset]")) el.onclick = () => change({market: state.mkt, name: el.dataset.mset, value: el.dataset.value});
   for (const el of document.querySelectorAll("[data-msave]")) el.onclick = () => change({market: state.mkt, name: el.dataset.msave, value: $("min-" + state.mkt + "-" + el.dataset.msave).value});
   for (const el of document.querySelectorAll("[data-mreset]")) el.onclick = () => change({market: state.mkt, reset: el.dataset.mreset});
@@ -1888,6 +1900,9 @@ function renderSettings() {
     bindLadder($("mlad-" + state.mkt), $("mladNote-" + state.mkt), el, ladderLim("PREOPEN_MARKET_SETTINGS"), (text) => change({market: state.mkt, ladder: text}));
   for (const el of document.querySelectorAll("[data-gladder]")) bindLadder($("glad"), $("gladNote"), el, ladderLim("PREOPEN_LEVELS"), (text) => change({ladder: text}));
   for (const el of document.querySelectorAll("[data-mresetall]")) el.onclick = () => change({market: state.mkt, reset_market: true}, "这个市场的单独设置全部改回跟随全局？");
+  bindPickers();
+  const field = typing && $("mq-" + typing[0]);
+  if (field) { field.focus({preventScroll: true}); try { field.setSelectionRange(typing[1], typing[2]); } catch (e) {} }
 }
 const kindOf = (key) => key.includes(":") ? key.split(":")[1] : "5m";
 // a market's levels now as one line: the first level, then the deeper ones as written (47x19,46x24,45-43x30)
@@ -1982,17 +1997,120 @@ function ladderFunds(usd) {
   if (usd > b) return `<br><span class="warn">⚠️ 余额 ${money(b)} 不够挂满一场（要 ${money(usd)}）：每场放得下几档挂几档，深档等余额够了再挂</span>`;
   return d.funds_shared ? `<br><span class="muted">交易所按整个账户核对余额：余额 ${money(b)} 约够挂满 ${Math.floor(b / usd)} 场，开场最近的先挂</span>` : "";
 }
+// ---- the market pickers (12-17: 59 markets): 挂哪些市场 and 按市场单独设置 by group, each group folding, with a search
+const mktQuery = {mkt: "", own: ""};   // what is typed in each picker's search: drawn again with each redraw (not a reload)
+const FOLD_KEY = {mkt: "foldMkt", own: "foldOwn"};
+const foldChosen = {};   // by picker: {group: open} as this viewer left it, kept in this browser (store)
+const foldSeen = {mkt: new Set(), own: new Set()};   // by picker: the groups drawn open of themselves on this page
+function foldChoice(scope) {
+  if (!foldChosen[scope]) {
+    let v = null;
+    try { v = JSON.parse(store.get(FOLD_KEY[scope], "{}")); } catch (e) { v = null; }   // unreadable: as none chosen
+    foldChosen[scope] = v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  }
+  return foldChosen[scope];
+}
+// A group open as the viewer left it; else open when it has a market on (or the one being set: dflt), and once drawn
+// open it stays so till the page loads again (the last market turned off did not fold its group away under the finger)
+function groupOpen(scope, g, dflt) {
+  const chosen = foldChoice(scope)[g];
+  if (typeof chosen === "boolean") return chosen;
+  if (dflt) foldSeen[scope].add(g);
+  return foldSeen[scope].has(g);
+}
+function foldSet(scope, g, open) { const c = foldChoice(scope); c[g] = open; store.set(FOLD_KEY[scope], JSON.stringify(c)); }
+// a group's block that folds: data-drawn is the state the page drew (a toggle to another is the viewer's), data-dflt
+// its own default (put back when a search is cleared)
+function foldBlock(scope, g, dflt, head, body) {
+  const open = groupOpen(scope, g, dflt);
+  return `<details class="kgroup" data-fold="${scope}" data-group="${esc(g)}" data-dflt="${dflt ? 1 : 0}" data-drawn="${open ? 1 : 0}"${open ? " open" : ""}><summary>${head}</summary>${body}</details>`;
+}
+// What a chip is found by: a word typed is the start of its key as written (btc, btc:15m, btc15m), of its length (5m,
+// 15分钟: "15" finds the 15-minute ones and not 5m) or of its group, or any part of its name (黄金, 原油, 500); every word
+// typed must be found, in any case or width
+const findNorm = (s) => String(s ?? "").normalize("NFKC").toLowerCase();
+function findAttrs(key, name, kindLabel, group) {
+  const coin = key.split(":")[0], k = kindOf(key);
+  return ` data-find="${esc(" " + findNorm([key, coin + ":" + k, coin + k, k, kindLabel, name, group].join(" ")))}" data-name="${esc(findNorm(name))}"`;
+}
+const findWords = (q) => findNorm(q).split(/\s+/).filter(Boolean);
+const findOk = (el, words) => words.every((w) => el.dataset.find.includes(" " + w) || el.dataset.name.includes(w));
+function mktSearch(scope) {
+  return `<div class="msearch"><input type="search" id="mq-${scope}" data-mq="${scope}" value="${esc(mktQuery[scope])}" autocomplete="off" spellcheck="false" enterkeyhint="search" ` +
+    `aria-label="${scope === "mkt" ? "搜索要挂的市场" : "搜索要单独设置的市场"}" placeholder="搜市场：btc、黄金、nvda、15…"><span class="small muted" id="mqn-${scope}" aria-live="polite"></span></div>`;
+}
+// A picker's search where it is drawn: the chips found shown, a row or a group with none hidden, the groups with some
+// opened while it lasts; cleared, each group as the viewer left it. A row's 全开/全关 act on the whole row: shown only
+// while all of it is in sight
+function applySearch(scope) {
+  const root = document.querySelector(`#settingsBody .mpick[data-scope="${scope}"]`);
+  if (!root) return;
+  const words = findWords(mktQuery[scope]);
+  let found = 0;
+  for (const el of root.querySelectorAll("[data-find]")) { el.hidden = !findOk(el, words); if (!el.hidden) found++; }
+  for (const row of root.querySelectorAll(".krow")) {
+    const all = row.querySelectorAll("[data-find]").length, shown = row.querySelectorAll("[data-find]:not([hidden])").length;
+    row.hidden = !shown;
+    for (const b of row.querySelectorAll("[data-kon], [data-koff]")) b.hidden = shown < all;
+  }
+  for (const d of root.querySelectorAll("details.kgroup")) {
+    d.hidden = !d.querySelector("[data-find]:not([hidden])");
+    const open = words.length ? !d.hidden : groupOpen(scope, d.dataset.group, d.dataset.dflt === "1");
+    if (!d.hidden && d.open !== open) { d.dataset.drawn = open ? "1" : "0"; d.open = open; }
+  }
+  const none = root.querySelector("[data-none]"), count = $("mqn-" + scope);
+  if (none) { none.hidden = !words.length || found > 0; none.textContent = `没有找到「${mktQuery[scope].trim()}」：可以搜名字（黄金、NVDA）、写法（xau、btc:15m）或时长（15、1h）`; }
+  if (count) count.textContent = words.length ? `找到 ${found} 个` : "";
+}
+function bindPickers() {
+  for (const d of document.querySelectorAll("#settingsBody details.kgroup")) d.ontoggle = () => {
+    if (d.open === (d.dataset.drawn === "1")) return;   // as the page drew it (a redraw, a search), not the viewer's doing
+    d.dataset.drawn = d.open ? "1" : "0";
+    if (!findWords(mktQuery[d.dataset.fold]).length) foldSet(d.dataset.fold, d.dataset.group, d.open);   // a search's opening is its own
+  };
+  for (const el of document.querySelectorAll("#settingsBody [data-mq]")) {
+    const scope = el.dataset.mq;
+    // kept as typed, and as the field's default: no setting, so never a draft, and holding the refresh off only while
+    // it has the focus (settingsBusy)
+    const run = () => { mktQuery[scope] = el.value; el.defaultValue = el.value; applySearch(scope); };
+    el.oninput = (e) => { if (!e.isComposing) run(); };   // a word being composed (拼音) is looked for once it is one
+    el.addEventListener("compositionend", run);
+    el.onkeydown = (e) => { if (e.key === "Escape" && el.value) { e.preventDefault(); el.value = ""; run(); } };
+  }
+  for (const scope of Object.keys(mktQuery)) applySearch(scope);
+  bindApply();
+}
+// the group 挂哪些市场 lists a market under (its form's groups); one outside them (a market of the variable only): 其他
+function groupsOf() {
+  const out = {}, it = marketsItem();
+  for (const [g, , keys] of (it && it.form.groups) || []) for (const k of keys) out[k] = g;
+  return out;
+}
+const groupOf = (G, key) => G[key] || "其他";
+function byGroup(xs) {   // [[group, its markets]] in 挂哪些市场's order, 其他 last
+  const G = groupsOf(), it = marketsItem(), names = ((it && it.form.groups) || []).map((x) => x[0]).concat(["其他"]);
+  return names.map((g) => [g, xs.filter((x) => groupOf(G, x.key) === g)]).filter(([, ys]) => ys.length);
+}
+function byKind(xs) {   // [[length, its markets]]: 5分钟, 15分钟, 1小时, then any other
+  const it = marketsItem(), kinds = (it && it.form.kinds) || [["5m", "5分钟"], ["15m", "15分钟"], ["1h", "1小时"]];
+  const rest = xs.filter((x) => !kinds.some(([k]) => k === kindOf(x.key)));
+  return kinds.map(([k, label]) => [label, xs.filter((x) => kindOf(x.key) === k)]).concat(rest.length ? [["其他", rest]] : []).filter(([, ys]) => ys.length);
+}
 function marketsCard(it) {
-  // 按市场单独设置: a market chosen (those on, and those with values of their own), its values one by one
+  // 按市场单独设置: a market chosen (those on, and those with values of their own; by group, each group folding, then by
+  // length, with a search: 12-17), its whole ladder (to other markets too: 套用到其他市场), its values one by one
   const M = (settingsData.markets || []).filter((m) => m.on || Object.keys(m.own).length);
   if (!M.length) return '<p class="muted">先在「挂哪些市场」点亮市场</p>';
   if (!M.find((m) => m.key === state.mkt)) state.mkt = M[0].key;
   const m = M.find((x) => x.key === state.mkt);
-  const kinds = [["5m", "5分钟"], ["15m", "15分钟"], ["1h", "1小时"]];
-  const rest = M.filter((x) => !kinds.some(([k]) => k === kindOf(x.key)));
-  let html = kinds.map(([k, label]) => [label, M.filter((x) => kindOf(x.key) === k)]).concat(rest.length ? [["其他", rest]] : [])
-    .filter(([, xs]) => xs.length).map(([label, xs]) => `<div class="krow"><b>${label}</b><div class="chips">` +
-      xs.map((x) => `<button type="button" class="chip ${x.key === state.mkt ? "on" : ""}" aria-pressed="${x.key === state.mkt}" aria-label="${esc(x.label)}" data-mkt="${esc(x.key)}">${esc(x.label.split(" ")[0])}${Object.keys(x.own).length ? " ●" : ""}</button>`).join("") + "</div></div>").join("");
+  if (applyTo && applyTo.market !== m.key) applyTo = null;   // the chooser was another market's
+  let html = mktSearch("own") + '<div class="mpick" data-scope="own">' + byGroup(M).map(([g, xs]) => {
+    const own = xs.filter((x) => Object.keys(x.own).length).length, here = xs.includes(m);
+    return foldBlock("own", g, here || xs.some((x) => x.on),
+      `<b>${esc(g)}</b> · ${xs.length} 个${own ? ` · ${own} 个单独设了 ●` : ""}${here ? ` · 正在设 ${esc(m.label)}` : ""}`,
+      byKind(xs).map(([label, ys]) => `<div class="krow"><b>${esc(label)}</b><div class="chips">` +
+        ys.map((x) => `<button type="button" class="chip ${x.key === state.mkt ? "on" : ""}" aria-pressed="${x.key === state.mkt}" aria-label="${esc(x.label)}" data-mkt="${esc(x.key)}"${findAttrs(x.key, x.label.split(" ")[0], label, g)}>${esc(x.label.split(" ")[0])}${Object.keys(x.own).length ? " ●" : ""}</button>`).join("") + "</div></div>").join(""));
+  }).join("") + '<p class="muted small" data-none hidden></p></div>';
   const n = Object.keys(m.own).length;
   html += `<p class="mhead">正在设：<b>${esc(m.label)}</b>${n ? ` · 单独设了 ${n} 项（● = 有单独设置的市场）` : " · 全部跟随全局"}</p>`;
   // the whole ladder at once (12-17): the market's levels now, as one line to edit or paste over
@@ -2000,7 +2118,7 @@ function marketsCard(it) {
     // a textarea: an <input> drops the new lines of what is pasted (a spreadsheet's rows ran together)
     `<div class="custom"><textarea id="mlad-${esc(m.key)}" rows="2" autocomplete="off" spellcheck="false" aria-label="${esc(m.label)} 的全部档位" placeholder="如 47x19,46x24,45x25,44x33；也可以从表格复制两列（价格 份数）">${esc(ladderNow(m.values))}</textarea>` +
     `<button class="small" data-mladder="1" aria-label="识别并保存 ${esc(m.label)} 的全部档位">识别并保存</button></div>` +
-    `<div class="small mladnote" id="mladNote-${esc(m.key)}" aria-live="polite"></div></div>`;
+    `<div class="small mladnote" id="mladNote-${esc(m.key)}" aria-live="polite"></div><div id="mapplyBox">${applyBox(m)}</div></div>`;
   html += '<div class="mform">' + it.form.keys.map((name) => {
     const g = settingsData.items.find((x) => x.name === name); if (!g) return "";
     const f = g.form, v = m.values[name], own = name in m.own;
@@ -2016,6 +2134,89 @@ function marketsCard(it) {
   if (Object.keys(m.own).length) html += `<button class="small secondary" data-mresetall="1">${esc(m.label)} 全部改回跟随全局</button>`;
   return html;
 }
+// 套用到其他市场 (12-17): the ladder in the market's field as several markets' own levels at once, sent as one change
+// (checked and applied together). The chooser lists the market's whole group (what its 同类 presets take) and every
+// other market on or with values of its own; a preset picks a set, a chip adds or drops one. The market being set is in
+// every preset (the ladder is its field's), and can be dropped too.
+let applyTo = null;   // {market, picked: [keys]} while the chooser is open: drawn again with each redraw
+function applyList(m) {
+  const G = groupsOf(), g = groupOf(G, m.key);
+  return (settingsData.markets || []).filter((x) => x.on || Object.keys(x.own).length || groupOf(G, x.key) === g);
+}
+function applyPresets(m, list) {   // [[id, label, keys]]
+  const G = groupsOf(), g = groupOf(G, m.key), k = kindOf(m.key), it = marketsItem();
+  const kind = (((it && it.form.kinds) || []).find((x) => x[0] === k) || [k, k])[1];
+  return [["kind", `同类同周期（${g} ${kind}，`, list.filter((x) => groupOf(G, x.key) === g && kindOf(x.key) === k)],
+    ["group", `同类全部（${g}，`, list.filter((x) => groupOf(G, x.key) === g)],
+    ["on", "全部开着的（", list.filter((x) => x.on || x.key === m.key)]].map(([id, label, xs]) => [id, `${label}${xs.length} 个）`, xs.map((x) => x.key)]);
+}
+function applyKeys(m) {   // the markets picked, as listed, the one being set first (the answer names the first few)
+  const p = new Set(applyTo ? applyTo.picked : []);
+  return applyList(m).map((x) => x.key).filter((k) => p.has(k)).sort((a, b) => (b === m.key) - (a === m.key));
+}
+const applyBox = (m) => applyTo && applyTo.market === m.key ? applyChooser(m)
+  : `<button type="button" class="small secondary" data-mapply="1" aria-label="把 ${esc(m.label)} 这串档位套用到其他市场">套用到其他市场…</button>`;
+function applyChooser(m) {
+  const list = applyList(m), keys = applyKeys(m), picked = new Set(keys);
+  const same = (ks) => ks.length === picked.size && ks.every((k) => picked.has(k));
+  const presets = applyPresets(m, list).map(([id, label, ks]) => `<button type="button" class="chip ${same(ks) ? "on" : ""}" aria-pressed="${same(ks)}" data-apreset="${id}">${esc(label)}</button>`).join("");
+  const rows = byGroup(list).map(([g, xs]) => byKind(xs).map(([label, ys]) => `<div class="krow"><b>${esc(g)} ${esc(label)}</b><div class="chips">` +
+    ys.map((x) => `<button type="button" class="chip ${picked.has(x.key) ? "on" : ""}${x.on ? "" : " off"}" aria-pressed="${picked.has(x.key)}" ` +
+      `aria-label="${esc(x.label)}${x.on ? "" : "（没开）"}${x.key === m.key ? "（正在设）" : ""}" data-ap="${esc(x.key)}">${esc(x.label.split(" ")[0])}${x.key === m.key ? "（正在设）" : ""}</button>`).join("") + "</div></div>").join("")).join("");
+  return `<div class="mapply" role="group" aria-label="套用到其他市场"><div class="head"><span class="name">这串档位也设给这些市场</span><button type="button" class="link" data-apclose="1">收起</button></div>` +
+    `<div class="chips">${presets}</div>${rows}` + (list.some((x) => !x.on) ? '<p class="small muted">虚线框的市场没开：档位先存着，开了就按这串挂</p>' : "") +
+    `<div class="small mladnote" id="mapplyNote" aria-live="polite"></div><button class="small" data-apgo="1" data-n="${keys.length}">套用到 ${keys.length} 个市场</button></div>`;
+}
+const ownLadderLim = () => { const it = settingsData.items.find((x) => x.name === "PREOPEN_MARKET_SETTINGS"); return (it && it.form.ladder) || null; };
+// the chooser's preview: the field's ladder as read (as its own preview reads it); one that cannot be read is not sent
+function applyNote() {
+  const note = $("mapplyNote"), go = document.querySelector("#mapplyBox [data-apgo]"), input = applyTo && $("mlad-" + applyTo.market);
+  if (!note || !go || !input) return;
+  const r = parseLadder(input.value, ownLadderLim());
+  note.innerHTML = (r.error ? "" : "套用的是上面这串：") + ladderNote(r);
+  go.disabled = !!r.error || go.dataset.n === "0";
+}
+$("settingsBody").addEventListener("input", (e) => { if (applyTo && e.target.id === "mlad-" + applyTo.market) applyNote(); });
+// where the focus goes when the chooser is drawn again: the same button; once opened its first preset, once closed the
+// button that opens it
+function applyFocus(a) {
+  const box = $("mapplyBox"), d = a && a.dataset;
+  if (!box || !d || !box.contains(a)) return "";
+  return d.ap ? `[data-ap="${d.ap}"]` : d.apreset ? `[data-apreset="${d.apreset}"]` : d.mapply ? "[data-apreset]" : d.apclose ? "[data-mapply]" : d.apgo ? "[data-apgo]" : "";
+}
+function bindApply() {
+  const box = $("mapplyBox"), m = box && (settingsData.markets || []).find((x) => x.key === state.mkt);
+  if (!m) return;
+  const draw = () => { const sel = applyFocus(document.activeElement); box.innerHTML = applyBox(m); bindApply(); const el = sel && box.querySelector(sel); if (el) el.focus(); };
+  const presets = Object.fromEntries(applyPresets(m, applyList(m)).map(([id, , ks]) => [id, ks]));
+  for (const el of box.querySelectorAll("[data-mapply]")) el.onclick = () => { applyTo = {market: m.key, picked: presets.kind.slice()}; draw(); };
+  for (const el of box.querySelectorAll("[data-apclose]")) el.onclick = () => { applyTo = null; draw(); };
+  for (const el of box.querySelectorAll("[data-apreset]")) el.onclick = () => { applyTo.picked = presets[el.dataset.apreset].slice(); draw(); };
+  for (const el of box.querySelectorAll("[data-ap]")) el.onclick = () => {
+    const k = el.dataset.ap, p = applyTo.picked;
+    applyTo.picked = p.includes(k) ? p.filter((x) => x !== k) : p.concat([k]); draw();
+  };
+  for (const el of box.querySelectorAll("[data-apgo]")) el.onclick = () => applyGo(m);
+  applyNote();
+}
+// the question before it is sent: the ladder as read (its first levels), the markets by name (the first few)
+function applyQuestion(r, keys) {
+  const named = Object.fromEntries((settingsData.markets || []).map((x) => [x.key, x.label]));
+  const lv = r.levels.map(([p, n]) => `${p}x${n}`), names = keys.map((k) => named[k] || k);
+  return `把 ${lv.slice(0, 6).join(",")}${lv.length > 6 ? `…（共 ${lv.length} 档）` : ""} 设成这 ${keys.length} 个市场的单独档位？（它们的价格、份数、深档都按这个）\n` +
+    names.slice(0, 4).join("、") + (keys.length > 4 ? ` 等 ${keys.length} 个` : "");
+}
+async function applyGo(m) {
+  const input = $("mlad-" + m.key), open = applyTo;
+  if (!input || !open) return;
+  const text = input.value, r = parseLadder(text, ownLadderLim()), keys = applyKeys(m);
+  if (r.error || !keys.length) return;   // refused here (its button is off then): nothing is sent
+  if (!(await change({ladder: text, markets: keys}, applyQuestion(r, keys)))) return;   // refused: the chooser stays to be fixed
+  if (applyTo === open) applyTo = null;
+  const el = $("mlad-" + m.key);
+  if (el && keys.includes(m.key)) el.value = el.defaultValue;   // its own field shows the levels as saved (as bindLadder)
+  renderSettings();
+}
 function settingCard(it) {
   const f = it.form, v = it.value, ctl = settingControl(it);
   const src = `<span class="src ${it.source === "网页" ? "web" : ""}">${esc(it.source)}</span>`;
@@ -2027,11 +2228,16 @@ function settingCard(it) {
 function settingControl(it) {
   const f = it.form, v = it.value; let ctl = "";
   if (f.kind === "multi") {   // a group a block (加密, 商品, 指数, 美股), one row a length in it: 5 分钟, 15 分钟, 1 小时
+    // (12-17, 59 markets: each group folds, its title saying how many are on, and a search over all of them)
     const on = it.name === "PREOPEN_MARKETS" && marketsIntent ? marketsIntent : coinsOf(v, f);
-    ctl = marketGroups(f).map(([g, note, keys]) => (g ? `<p class="kgroup"><b>${esc(g)}</b>${note ? ` <span class="muted">${esc(note)}</span>` : ""}</p>` : "") +
-      (f.kinds || [["5m", ""]]).filter(([k]) => keys.some((x) => kindOf(x) === k)).map(([k, label]) => `<div class="krow"><b>${esc(label)}</b><div class="chips">` +
-      f.options.filter(([key]) => kindOf(key) === k && keys.includes(key)).map(([key, name]) => `<button type="button" class="chip ${on.includes(key) ? "on" : ""}" aria-pressed="${on.includes(key)}" aria-label="${esc(name)} ${esc(label)}" data-coin="${esc(key)}">${esc(name)}</button>`).join("") +
-      `<button type="button" class="chip" data-kon="${esc(g + "|" + k)}" aria-label="${esc(g + label)}全开">全开</button><button type="button" class="chip" data-koff="${esc(g + "|" + k)}" aria-label="${esc(g + label)}全关">全关</button></div></div>`).join("")).join("");
+    ctl = mktSearch("mkt") + '<div class="mpick" data-scope="mkt">' + marketGroups(f).map(([g, note, keys]) => {
+      const rows = (f.kinds || [["5m", ""]]).filter(([k]) => keys.some((x) => kindOf(x) === k)).map(([k, label]) => `<div class="krow"><b>${esc(label)}</b><div class="chips">` +
+        f.options.filter(([key]) => kindOf(key) === k && keys.includes(key)).map(([key, name]) => `<button type="button" class="chip ${on.includes(key) ? "on" : ""}" aria-pressed="${on.includes(key)}" aria-label="${esc(name)} ${esc(label)}" data-coin="${esc(key)}"${findAttrs(key, name, label, g)}>${esc(name)}</button>`).join("") +
+        `<button type="button" class="chip" data-kon="${esc(g + "|" + k)}" aria-label="${esc(g + label)}全开">全开</button><button type="button" class="chip" data-koff="${esc(g + "|" + k)}" aria-label="${esc(g + label)}全关">全关</button></div></div>`).join("");
+      if (!g) return rows;   // a form without groups: one block, nothing to fold
+      const n = keys.filter((x) => on.includes(x)).length;
+      return foldBlock("mkt", g, n > 0, `<b>${esc(g)}</b> · 开了 ${n}/${keys.length}`, (note ? `<p class="knote muted">${esc(note)}</p>` : "") + rows);
+    }).join("") + '<p class="muted small" data-none hidden></p></div>';
   } else if (f.kind === "markets") {
     ctl = marketsCard(it);
   } else if (f.kind === "choice") {

@@ -464,6 +464,8 @@ class Console:
     async def _change(self, body: dict[str, Any]) -> tuple[bool, str]:
         if self.restarting():
             return False, self.restarting()
+        if "markets" in body and "ladder" in body:   # one ladder to several markets (12-17); never the global ladder
+            return await self.change_markets_ladder(body["markets"], str(body.get("ladder") or ""))
         if body.get("market"):
             market, name = str(body["market"]), str(body.get("name") or body.get("reset") or "")
             label = next((lb for n, lb, _ in config.CONTROL_KEYS if n == name), name)
@@ -545,6 +547,70 @@ class Console:
         text += crowd_text(old, new)
         self.notify("🛠 网页改了设置：" + text)
         return True, text
+
+    LADDER_MARKETS_MAX = 100   # markets one ladder goes to at once: the page lists 59 (config.KNOWN_MARKETS) and those quoted
+
+    async def change_markets_ladder(self, markets: Any, text: str, via: str = "网页", **kw: Any) -> tuple[bool, str]:
+        """One whole ladder as several markets' own levels at once (the page's 套用到其他市场…, 12-17: with 59 markets
+        one card at a time was a long job): every key checked (one the page lists, written once, at most
+        LADDER_MARKETS_MAX), the ladder read once (config.ladder_values), its price, shares and deeper levels written as
+        each market's own values as change_market writes one market's, and all of it checked, saved and applied in ONE
+        change_many: a market whose other own values do not hold with the rest refuses the whole change, named."""
+        if self.restarting():
+            return False, self.restarting()
+        if not isinstance(markets, list):
+            return False, "没保存：要套用的市场要写成列表（markets: [\"btc\", \"eth:15m\"]）"
+        if not markets:
+            return False, "没保存：没选要套用的市场"
+        if len(markets) > self.LADDER_MARKETS_MAX:
+            return False, f"没保存：一次最多套用到 {self.LADDER_MARKETS_MAX} 个市场（选了 {len(markets)} 个）"
+        s = self.engine.s
+        offered = {*config.KNOWN_MARKETS, *s.coins, *s.market_settings}   # the markets the page lists (markets_view)
+        keys: list[str] = []
+        for word in markets:
+            # parsed as anywhere else (btc15m, BTC 15分), then one the page offers: parse_market takes any word for a coin
+            key = mk.parse_market(word) if isinstance(word, str) and len(word) <= 40 else None
+            if not key or key not in offered:
+                return False, f"没保存：没有这个市场：{str(word)[:40] or '（空）'}"
+            if key in keys:
+                return False, f"没保存：{mk.name_of(key)} 写了两次"
+            keys.append(key)
+        try:
+            values, ladder, notes = config.ladder_values(text)
+        except ConfigError as error:
+            return False, f"没保存：档位：{error}"
+        own = {k: dict(v) for k, v in s.market_settings.items()}
+        for key in keys:
+            mine = dict(own.get(key, {}))
+            for k, v in values.items():   # as change_market: empty is "follow the global one" but where empty is a value
+                v = str(v).strip()
+                if v == "" and k not in config.MARKET_EMPTY_OWN:
+                    mine.pop(k, None)
+                else:
+                    mine[k] = v
+            own[key] = mine
+        names = [mk.name_of(k) for k in keys]
+        what = ("、".join(names[:3]) + (f" 等 {len(keys)} 个市场的" if len(keys) > 3 else " 的") + f"全部档位={ladder}"
+                + (f"（{'；'.join(notes)}）" if notes else ""))
+        ok, reply = await self.change_many({"PREOPEN_MARKET_SETTINGS": json.dumps(own, ensure_ascii=False, sort_keys=True)},
+                                           what, via, **kw)
+        # the page's answer said by market, not value by value (9 markets: 27 lines, a toast over a phone's whole screen);
+        # the notice and the settings log keep every value
+        diff = settings_diff(s, self.engine.s) if ok and len(keys) > 1 else []
+        listed = f"（{'；'.join(diff)}）"
+        if diff and listed in reply:
+            moved = [n for n in names if any(d.startswith(n + " PREOPEN_") for d in diff)]
+            same = [n for n in names if n not in moved]
+            said = f"{len(moved)} 个市场的档位改成了这串"
+            if same:
+                said += f"；{'、'.join(same[:3])}" + (f" 等 {len(same)} 个" if len(same) > 3 else "") + " 本来就是这串"
+            reply = reply.replace(listed, f"（{said}）", 1)
+        market = reply.removeprefix("没保存：").split(" 的单独设置：")[0] if not ok and " 的单独设置：" in reply else ""
+        if market in names:   # one of them: its other own values do not hold with this ladder; none of them was changed
+            reply += (f"；这 {len(keys)} 个市场都没改：{market} 单独设的其他值和这串档位合不上，"
+                      f"先到「按市场单独设置」改 {market} 的，或者这次不选它" if len(keys) > 1
+                      else f"；{market} 单独设的其他值和这串档位合不上，先改它的")
+        return ok, reply
 
     def withdrawn_text(self) -> str:
         """What the settings change withdrew, by window (a window's levels together): quoted again under the new

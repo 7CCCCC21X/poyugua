@@ -97,7 +97,8 @@ class DraftsTest(unittest.TestCase):
     @unittest.skipUnless(NODE, "node not installed")
     def test_drafts_across_a_save_and_a_market_switch(self):
         capture = re.search(r'\n(  for \(const el of document\.querySelectorAll\("#settingsBody input, #settingsBody textarea"\)\) \{\n.*?\n  \}\n)', PAGE, re.S)
-        restore = re.search(r"\n(  for \(const \[id, \[v, over\]\] of Object\.entries\(drafts\)\) \{\n.*?\n  \}\n  for \(const el of document\.querySelectorAll\(\"\[data-mkt\]\"\)\) \{.*?\n  \}\n)", PAGE, re.S)
+        # (12-17b: the market chips are looked for in the settings tab only: 复盘 has a [data-mkt] of its own)
+        restore = re.search(r"\n(  for \(const \[id, \[v, over\]\] of Object\.entries\(drafts\)\) \{\n.*?\n  \}\n  for \(const el of document\.querySelectorAll\(\"#settingsBody \[data-mkt\]\"\)\) \{.*?\n  \}\n)", PAGE, re.S)
         self.assertIsNotNone(capture)
         self.assertIsNotNone(restore)
         js = js_line("const drafts = ") + r"""
