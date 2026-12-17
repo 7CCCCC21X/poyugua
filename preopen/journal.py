@@ -1449,11 +1449,15 @@ def ended_by_cancel(q: dict) -> float | None:
 TIE_USD = D("0.01")       # candidates within this of each other tie: no change is recommended for less
 
 
-def base_of(ends: list[float]) -> int:
+def base_of(ends: list[float], current: int | None = None) -> int:
     """The earliest cancel time a set of windows replays from: the first choice no earlier than 80% of their own
-    cancels (the windows cancelled earlier than it are left out: they did not rest that long)."""
-    return next((c for c in CANCEL_CHOICES if sum(1 for e in ends if e <= c + END_SLACK_S) >= 0.8 * len(ends)),
-                CANCEL_CHOICES[-1]) if ends else CANCEL_CHOICES[0]
+    cancels (the windows cancelled earlier than it are left out: they did not rest that long). The time in force is
+    one of the choices (12-17: BTC's 66 秒 and ETH's 70 秒 were not, so their windows were replayed from 90 秒 and the
+    time they had read 算不出 even when every window had been cancelled at it)."""
+    if not ends:
+        return CANCEL_CHOICES[0]
+    grid = sorted({*CANCEL_CHOICES, *([int(current)] if current is not None and current > 0 else [])})
+    return next((c for c in grid if sum(1 for e in ends if e <= c + END_SLACK_S) >= 0.8 * len(ends)), grid[-1])
 
 
 class Replay:
@@ -1599,11 +1603,11 @@ class Replay:
             return []
         out = []
         for name, every in groups.items():
-            base = base_of([w[0] for w in every if w[0] is not None])
+            current = self.current_of(name)
+            base = base_of([w[0] for w in every if w[0] is not None], current)
             windows = [w for w in every if (w[0] is None or w[0] <= base + END_SLACK_S) and not w[6]]
             if not windows:
                 continue
-            current = self.current_of(name)
             cands = sorted({c for c in CANCEL_CHOICES if c >= base} | ({int(current)} if current is not None and current >= base else set()))
             k = len(cands)
             lags = sorted(w[5] for w in windows if w[5] is not None)
@@ -1694,7 +1698,7 @@ class Replay:
             out["advice"] = "还没有结束的场次可以复盘"
             return out
         ends = [w[0] for w in self.windows if w[0] is not None]
-        base = base_of(ends)
+        base = base_of(ends, current)
         early = sum(1 for w in self.windows if w[0] is not None and w[0] > base + END_SLACK_S)
         lumped = sum(1 for w in self.windows if w[6] and not (w[0] is not None and w[0] > base + END_SLACK_S))
         common = [w for w in self.windows if (w[0] is None or w[0] <= base + END_SLACK_S) and not w[6]]
@@ -1847,7 +1851,7 @@ class Replay:
         market_advice = ""
         if split:  # the markets want different times: the whole's best is no market's (12-09: 2 分 for all of them
             # read as the change to make, while BTC 15 分钟 lost $222 by it and each market has a cancel time of its own)
-            market_advice = "；".join(m["advice"] for m in markets)
+            market_advice = "；".join(market_lines(markets, lambda m: m["advice"]))
             advice = f"几个市场合起来：{advice}。各市场分开看不一样：{market_advice}"
 
         def floats(r: dict) -> dict:
@@ -1864,6 +1868,16 @@ class Replay:
                    confidence={"level": level, "notes": notes}, rows=[floats(r) for r in rows],
                    groups=[floats(g) for g in merged], actual=floats(actual), baseline=floats(baseline))
         return out
+
+
+def market_lines(markets: list[dict], say: Callable[[dict], str]) -> list[str]:
+    """Each market's replay said with `say`, the markets with too few fills to judge as one clause at the end (12-17:
+    the advice listed 20 of them one by one, most of them 「成交还少（0 场），先不看」); one such market said as itself."""
+    thin = [m for m in markets if m["state"] == "thin"]
+    out = [say(m) for m in markets if m["state"] != "thin" or len(thin) == 1]
+    if len(thin) > 1:
+        out.append(f"另有 {len(thin)} 个市场有成交的不到 {CANCEL_SAMPLE} 场，先不看")
+    return out
 
 
 def cancel_review(records: Iterable[dict], now: float, current: int | None = None,
@@ -2404,10 +2418,10 @@ def review_text(records: list[dict], now: float, current: int | None = None, sco
                      f"比开场前 {secs_label(c['base'])}更晚撤算不出来，那时单子已经撤了）")
         if c.get("by_market"):
             lines.append("  按市场分开（各有各的撤单时间，和各自现在的比）：")
-            lines += [f"    {m['market']}：实际 {m['actual']:+.2f}"
+            lines += ["    " + x for x in market_lines(c["by_market"], lambda m: f"{m['market']}：实际 {m['actual']:+.2f}"
                       + (f"，现在的开场前 {secs_label(m['current'])} {m['current_pnl']:+.2f}" if m.get("current_pnl") is not None else "")
                       + (f"，最好开场前 {secs_label(m['best'])} {m['best_pnl']:+.2f}" if m["best"] is not None else "")
-                      + f"：{m['verdict']}" for m in c["by_market"]]
+                      + f"：{m['verdict']}")]
     if c["by_fill_time"]:
         lines += ["", "【什么时候成交的】买到的那一边最后赢的比例，低于保本（=买价）就亏"]
         for t in c["by_fill_time"]:
