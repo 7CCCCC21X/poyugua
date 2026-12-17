@@ -46,7 +46,7 @@ const document = {createElement: () => {
 class SortPageTest(unittest.TestCase):
     def test_the_tables_sort_by_their_pnl_headers(self):
         for text in ("const list = !server && dir && col >= 0 && col < head.length ? sortRows(rows, col, dir) : rows;",
-                     "head.map((h, i) => headCell(h, i, i === col ? dir : 0))",
+                     "head.map((h, i) => headCell(h, i, i === col ? dir : 0, id))",   # the table's own: SORT_ALSO
                      "(long && !open ? list.slice(0, cap).concat(list.slice(cap).filter(keptEnd)) : list)",   # sorted, the first rows (and a total)
                      "next = now > 0 ? -1 : now < 0 ? 0 : 1",                   # ▼, then ▲, then as they came
                      "if (again) again.focus();"):                              # the keyboard stays on the header
@@ -83,7 +83,8 @@ console.log(JSON.stringify({
   most: names(sortRows(rows, 1, 1)), least: names(sortRows(rows, 1, -1)), roi: names(sortRows(rows, 2, 1)),
   numbers: ["+$12.34", "-$5.00", "12.3%", "—", "$1,234.50", "待结算", "\u2212$3.00", ""].map(cell),
   heads: [headCell("盈亏", 1, 0), headCell("成交额", 2, 0), headCell("已结算盈亏", 0, -1), headCell("单场均", 3, 1),
-          headCell("收益率", 4, 0), headCell("累计实际", 1, 0), headCell("比" + "<b>x</b>", 2, 0)],
+          headCell("收益率", 4, 0), headCell("累计实际", 1, 0), headCell("比" + "<b>x</b>", 2, 0),
+          headCell("成交额", 5, 0, "jCoin"), headCell("成交份数", 6, 0, "jCoin"), headCell("成交额", 3, 0, "jMarket")],
 }));
 """
         path = Path(tempfile.mkdtemp()) / "sort.js"
@@ -104,6 +105,9 @@ console.log(JSON.stringify({
         self.assertIn(">▼</span>", h[3])
         self.assertIn('data-sort="4"', h[4])
         self.assertEqual((h[5], h[6]), ("<th>累计实际</th>", "<th>比<b>x</b></th>"))   # a running total does not sort
+        self.assertIn('data-sort="5"', h[7])                                    # 按市场's volume sorts (12-17)
+        self.assertIn('data-sort="6"', h[8])
+        self.assertEqual(h[9], "<th>成交额</th>")                                     # ...no other table's
 
 
 if __name__ == "__main__":

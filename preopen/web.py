@@ -2732,7 +2732,8 @@ const opened = new Set(), tables = {};
 // by it, the most first (▼), again the least first (▲), a third time back as they came. A row without a figure (—,
 // 待结算) goes last either way; a row marked data-keep stays at its end (a total, the actual result). Kept while the page
 // is open: the next refresh is sorted alike. 按市场 sorts on the server, over every window (its chips 赚最多 / 亏最多).
-const SORTABLE = /盈亏|单场均|收益率/, sorts = {};   // sorts: table id -> [column, 1 the most first | -1 the least first]
+// SORT_ALSO: a table's other columns that sort so (12-17: 按市场's 成交额 and 成交份数, "能看见各个市场的交易量")
+const SORTABLE = /盈亏|单场均|收益率/, SORT_ALSO = {jCoin: /成交额|成交份数/}, sorts = {};   // sorts: table id -> [column, 1 the most first | -1 the least first]
 const SERVER_SORT = {jMarket: {get: () => ({gain: 1, loss: -1})[state.mSort] || 0, set: (dir) => loadJournal({sort: dir > 0 ? "gain" : dir < 0 ? "loss" : "time"})}};
 const headText = (h) => String(h).replace(/<[^>]*>/g, "");
 function cellNumber(td) {   // +$12.34, -$5.00, 12.3%: the first number in the cell; none (—, 待结算, empty): null
@@ -2749,8 +2750,8 @@ function sortRows(rows, col, dir) {
   const mid = keyed.filter((x) => !x.keep).sort((a, b) => ((a.v == null) - (b.v == null)) || (a.v == null ? 0 : dir * (b.v - a.v)) || a.i - b.i);
   return keyed.filter((x) => x.keep === "start").concat(mid, keyed.filter((x) => x.keep && x.keep !== "start")).map((x) => x.html);
 }
-function headCell(h, i, dir) {
-  if (!SORTABLE.test(headText(h))) return `<th>${h}</th>`;
+function headCell(h, i, dir, id) {
+  if (!SORTABLE.test(headText(h)) && !(SORT_ALSO[id] && SORT_ALSO[id].test(headText(h)))) return `<th>${h}</th>`;
   return `<th aria-sort="${dir > 0 ? "descending" : dir < 0 ? "ascending" : "none"}"><button type="button" class="thsort" data-sort="${i}" ` +
     `title="点一下从高到低排，再点从低到高，第三下恢复原来的顺序">${h}<span class="sortmark" aria-hidden="true">${dir > 0 ? "▼" : dir < 0 ? "▲" : "↕"}</span></button></th>`;
 }
@@ -2761,7 +2762,7 @@ function table(id, head, rows, empty) {
   const server = SERVER_SORT[id];
   const [col, dir] = server ? [head.findIndex((h) => SORTABLE.test(headText(h))), server.get()] : (sorts[id] || [-1, 0]);
   const list = !server && dir && col >= 0 && col < head.length ? sortRows(rows, col, dir) : rows;
-  t.innerHTML = "<tr>" + head.map((h, i) => headCell(h, i, i === col ? dir : 0)).join("") + "</tr>" + ((long && !open ? list.slice(0, cap).concat(list.slice(cap).filter(keptEnd)) : list).join("") || `<tr><td colspan="${head.length}" class="muted">${empty || "这段时间没有记录"}</td></tr>`);
+  t.innerHTML = "<tr>" + head.map((h, i) => headCell(h, i, i === col ? dir : 0, id)).join("") + "</tr>" + ((long && !open ? list.slice(0, cap).concat(list.slice(cap).filter(keptEnd)) : list).join("") || `<tr><td colspan="${head.length}" class="muted">${empty || "这段时间没有记录"}</td></tr>`);
   for (const b of t.querySelectorAll("button[data-sort]")) b.onclick = () => {
     const i = Number(b.dataset.sort), now = i === col ? dir : 0, next = now > 0 ? -1 : now < 0 ? 0 : 1;   // ▼, then ▲, then as they came
     if (server) return server.set(next);
@@ -3410,9 +3411,10 @@ function replayWord(C) {
   if (!C || !C.windows) return null;
   return {state: C.state, gain: C.gain, verdict: C.state === "change" && C.recommend != null ? `改成开场前 ${secsLabel(C.recommend)}` : REPLAY_WORDS[C.state] || ""};
 }
-// 按市场 (结果): each market's settled result, its model EV and z, and what the cancel-time replay says for it, one row a
-// market (12-17 review: 按币种, the model's table and the replay's rows were the same markets three times, screens
-// apart). The parts joined by the market's name (each gives it as markets.name_of does); a part without it: —.
+// 按市场 (结果): each market's settled result, what it bought (成交额, 成交份数: settled or not; 12-17 "这边能看见各个
+// 市场的交易量"), its model EV and z, and what the cancel-time replay says for it, one row a market (12-17 review: 按币种,
+// the model's table and the replay's rows were the same markets three times, screens apart). The parts joined by the
+// market's name (each gives it as markets.name_of does); a part without it: —.
 function renderByMarket() {
   const d = state.journal, M = d.model || {}, C = d.cancel || {}, keys = marketKeys();
   const coin = {}, model = {}, replay = {};
@@ -3423,17 +3425,19 @@ function renderByMarket() {
   for (const n of Object.keys(model).concat(Object.keys(replay))) if (!names.includes(n)) names.push(n);
   const whole = replayWord(C), one = names.length === 1;
   const cells = (x, m) => `<td>${x ? signed(x.pnl) : "—"}</td><td>${x ? settledText(x) : "—"}</td><td>${x ? x.filled : "—"}</td><td>${x ? pct(x.fill_rate) : "—"}</td>` +
+    `<td>${x ? money(x.volume) : "—"}</td><td>${x ? shares(x.shares) : "—"}</td>` +
     `<td>${x && x.avg_pnl != null ? signed(x.avg_pnl) : "—"}</td><td>${x ? pct(x.roi) : "—"}</td><td>${m && m.windows ? signed(m.ev) : "—"}</td><td>${m && m.windows ? sigma(m.z) : "—"}</td>`;
   const rows = names.map((n) => `<tr><td>${marketButton(n, keys)}</td>${cells(coin[n], model[n])}${adviceCell(replay[n] || (one ? whole : null))}</tr>`);
   // the total: the windows in the filter, the model's total, the whole replay's word (not one for every market when
   // the markets want different times)
   if (names.length > 1) rows.push(`<tr class="cur" data-keep="end"><td>合计</td>${cells(d.totals.range, M.total)}${C.split ? '<td class="muted">各市场不一样</td>' : adviceCell(whole)}</tr>`);
-  table("jCoin", ["市场", "已结算盈亏", "已结算（赢/输）", "成交场次", "成交率", "单场均", "收益率", "模型 EV", "z 值", "撤单建议"], rows);
+  table("jCoin", ["市场", "已结算盈亏", "已结算（赢/输）", "成交场次", "成交率", "成交额", "成交份数", "单场均", "收益率", "模型 EV", "z 值", "撤单建议"], rows);
   $("jCoinHint").hidden = !rows.some((r) => r.includes("data-mkey"));
-  how("jCoinNote", "已结算盈亏、赢输、单场均、收益率只算已经结算的场次，成交率只算已经开场的场次。模型 EV：每一边按 50% 胜率算的预期盈亏；" +
+  how("jCoinNote", "已结算盈亏、赢输、单场均、收益率只算已经结算的场次，成交率只算已经开场的场次。成交额（买入花的钱）、成交份数（买到的份数）" +
+    "算全部成交，结算了的和还没结算的都算；点表头可以按它们排序。模型 EV：每一边按 50% 胜率算的预期盈亏；" +
     "z 值 =（实际 − 模型）÷ 运气的标准差，低于 −2 说明这个市场买到的一边赢得明显比五五开少（被知道方向的人吃单）。" +
     "撤单建议：撤单时间回放对这个市场的结论" + ((C.by_market || []).length ? "（每个市场按它自己的场次各算一遍，数字在「调参」的「各市场回放的数字」）" : "") + "。" +
-    "点市场名只看那个市场（整页一起筛选，在「币种」点「全部」回来）。成交额、成交份数、待结算、报价场次、双边、双边率在「每日汇总」和导出的文件里。");
+    "点市场名只看那个市场（整页一起筛选，在「币种」点「全部」回来）。待结算、报价场次、双边、双边率在「每日汇总」和导出的文件里。");
 }
 // the four cards over the filter (today, yesterday, 7 days, all): every record, whatever is chosen under them (the line
 // under them says so); a click on one makes its time the filter. One row on a desktop; on a phone two by two, the P&L

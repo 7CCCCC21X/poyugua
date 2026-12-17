@@ -17,8 +17,9 @@ from preopen import journal, web
 from preopen.console import Console
 
 PAGE = web.PAGE
-BASICS = "\n".join(js_line(x) for x in ("const esc = ", "const money = ", "const signed = ", "const pct = ", "function secsLabel(", "const usd = "))
-HEAD = ["市场", "已结算盈亏", "已结算（赢/输）", "成交场次", "成交率", "单场均", "收益率", "模型 EV", "z 值", "撤单建议"]
+BASICS = "\n".join(js_line(x) for x in ("const esc = ", "const money = ", "const signed = ", "const pct = ", "function secsLabel(", "const usd = ",
+                                         "const shares = "))
+HEAD = ["市场", "已结算盈亏", "已结算（赢/输）", "成交场次", "成交率", "成交额", "成交份数", "单场均", "收益率", "模型 EV", "z 值", "撤单建议"]
 
 
 def cells(row):
@@ -87,17 +88,20 @@ console.log(JSON.stringify(out));
         self.assertIn('<button type="button" class="link" data-mkey="btc" title="只看BTC">BTC</button>', s["rows"][0])
         self.assertIn('data-mkey="xau:15m"', s["rows"][2])                     # by the raw name, not marketNames' 已不挂
         self.assertTrue(s["rows"][3].startswith("<tr><td>SOL</td>"))           # not in the review's list: plain
-        self.assertEqual([t for _, t in rows[0][1:]], ["+$12.50", "3（赢 2 输 1）", "3", "50.0%", "+$4.17", "4.2%", "+$2.00", "+1.1σ", "改成开场前 30 秒（+$12.50）"])
+        self.assertEqual([t for _, t in rows[0][1:]], ["+$12.50", "3（赢 2 输 1）", "3", "50.0%", "$100.00", "10", "+$4.17", "4.2%", "+$2.00",
+                                                      "+1.1σ", "改成开场前 30 秒（+$12.50）"])
         self.assertEqual(rows[1][2][1], "5（赢 1 输 3 平 1）")
-        self.assertEqual([t for _, t in rows[2][6:9]], ["—", "—", "—"])        # no ROI, no model row: —
-        self.assertEqual([t for _, t in rows[3][1:9]], ["—"] * 8)
+        self.assertEqual([t for _, t in rows[2][8:11]], ["—", "—", "—"])       # no ROI, no model row: —
+        self.assertEqual([t for _, t in rows[3][1:11]], ["—"] * 10)
         self.assertEqual([r[-1][0] for r in rows[:4]], ["warn", "bad", "muted", "good"])   # change, losing, thin, keep
         self.assertIn('<span class="bad">-2.3σ</span>', s["rows"][1])
         self.assertTrue(s["rows"][-1].startswith('<tr class="cur" data-keep="end"><td>合计</td>'))
         self.assertEqual(rows[-1][-1], ("muted", "各市场不一样"))               # the markets want different times
         self.assertEqual(cells(got["agreed"]["rows"][-1])[-1], ("warn", "改成开场前 30 秒（+$3.00）"))
         self.assertFalse(s["hint"])
-        for words in ("成交额、成交份数、待结算、报价场次、双边、双边率在「每日汇总」和导出的文件里", "点市场名只看那个市场", "各市场回放的数字"):
+        self.assertEqual([t for _, t in cells(s["rows"][-1])[5:7]], ["$100.00", "10"])   # the total's
+        for words in ("成交额（买入花的钱）、成交份数（买到的份数）算全部成交", "点表头可以按它们排序",
+                      "待结算、报价场次、双边、双边率在「每日汇总」和导出的文件里", "点市场名只看那个市场", "各市场回放的数字"):
             self.assertIn(words, s["note"])
         # one market reviewed: no by_market, the whole replay's word is its own; no total of one row
         self.assertEqual(len(got["change"]["rows"]), 1)
@@ -136,12 +140,24 @@ rows.push('<tr class="cur" data-keep="end"><td>合计</td><td>' + signed(0) + "<
 const names = () => [...els.jCoin.innerHTML.matchAll(/<tr[^>]*><td>([^<]*)<\/td>/g)].map((m) => m[1]);
 table("jCoin", ["市场", "已结算盈亏"], rows); const first = names();
 sorts.jCoin = [1, 1]; table("jCoin", ["市场", "已结算盈亏"], rows); const most = names();
-console.log(JSON.stringify({first, most, more: box.nextElementSibling && !box.nextElementSibling.hidden}));
+const more = box.nextElementSibling && !box.nextElementSibling.hidden;   // 15 rows: 展开 shown (before the short tables below)
+// 按市场's 成交额 sorts too (12-17: each market's volume); 明细's (sorted on the server, by P&L) does not
+const vrows = ["<tr><td>A</td><td>$5.00</td></tr>", "<tr><td>B</td><td>$120.50</td></tr>", "<tr><td>C</td><td>—</td></tr>", "<tr><td>D</td><td>$1234.00</td></tr>"];
+table("jCoin", ["市场", "成交额"], vrows); const volumeHead = [...els.jCoin.innerHTML.matchAll(/data-sort="(\d+)"/g)].map((m) => m[1]);
+sorts.jCoin = [1, 1]; table("jCoin", ["市场", "成交额"], vrows); const byVolume = names();
+sorts.jCoin = [1, -1]; table("jCoin", ["市场", "成交额"], vrows); const leastVolume = names();
+els.jMarket = {innerHTML: "", querySelectorAll: () => [], parentElement: box};
+table("jMarket", ["市场（开场）", "盈亏", "结果", "成交额"], []); const marketButtons = [...els.jMarket.innerHTML.matchAll(/data-sort="(\d+)"/g)].map((m) => m[1]);
+console.log(JSON.stringify({first, most, more, volumeHead, byVolume, leastVolume, marketButtons}));
 """
         got = run_node(js)
         self.assertEqual(got["first"], [f"M{i}" for i in range(12)] + ["合计"])   # 59 markets: 12 rows, the total, 展开
         self.assertEqual(got["most"], [f"M{i}" for i in range(14, 2, -1)] + ["合计"])
         self.assertTrue(got["more"])
+        self.assertEqual(got["volumeHead"], ["1"])
+        self.assertEqual(got["byVolume"], ["D", "B", "A", "C"])              # none (—) last either way
+        self.assertEqual(got["leastVolume"], ["A", "B", "D", "C"])
+        self.assertEqual(got["marketButtons"], ["1"])                         # 盈亏 only
 
 
 class ReplayAdviceTest(unittest.TestCase):
