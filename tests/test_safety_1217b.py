@@ -147,8 +147,8 @@ class PreviewTest(unittest.IsolatedAsyncioTestCase):
         await self.assert_unsaved(e, c, rows)
 
     async def test_a_new_kind_of_change_through_change_many_is_previewed(self):
-        """A kind of change made through change_many (one ladder for several markets, coming) is previewed as it is,
-        and nothing of it saved: the flag stops change_many itself."""
+        """Any kind of change made through change_many is previewed as it is, and nothing of it saved: the flag stops
+        change_many itself (here a stand-in for _change; the real one for several markets: the next test)."""
         e, c, _ = await quoted(True)
 
         async def several(body):
@@ -158,6 +158,25 @@ class PreviewTest(unittest.IsolatedAsyncioTestCase):
         p = await c.preview({"ladder": "47x10", "markets": ["btc", "eth"]})
         self.assertTrue(p["question"].startswith("实盘：会撤掉 6 场挂着的单、按新设置重挂"))
         self.assertEqual((c.overrides, e.s.market_settings), ({}, {}))
+
+    async def test_live_one_ladder_for_several_markets(self):
+        """套用到其他市场 (Console.change_markets_ladder, through change_many): in live trading the page is told what it
+        would withdraw and what each window would take, before anything is saved; then the change itself does it."""
+        e, c, _ = await quoted(True)
+        rows = copy.deepcopy(e.ledger.rows)
+        body = {"ladder": "47x20,46x20", "markets": ["btc", "eth"]}
+        p = await c.preview(body)
+        self.assertEqual(p, {"ok": True, "text": "", "question":
+                         "实盘：会撤掉 6 场挂着的单、按新设置重挂（排队位置从头来）；BTC 每场占用 $9.80 → $37.20（共 2 个市场变多）。确定保存？"})
+        self.assertEqual(e.s.market_settings, {})
+        await self.assert_unsaved(e, c, rows)
+        refused = await c.preview({"ladder": "47x20", "markets": ["btc", "nope-market"]})   # refused as the change would be
+        self.assertEqual((refused["ok"], refused["question"]), (False, ""))
+        self.assertTrue(refused["text"].startswith("没保存："), refused)
+        ok, _ = await c.change(body)
+        self.assertTrue(ok)
+        self.assertEqual(sorted(e.s.market_settings), ["btc", "eth"])
+        self.assertEqual(len(e.withdrawn["requote"]), 6)
 
     async def test_only_a_stop_before_saving_asks_and_a_save_past_it_is_logged(self):
         """The question is what a stop before saving worked out: a kind of change done without one ("already so") asks

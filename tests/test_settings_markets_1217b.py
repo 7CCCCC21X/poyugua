@@ -157,15 +157,15 @@ class BatchLadderTest(unittest.IsolatedAsyncioTestCase):
         ok, text = await self.c.change({"ladder": EXAMPLE, "markets": ["btc"]})
         self.assertEqual((ok, text), (False, "没保存：程序正在重启（切换了交易模式），重启后再改"))
 
-    async def test_its_flags_go_through_to_the_one_change(self):
+    async def test_one_change_many_for_all_of_them(self):
         seen = []
 
-        async def change_many(values, what, via="Telegram", **kw):
-            seen.append((sorted(json.loads(values["PREOPEN_MARKET_SETTINGS"])), what, via, kw))
+        async def change_many(values, what, via="Telegram"):
+            seen.append((sorted(json.loads(values["PREOPEN_MARKET_SETTINGS"])), what, via))
             return True, "ok"
         self.c.change_many = change_many
-        self.assertEqual(await self.c.change_markets_ladder(["btc", "eth"], "47x19", preview=True), (True, "ok"))
-        self.assertEqual(seen, [(["btc", "eth"], "BTC、ETH 的全部档位=47x19", "网页", {"preview": True})])
+        self.assertEqual(await self.c.change_markets_ladder(["btc", "eth"], "47x19"), (True, "ok"))
+        self.assertEqual(seen, [(["btc", "eth"], "BTC、ETH 的全部档位=47x19", "网页")])
 
 
 def js_function(name):

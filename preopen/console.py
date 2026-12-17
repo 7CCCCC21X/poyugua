@@ -638,12 +638,13 @@ class Console:
 
     LADDER_MARKETS_MAX = 100   # markets one ladder goes to at once: the page lists 59 (config.KNOWN_MARKETS) and those quoted
 
-    async def change_markets_ladder(self, markets: Any, text: str, via: str = "网页", **kw: Any) -> tuple[bool, str]:
+    async def change_markets_ladder(self, markets: Any, text: str, via: str = "网页") -> tuple[bool, str]:
         """One whole ladder as several markets' own levels at once (the page's 套用到其他市场…, 12-17: with 59 markets
         one card at a time was a long job): every key checked (one the page lists, written once, at most
         LADDER_MARKETS_MAX), the ladder read once (config.ladder_values), its price, shares and deeper levels written as
         each market's own values as change_market writes one market's, and all of it checked, saved and applied in ONE
-        change_many: a market whose other own values do not hold with the rest refuses the whole change, named."""
+        change_many: a market whose other own values do not hold with the rest refuses the whole change, named. Previewed
+        (preview) as any change through change_many: it stops there, before anything is saved."""
         if self.restarting():
             return False, self.restarting()
         if not isinstance(markets, list):
@@ -681,7 +682,7 @@ class Console:
         what = ("、".join(names[:3]) + (f" 等 {len(keys)} 个市场的" if len(keys) > 3 else " 的") + f"全部档位={ladder}"
                 + (f"（{'；'.join(notes)}）" if notes else ""))
         ok, reply = await self.change_many({"PREOPEN_MARKET_SETTINGS": json.dumps(own, ensure_ascii=False, sort_keys=True)},
-                                           what, via, **kw)
+                                           what, via)
         # the page's answer said by market, not value by value (9 markets: 27 lines, a toast over a phone's whole screen);
         # the notice and the settings log keep every value
         diff = settings_diff(s, self.engine.s) if ok and len(keys) > 1 else []
