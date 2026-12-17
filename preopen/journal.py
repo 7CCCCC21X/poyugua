@@ -101,20 +101,22 @@ def day_start(ts: float) -> float:
     return dt.datetime(d.year, d.month, d.day, tzinfo=mk.BEIJING).timestamp()
 
 
-WHEN = re.compile(r"^(?:(\d{4})-)?(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?$")
+WHEN = re.compile(r"^(?:(\d{4})-)?(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$")
 
 
 def parse_when(text: str, now: float) -> tuple[float, bool]:
     """A moment the operator typed, Beijing time: 2026-11-20, 11-20, 11/20, 2026-11-20T08:30 (the page's picker),
-    11-20 08:30. Returns (the moment, whether a time of day was given). A month and day without a year is the latest
-    such date not after tomorrow (typed in January, 12-30 is last December's). ValueError when it is not one."""
+    11-20 08:30, 2026-11-20T08:30:45 (an update's moment, to the second). Returns (the moment, whether a time of day
+    was given). A month and day without a year is the latest such date not after tomorrow (typed in January, 12-30 is
+    last December's). ValueError when it is not one."""
     m = WHEN.match(text.strip().replace("/", "-").replace("：", ":"))
     if not m:
         raise ValueError(f"看不懂的时间：{text}（写成 11-20、2026-11-20 或 11-20 08:30）")
-    year, month, day, hour, minute = m.groups()
+    year, month, day, hour, minute, second = m.groups()
     this_year = dt.datetime.fromtimestamp(now, mk.BEIJING).year
     try:
-        moment = dt.datetime(int(year or this_year), int(month), int(day), int(hour or 0), int(minute or 0), tzinfo=mk.BEIJING)
+        moment = dt.datetime(int(year or this_year), int(month), int(day), int(hour or 0), int(minute or 0), int(second or 0),
+                             tzinfo=mk.BEIJING)
         if not year and moment.timestamp() > day_start(now) + 2 * 86400:
             moment = moment.replace(year=this_year - 1)
         if not 2000 <= moment.year <= 2100:   # 9999-12-31 went on to the day after it, past what a date holds: a 500
@@ -189,7 +191,12 @@ def span_from(name: str, frm: str, to: str, now: float,
         span = preset_span(name, now)
 
     def picker(ts: float) -> str:
-        return dt.datetime.fromtimestamp(ts, mk.BEIJING).strftime("%Y-%m-%dT%H:%M")
+        # to the minute, as the page's picker writes it; an update's moment to the second (12-17 audit: a change at
+        # 10:30:45 started from 10:30, and the window of 10:30, quoted on the settings before it, was counted after it;
+        # two changes in one minute were one start). A fraction of a second goes up: the windows start on the minute,
+        # so the same ones are in as from the moment itself.
+        moment = dt.datetime.fromtimestamp(math.ceil(ts), mk.BEIJING)
+        return moment.strftime("%Y-%m-%dT%H:%M:%S" if moment.second else "%Y-%m-%dT%H:%M")
     presets = {k: dict(zip(("from", "to"), map(picker, preset_span(k, now) or (now, now)))) for k in RANGES if k not in ("all", "update")}
     label = label or (RANGES.get(name) if name not in ("custom", "since", "all") and span else span_label(span))
     return span, {"range": name, "label": label, "from": picker(span[0]) if span else "",

@@ -1519,6 +1519,12 @@ function secs(v) {
   const s = Math.round(v);
   return s >= 600 ? Math.round(s / 60) + " 分" : s >= 60 ? Math.floor(s / 60) + " 分" + (s % 60 ? " " + (s % 60) + " 秒" : "") : s + " 秒";
 }
+// a lead before the start (before: 开场前 in front); one after it, a fill or a cancel confirmed once the window was
+// open, reads 开场后 (12-17 audit: it read 开场前 -3 秒, and -5 秒 under 首次成交距开场)
+function lead(v, before) {
+  if (v == null) return "—";
+  return Math.round(v) < 0 ? "开场后 " + secs(-v) : (before ? "开场前 " : "") + secs(v);
+}
 const store = { get(k, d) { try { return localStorage.getItem(k) ?? d; } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} } };
 const ask = (q) => new Promise((ok) => { if (native) { try { return tg.showConfirm(q, ok); } catch (e) {} } ok(window.confirm(q)); });
 let toastTimer = null;
@@ -2195,7 +2201,17 @@ function jQuery(f) {
   if (f.day && f.day !== "all") p.set("day", f.day);
   return p.toString();
 }
-const shownQuery = () => state.jShown != null ? state.jShown : jQuery();   // the filter of what is on the page: an export is of that
+// The filter of what is on the page: an export (and a price's fills) is of that. A time named by the day or by the last
+// update (今天, 近 7 天, 上次更新起) goes as the moments it stood for when the review came (12-17 audit: past midnight, or
+// after a settings change, the file was of the new day or the newer update while the page still showed the last)
+const shownQuery = () => {
+  if (state.jShown == null) return jQuery();
+  const p = new URLSearchParams(state.jShown), S = state.journal && state.journal.span;
+  if (S && S.from && S.range === p.get("range") && S.range !== "custom" && S.range !== "since") {
+    p.set("range", S.to ? "custom" : "since"); p.set("from", S.from); if (S.to) p.set("to", S.to);
+  }
+  return p.toString();
+};
 // A long table shows its first rows; 展开 puts all of them in a box of its own with the header in sight. (The boxes
 // were there from the start: on a phone a swipe over one moved the table and not the page, 500 rows deep.)
 const CAPS = {jDay: 10, jMarket: 12, jDetail: 12, jWeekendEach: 6, jPriceRows: 12};
@@ -2303,6 +2319,9 @@ function renderFilters(info) {
     const k = el.dataset.jr;
     if (k === "custom") {  // the picker opens on the bounds shown now (or the last 7 days); 筛选 applies it
       const P = (info && info.presets) || {}, now = info && info.range !== "all" ? info : P["7d"] || {};
+      // since an update (no end): from that moment to the end of tomorrow (windows are quoted a day ahead), the same
+      // windows; the end was left empty and 筛选 said 开始和结束都要选 (12-17 audit)
+      if (now.from && !now.to && $("jCustom").dataset.open !== "1") showCustom(pickerTime(now.from), pickerTime((P.today || {}).to, 1));
       if (!$("jFrom").value) $("jFrom").value = state.jFrom || now.from || "";
       if (!$("jTo").value) $("jTo").value = state.jTo || now.to || "";
       $("jCustom").dataset.open = "1"; $("jCustom").hidden = false; return;
@@ -2310,17 +2329,20 @@ function renderFilters(info) {
     $("jCustom").dataset.open = ""; loadJournal({range: k});
   };
   // the update points (a settings change, a new version of the trading), the latest first: 上次更新起 is the first one
-  const ups = (info && info.updates) || [], sel = $("jUpdates");
-  if (info) $("jUpdateRow").hidden = !ups.length;   // before the first review the row is there, empty: nothing under it moves when the list comes
-  sel.disabled = !ups.length;
+  const ups = (info && info.updates) || [], sel = $("jUpdates"), since = F.range === "since" ? F.from || "" : "";
+  if (info) $("jUpdateRow").hidden = !ups.length && !since;   // before the first review the row is there, empty: nothing under it moves when the list comes
+  sel.disabled = !ups.length && !since;
   sel.replaceChildren();
   const opt = (value, text) => { const o = document.createElement("option"); o.value = value; o.textContent = text; sel.appendChild(o); return o; };
   opt("", "从某一次更新开始看…");
   ups.forEach((u, i) => opt(String(i), `${u.when} ${u.kind}${u.text ? "：" + u.text : ""}`));
-  const chosen = F.range === "update" ? 0 : F.range === "since" ? ups.findIndex((u) => u.from === F.from) : -1;
-  sel.value = chosen >= 0 ? String(chosen) : "";
+  // an update's start is to the second (two in one minute are two entries); one that is none of these (older than
+  // the ones listed, remembered from an earlier visit) is said here: no time chip is lit for it (12-17 audit)
+  const chosen = F.range === "update" ? 0 : since ? ups.findIndex((u) => u.from === since) : -1;
+  if (since && chosen < 0) opt("since", since.slice(5, 16).replace("T", " ") + " 起");
+  sel.value = chosen >= 0 ? String(chosen) : since ? "since" : "";
   sel.onchange = () => {
-    if (sel.value === "") return;
+    if (sel.value === "" || sel.value === "since") return;
     const i = Number(sel.value);
     $("jCustom").dataset.open = "";
     loadJournal(i === 0 ? {range: "update"} : {range: "since", from: ups[i].from});
@@ -2343,6 +2365,12 @@ function renderFilters(info) {
 // they kept the range before it and 筛选 went back to that one; after a reload on a remembered range they stood empty
 // and 筛选 was refused.
 function showCustom(from, to) { $("jFrom").value = from || ""; $("jTo").value = to || ""; }
+// a moment of the server's (Beijing; to the second when it has one) as the picker takes it: up to the next minute (the
+// windows start on the minute: the same ones are in), and `days` later
+function pickerTime(t, days) {
+  const ms = Date.parse(t + "Z");
+  return isNaN(ms) ? "" : new Date(Math.ceil(ms / 60000) * 60000 + (days || 0) * 86400000).toISOString().slice(0, 16);
+}
 if (state.jRange === "custom") showCustom(state.jFrom, state.jTo);
 $("jApply").onclick = () => {
   const from = $("jFrom").value, to = $("jTo").value;
@@ -2362,7 +2390,10 @@ function niceStep(raw) { const p = Math.pow(10, Math.floor(Math.log10(raw))), n 
 function tickText(v) { const a = Math.abs(v); return (v < 0 ? "-$" : "$") + (a >= 10000 ? (a / 1000).toFixed(a % 1000 ? 1 : 0) + "K" : a.toFixed(a < 10 && a % 1 ? 1 : 0)); }
 function renderChart() {
   const days = (state.journal && state.journal.by_day) || [], box = $("jChart");
-  const pts = days.slice().reverse();
+  // up to the newest day with a window that has started, as the line over 每日汇总: with windows quoted a day ahead the
+  // newest is tomorrow's, all zeros, and the curve ran on flat to it (12-17 audit)
+  const newest = days.findIndex((x) => x.quoted);
+  const pts = (newest < 0 ? [] : days.slice(newest)).reverse();
   $("jChartBox").hidden = pts.length < 2;
   if (pts.length < 2) return;
   let cum = 0;
@@ -2517,8 +2548,12 @@ function renderWeekend() {
     `<td>${pct(r.fill_rate)}</td><td>${pct(r.both_rate)}</td><td>${r.filled} / ${r.quoted}${r.upcoming ? `<span class="muted">+${r.upcoming}</span>` : ""}</td>` +
     `<td>${money(r.volume)}</td><td>${r.avg_pnl == null ? "—" : signed(r.avg_pnl)}</td><td>${pct(r.roi)}</td>`;
   table("jWeekendSplit", head, W.split.map((r) => `<tr${(state.jDay === r.key) ? ' class="cur"' : ""}><td>${esc(r.name)}</td>${cells(r)}</tr>`));
-  table("jWeekendParts", head, W.parts.map((r) => `<tr><td>${twoLine(r.name)}</td>${cells(r)}</tr>`), "这段时间没有周末的场次");
-  table("jWeekendEach", head, W.each.map((r, i) => `<tr data-we="${i}" style="cursor:pointer"><td><button type="button" class="link">${esc(r.name.replace("（进行中）", ""))}</button>` +
+  // no weekend window in the filter (its four stretches came all zeros, or none): that said once, and no empty table of
+  // each weekend under it (12-17 audit)
+  const parts = W.parts || [], each = W.each || [], any = each.length > 0 || parts.some((r) => r.quoted || r.filled || r.upcoming);
+  table("jWeekendParts", head, any ? parts.map((r) => `<tr><td>${twoLine(r.name)}</td>${cells(r)}</tr>`) : [], "这段时间没有周末的场次");
+  const eachBox = $("jWeekendEach").parentElement; eachBox.hidden = eachBox.previousElementSibling.hidden = !each.length;
+  table("jWeekendEach", head, each.map((r, i) => `<tr data-we="${i}" style="cursor:pointer"><td><button type="button" class="link">${esc(r.name.replace("（进行中）", ""))}</button>` +
     `${r.ongoing ? '<br><span class="muted small">进行中</span>' : ""}</td>${cells(r)}</tr>`), "这段时间没有周末的场次");
   $("jWeekendEach").onclick = (ev) => {   // on the table: its rows are written again when it is opened out
     const tr = ev.target.closest && ev.target.closest("[data-we]"), each = (state.journal.weekend || {}).each || [];
@@ -2535,10 +2570,16 @@ function redrawCharts() { if (!state.journal) return; renderChart(); renderModel
 let chartTimer = null;
 window.addEventListener("resize", () => { clearTimeout(chartTimer); chartTimer = setTimeout(() => { if (state.tab === "journal") redrawCharts(); }, 200); });
 
+// 按市场's sort chips: the sort being worked out lit at once, as the filter's chips are (it was lit seconds later, when
+// the answer came: 12-17 audit)
+function renderMSort() {
+  const now = jFilter().sort || "time";
+  $("mSort").innerHTML = MSORT.map(([k, label]) => `<button type="button" class="chip ${k === now ? "on" : ""}" aria-pressed="${k === now}" data-ms="${k}">${label}</button>`).join("");
+  for (const el of document.querySelectorAll("[data-ms]")) el.onclick = () => loadJournal({sort: el.dataset.ms});  // sorted on the server, over every market
+}
 function renderMarkets() {
   const d = state.journal; if (!d) return;
-  $("mSort").innerHTML = MSORT.map(([k, label]) => `<button type="button" class="chip ${k === state.mSort ? "on" : ""}" aria-pressed="${k === state.mSort}" data-ms="${k}">${label}</button>`).join("");
-  for (const el of document.querySelectorAll("[data-ms]")) el.onclick = () => loadJournal({sort: el.dataset.ms});  // sorted on the server, over every market
+  renderMSort();
   table("jMarket", ["市场（开场）", "盈亏", "结果", "成交额", "涨（份）", "跌（份）", "成交的档"], d.by_market.map((x) =>
     `<tr><td>${marketLink(x.slug, x.coin + " " + x.when)}</td><td>${x.pnl == null ? "—" : signed(x.pnl)}</td><td>${x.result ? esc(x.result) : '<span class="muted">待结算</span>'}</td>` +
     `<td>${money(x.volume)}</td><td>${x.up ? shares(x.up) : ""}</td><td>${x.down ? shares(x.down) : ""}</td><td>${esc(x.levels)}</td></tr>`), "这段时间没有成交的场次");
@@ -2569,25 +2610,28 @@ function renderPrice() {
   $("jPrice").onclick = (ev) => { const b = ev.target.closest && ev.target.closest("[data-price]"); if (b) openPrice(b.dataset.price); };   // on the table: a sort writes its rows again
 }
 let priceSeq = 0;
-async function openPrice(price) {
-  const seq = ++priceSeq, box = $("jPriceDetail"); box.innerHTML = '<p class="muted small">读取中…</p>';
-  opened.delete("jPriceRows");   // another price: its first rows, not the last one's whole list
+// quiet: the review was read again (the minute's refresh) and the price open is read with it: what is shown stays
+// until the new rows are in, a miss keeps it (12-17 audit: it kept the fills of when it was opened)
+async function openPrice(price, quiet) {
+  const seq = ++priceSeq, box = $("jPriceDetail");
+  if (!quiet) { box.innerHTML = '<p class="muted small">读取中…</p>'; opened.delete("jPriceRows"); }   // another price: its first rows, not the last one's whole list
   let r;
   const query = new URLSearchParams(shownQuery()), one = state.pMkt || "";
   if (one) query.set("coins", one);   // one market chosen on 按挂价: its windows only
   try { r = await api("/api/journal/price?" + query.toString() + "&price=" + encodeURIComponent(price), {timeout: 60000}); }
   catch (e) {   // the network dropped, or the 60 s ran out: the box stayed on 读取中… with nothing said
-    if (seq === priceSeq) box.innerHTML = String(e.message) === "sign in" ? "" : '<p class="warn small">没读到（断网或超时），再点一次这个价格重试</p>';
+    if (seq === priceSeq && !quiet) box.innerHTML = String(e.message) === "sign in" ? "" : '<p class="warn small">没读到（断网或超时），再点一次这个价格重试</p>';
     return;
   }
   if (seq !== priceSeq) return;   // another price (or another filter) was asked meanwhile
-  if (r.status !== 200 || !r.data || !Array.isArray(r.data.rows)) { box.innerHTML = ""; return toast((r.data && r.data.error) || `读不到（HTTP ${r.status}）`, true); }
-  const d = r.data;
-  box.innerHTML = `<h3 class="small">${one ? esc(marketNames()[one] || one.toUpperCase()) + " · " : ""}${d.price}¢ 成交的 ${d.count} 次（已结算的合计 ${signed(d.pnl)}，${d.losing} 次亏）<button type="button" class="link" id="jPriceClose">收起</button></h3><div class="scroll"><table id="jPriceRows"></table></div>` +
+  if (r.status !== 200 || !r.data || !Array.isArray(r.data.rows)) { if (quiet) return; box.innerHTML = ""; return toast((r.data && r.data.error) || `读不到（HTTP ${r.status}）`, true); }
+  const d = r.data, was = quiet && box.querySelector(".scroll"), at = was ? [was.scrollLeft, was.scrollTop] : null;
+  box.innerHTML = `<h3 class="small" data-open="${esc(price)}" data-mkt="${esc(one)}">${one ? esc(marketNames()[one] || one.toUpperCase()) + " · " : ""}${d.price}¢ 成交的 ${d.count} 次（已结算的合计 ${signed(d.pnl)}，${d.losing} 次亏）<button type="button" class="link" id="jPriceClose">收起</button></h3><div class="scroll"><table id="jPriceRows"></table></div>` +
     (d.more ? `<p class="muted small">只列亏得最多的 ${d.rows.length} 次，另有 ${d.more} 次在导出的成交明细里</p>` : "");
   table("jPriceRows", ["市场（开场）", "第几档", "涨（份）", "跌（份）", "成本", "结果", "盈亏", "首次成交距开场"], d.rows.map((x) =>
     `<tr><td>${marketLink(x.slug, x.coin + " " + x.when)}</td><td>${x.level}</td><td>${x.up || ""}</td><td>${x.down || ""}</td><td>${money(x.cost)}</td>` +
-    `<td>${x.result ? esc(x.result) : '<span class="muted">待结算</span>'}</td><td>${x.pnl == null ? "—" : signed(x.pnl)}</td><td>${secs(x.first_fill_lead_s)}</td></tr>`));
+    `<td>${x.result ? esc(x.result) : '<span class="muted">待结算</span>'}</td><td>${x.pnl == null ? "—" : signed(x.pnl)}</td><td>${lead(x.first_fill_lead_s)}</td></tr>`));
+  if (at) [box.querySelector(".scroll").scrollLeft, box.querySelector(".scroll").scrollTop] = at;   // where the reader was in it
   $("jPriceClose").onclick = () => { box.innerHTML = ""; };
   edges();
 }
@@ -2608,7 +2652,10 @@ function renderChanges(list, labels) {
     (long ? `<p class="more"><button type="button" class="link" id="jChangesMore" aria-expanded="${open}">${open ? `收起，只看最近 ${CHANGES_SHOWN} 次` : `展开全部 ${list.length} 次改参`}</button></p>` : "");
   for (const el of box.querySelectorAll("[data-since]")) el.onclick = () => {
     const c = list[Number(el.dataset.since)];
-    const from = new Date(((c.end || c.at) + 8 * 3600) * 1000).toISOString().slice(0, 16);   // Beijing, as the picker writes it
+    // Beijing, to the second as the server writes an update's moment (a fraction up): from the minute, the window of
+    // that minute, quoted on the settings before the change, was counted after it (12-17 audit)
+    const t = Math.ceil(c.end || c.at), from = new Date((t + 8 * 3600) * 1000).toISOString().slice(0, t % 60 ? 19 : 16);
+    $("jCustom").dataset.open = "";
     loadJournal({range: "since", from});   // from this change on, with no end: tomorrow's windows are in it too
   };
   if (long) $("jChangesMore").onclick = () => { if (open) opened.delete("jChanges"); else opened.add("jChanges"); renderChanges(list, labels); edges(); };
@@ -2733,15 +2780,17 @@ function renderJournal() {
   table("jSide", ["", "份数", "成本", "回款", "盈亏", "赢的比例 / 保本"], d.by_side.map((x) =>
     `<tr><td>${twoLine(x.name)}</td><td>${shares(x.shares)}</td><td>${money(x.cost)}</td><td>${x.payout == null ? "—" : money(x.payout)}</td><td>${x.pnl == null ? "—" : signed(x.pnl)}</td>` +
     `<td>${x.win_rate == null ? (x.breakeven == null ? "" : "— / " + x.breakeven + "%") : `<span class="${x.win_rate >= x.breakeven ? "good" : "bad"}">${x.win_rate}%</span> / ${x.breakeven}%`}</td></tr>`));
+  // the late row's why under its name (开放 60 秒后 / 补挂、接管、重启后): on one line the first column was 235 px of a 375 px phone
   table("jSpeed", ["开放后几秒挂上", "报价", "成交率", "双边率", "已结算盈亏"], d.by_speed.map((x) =>
-    `<tr><td>${esc(x.bucket)}</td><td>${x.quotes}</td><td>${pct(x.fill_rate)}</td><td>${pct(x.both_rate)}</td><td>${signed(x.pnl)}</td></tr>`), "没有第一档的报价");
+    `<tr><td>${twoLine(x.bucket)}</td><td>${x.quotes}</td><td>${pct(x.fill_rate)}</td><td>${pct(x.both_rate)}</td><td>${signed(x.pnl)}</td></tr>`), "没有第一档的报价");
   $("jPushBox").hidden = !(d.by_push || []).length;   // the quotes whose market's announcement was heard (from 12-16)
   table("jPush", ["比广播晚几秒挂上", "报价", "成交率", "双边率", "已结算盈亏"], (d.by_push || []).map((x) =>
     `<tr><td>${esc(x.bucket)}</td><td>${x.quotes}</td><td>${pct(x.fill_rate)}</td><td>${pct(x.both_rate)}</td><td>${signed(x.pnl)}</td></tr>`));
   renderMarkets();
+  // the market's page on Polymarket from the window's name, once the rows carry its slug (按市场's and 看场次's do)
   table("jDetail", ["场次", "档", "价格", "涨", "跌", "成本", "结果", "盈亏", "挂上时距开场", "撤单确认", "首次成交距开场", "第几次"], d.detail.map((x) =>
-    `<tr><td>${esc(x.coin)} ${esc(x.when)}</td><td>${x.level}</td><td>${x.price}¢</td><td>${x.up || ""}</td><td>${x.down || ""}</td><td>${money(x.cost)}</td><td>${esc(x.result)}</td><td>${x.pnl == null ? "" : signed(x.pnl)}</td>` +
-    `<td>${secs(x.placed_lead_s)}</td><td>${x.cancel_lead_s == null ? "—" : "开场前 " + secs(x.cancel_lead_s)}</td><td>${secs(x.first_fill_lead_s)}</td><td>${x.attempt}</td></tr>`), "还没有成交");
+    `<tr><td>${x.slug ? marketLink(x.slug, x.coin + " " + x.when) : esc(x.coin + " " + x.when)}</td><td>${x.level}</td><td>${x.price}¢</td><td>${x.up || ""}</td><td>${x.down || ""}</td><td>${money(x.cost)}</td><td>${esc(x.result)}</td><td>${x.pnl == null ? "" : signed(x.pnl)}</td>` +
+    `<td>${lead(x.placed_lead_s)}</td><td>${lead(x.cancel_lead_s, true)}</td><td>${lead(x.first_fill_lead_s)}</td><td>${x.attempt}</td></tr>`), "还没有成交");
   $("jMore").textContent = d.detail_more ? `另有 ${d.detail_more} 条在导出的成交明细里` : "";
   // the files are of what the page shows; inside Telegram a page cannot save one, so the bot sends it into the chat
   $("xScope").textContent = `导出的是上面筛选的场次：${scope}。Excel 里是这一页的全部表，第一张「总览」写着每张表看什么。`;
@@ -2772,7 +2821,7 @@ async function loadJournal(next, force) {
   if (query !== state.jShown) { priceSeq++; $("jPriceDetail").innerHTML = ""; }   // a price's fills were of the last filter
   jLoading = query; state.jPending = want;
   if (!quiet) {
-    renderFilters(state.journal && state.journal.span); renderTrio(state.journal && state.journal.totals);
+    renderFilters(state.journal && state.journal.span); renderTrio(state.journal && state.journal.totals); renderMSort();
     $("jBody").classList.add("busy"); $("jProg").hidden = false;
   }
   if (!state.journal) jWaiting("正在计算复盘…记录多的时候要几秒", false);
@@ -2796,6 +2845,10 @@ async function loadJournal(next, force) {
     state.jDay = want.day; store.set("jDay", want.day);
     state.mSort = want.sort; store.set("mSort", want.sort);
     state.jPending = null;
+    // a market remembered that the server does not know (renamed, of another ledger) was left out there, and every
+    // market shown under its lit chip (12-17 audit): once the markets are known it goes, and the rest are asked again
+    const known = new Set((r.data.markets || []).map((m) => m.key)), mine = want.coins.filter((c) => known.has(c));
+    if (known.size && mine.length < want.coins.length) { state.jCoins = mine; store.set("jCoins", mine.join(",")); return loadJournal({coins: mine}); }
     const text = JSON.stringify(r.data);
     if (text === state.jText && !force) return;   // nothing changed: the tables (and where they are scrolled) stay
     state.jText = text; state.journal = r.data;
@@ -2804,6 +2857,9 @@ async function loadJournal(next, force) {
     $("jWait").hidden = true; $("jBody").hidden = false; $("jNav").hidden = false;   // in the page before it is drawn: the charts take their width from it
     renderJournal();
     for (const s of document.querySelectorAll("#tab-journal .scroll")) { const t = s.querySelector("table"); if (t && kept[t.id]) [s.scrollLeft, s.scrollTop] = kept[t.id]; }
+    // a price open under 按挂价: its fills read again with the review (they stayed as when it was opened: 12-17 audit)
+    const price = $("jPriceDetail").querySelector("[data-open]");
+    if (price) { if (price.dataset.mkt === (state.pMkt || "")) openPrice(price.dataset.open, true); else $("jPriceDetail").innerHTML = ""; }
   } catch (e) {
     if (String(e.message) === "sign in") return;
     if (seq === jSeq) failed = e && e.name === "AbortError" ? "算了 60 秒还没出来（记录很多）：先选短一点的时间，或者重试" : "连不上服务器，复盘没读到";
@@ -2813,7 +2869,7 @@ async function loadJournal(next, force) {
       if (failed && !state.journal) jWaiting(failed, true);
       else if (failed && !quiet) toast(failed + "，页面上还是上一次的结果", true);
       const d = state.journal;   // the chips back on the filter that is shown (a refused one, a failed one)
-      if (!quiet) { renderFilters(d && d.span); renderTrio(d && d.totals); }
+      if (!quiet) { renderFilters(d && d.span); renderTrio(d && d.totals); renderMSort(); }
     }
   }
 }
