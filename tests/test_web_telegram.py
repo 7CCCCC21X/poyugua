@@ -304,7 +304,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await handle("/export", ["7"])).files[0][0].startswith("复盘_近7天_"))
         # the CSV files, as before: /export csv [time]
         reply = await handle("/export", ["csv"])
-        self.assertEqual([n.split("_")[0] for n, _ in reply.files], ["市场盈亏", "每日汇总", "成交明细", "全部报价", "撤单时间复盘"])
+        self.assertEqual([n.split("_")[0] for n, _ in reply.files], ["市场盈亏", "每日汇总", "成交明细", "全部报价", "撤单时间复盘", "撤单准时"])
         markets = dict(reply.files)[next(n for n, _ in reply.files if n.startswith("市场盈亏"))].decode("utf-8")
         self.assertIn("BTC", markets)
         self.assertIn(",涨,5.1", markets)                          # up won: 10 shares paid $4.90

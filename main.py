@@ -428,12 +428,14 @@ def export(engine: Engine, args: list[str], read: Any = None) -> Reply:
     with journal.quiet_gc():
         review = journal.journal(read(lo, hi), now, engine.current_cancel(sorted(coins)), span, day_type=day_type,
                                  cancel_times=engine.cancel_times(),
-                                 cancel_refused=journal.cancel_check(engine.s, sorted(coins)))   # as the page's replay
+                                 cancel_refused=journal.cancel_check(engine.s, sorted(coins)),   # as the page's replay
+                                 punctual_every=True)   # 撤单准时: every window cancelled at its time (12-17)
         tag = f"{names}_{stamp}" if names else stamp
         files = [(f"市场盈亏_{tag}.csv", journal.markets_csv(review)), (f"每日汇总_{tag}.csv", journal.daily_csv(review)),
                  (f"成交明细_{tag}.csv", journal.detail_csv(q for q in read(lo, hi, True) if journal.day_ok(q["start"], day_type))),
                  (f"全部报价_{tag}.csv", journal.quotes_csv(q for q in read(lo, hi, True) if journal.day_ok(q["start"], day_type))),
-                 (f"撤单时间复盘_{tag}.csv", journal.cancel_csv(review["cancel"]))]
+                 (f"撤单时间复盘_{tag}.csv", journal.cancel_csv(review["cancel"])),
+                 (f"撤单准时_{tag}.csv", journal.punctual_csv(review["cancel"]))]
     t = review["totals"]["range"]   # the records read, narrowed to the days asked
     quoted = t["quoted"] + t["upcoming"]
     return Reply(f"📤 导出{label or '全部'}的记录：{quoted} 条报价，{t['filled']} 场有成交，成交额 ${t['volume']:.2f}，"

@@ -1450,7 +1450,7 @@ p.more { margin:6px 0 0; }
       <section class="sec" id="s-hour"><h2>按开场时段（北京时间几点）</h2><div class="scroll"><table id="jHour"></table></div><p class="muted small" id="jHourNote"></p></section>
 
       <div class="grp sec" id="g-tune" role="heading" aria-level="2">调参<span>撤单时间、排队、改完有没有变好</span></div>
-      <section class="sec" id="s-cancel"><h2>撤单时间回放：开场前几秒撤单最好</h2><p id="cAdvice"></p><p class="small" id="cConf"></p><div class="scroll"><table id="cRows"></table></div>
+      <section class="sec" id="s-cancel"><h2>撤单时间回放：开场前几秒撤单最好</h2><p id="cAdvice"></p><p class="small" id="cConf"></p><div id="cLate" hidden></div><div class="scroll"><table id="cRows"></table></div>
         <div id="cByMarket" hidden><p class="small"><b>按市场分开回放</b>：每个市场按它自己的场次各算一遍，和它现在设的撤单时间比（那个时间算不出来时，和当时实际比）</p><div class="scroll"><table id="cMarkets"></table></div></div>
         <details class="how"><summary>怎么看</summary><p class="muted small" id="cNote"></p></details></section>
       <section class="sec" id="s-times"><h2>什么时候成交的（按成交时刻）</h2><div class="scroll"><table id="cTimes"></table></div>
@@ -1471,7 +1471,7 @@ p.more { margin:6px 0 0; }
         <p class="muted small" id="xScope"></p>
         <div class="ops"><button id="xlsxAll">导出 Excel（全部表）</button><button class="secondary" id="xlsxSend" hidden>发到 Telegram</button></div>
         <p class="small" id="xNote" role="status" hidden></p>
-        <details class="how"><summary>只要其中一张表（CSV）</summary><div class="ops"><button class="secondary" id="csvMarkets">市场盈亏</button><button class="secondary" id="csvDaily">每日汇总</button><button class="secondary" id="csvDetail">成交明细</button><button class="secondary" id="csvQuotes">全部报价</button><button class="secondary" id="csvCancel">撤单时间复盘</button></div></details>
+        <details class="how"><summary>只要其中一张表（CSV）</summary><div class="ops"><button class="secondary" id="csvMarkets">市场盈亏</button><button class="secondary" id="csvDaily">每日汇总</button><button class="secondary" id="csvDetail">成交明细</button><button class="secondary" id="csvQuotes">全部报价</button><button class="secondary" id="csvCancel">撤单时间复盘</button><button class="secondary" id="csvPunctual">撤单准时（每一场）</button></div></details>
       </section>
       </div>
     </div>
@@ -2874,9 +2874,22 @@ function punctualLine(p) {
   // how late the cancels at their time were confirmed (records from 12-05 on keep their cancel time), and what came
   // while a cancel was on its way
   if (!p || !p.windows) return "";
-  const late = p.late5 ? `；<span class="warn">${p.late5} 场晚了 5 秒以上（${esc(p.worst.map((w) => `${w.window} ${w.late.toFixed(0)} 秒`).join("、"))}）</span>` : "";
+  const late = p.late5 ? `；<span class="warn">${p.late5} 场晚了 5 秒以上（最晚的：${esc(p.worst.map((w) => `${w.window} ${w.late.toFixed(0)} 秒`).join("、"))}；全部列在下面）</span>` : "";
   const transit = p.transit_fills ? `；撤单在路上（过了撤单时间、还没确认）成交 ${p.transit_fills} 笔 ${shares(p.transit_shares)} 份，盈亏 ${signed(p.transit_pnl)}` : "";
-  return `<br><span class="muted">撤单准时：${p.windows} 场到点撤单，确认比设定晚中位 ${p.median.toFixed(1)} 秒、最慢 ${p.max.toFixed(1)} 秒</span>${late}<span class="muted">${transit}</span>`;
+  return `<br><span class="muted">撤单准时：${p.windows} 场到点撤单，确认比设定晚中位 ${p.median.toFixed(1)} 秒、最慢 ${p.max.toFixed(1)} 秒</span>${late}<span class="muted">${transit}；每一场见导出的「撤单准时」表</span>`;
+}
+// every window whose cancel was confirmed more than 5 s after its time, the latest first (12-17: the three latest were
+// named, no more); the export's 撤单准时 sheet has every window cancelled at its time
+function lateList(p) {
+  const L = (p && p.late_list) || [];
+  if (!L.length) return "";
+  const on = (w) => w.transit_fills == null ? '<span class="muted">成交时刻不精确</span>'
+    : w.transit_fills ? `${w.transit_fills} 笔 ${shares(w.transit_shares)} 份 ${signed(w.transit_pnl)}` : "—";
+  return `<details class="how"><summary>晚了 5 秒以上的 ${p.late5} 场（最晚的在上面）</summary><div class="scroll"><table>` +
+    "<thead><tr><th>场次</th><th>设定撤单</th><th>确认撤掉</th><th>晚了</th><th>过了撤单时间还成交</th></tr></thead><tbody>" +
+    L.map((w) => `<tr><td>${w.slug ? marketLink(w.slug, w.window) : esc(w.window)}</td><td>开场前 ${esc(w.due)} 秒</td><td>开场前 ${esc(w.done)} 秒</td>` +
+      `<td class="warn">${w.late.toFixed(1)} 秒</td><td>${on(w)}</td></tr>`).join("") + "</tbody></table></div>" +
+    (p.late_more ? `<p class="muted small">还有 ${p.late_more} 场没列出：导出 Excel 的「撤单准时」表里有全部</p>` : "") + "</details>";
 }
 // the cancel time is changed from the page only on the whole sample of what it would change: one market chosen (its
 // own), none (the global one); never from the weekend's or the weekdays' alone, nor for several markets at once
@@ -2904,6 +2917,9 @@ function renderReplay(C) {
   if (rec) $("cApply").onclick = () => act("set_cancel", `把${whose}撤单改成开场前 ${secsLabel(rec)}？距开场不足的时间和订单自己的到期时间会一起调整（和 Telegram 复盘的按钮一样），立即生效。`, {seconds: rec, market: target}).then((ok) => { if (ok) loadJournal({}, true); });
   const conf = C.confidence || {level: "低", notes: []};
   $("cConf").innerHTML = `可信度：<b class="${conf.level === "高" ? "good" : conf.level === "中" ? "" : "warn"}">${esc(conf.level)}</b>　<span class="muted">${esc(conf.notes.join("；"))}</span>`;
+  const lateHtml = lateList(C.punctual), lateBox = $("cLate"), lateOpen = !!lateBox.querySelector("details[open]");
+  lateBox.innerHTML = lateHtml; lateBox.hidden = !lateHtml;
+  if (lateOpen && lateBox.querySelector("details")) lateBox.querySelector("details").open = true;   // kept open over a refresh
   const A = C.actual, base = C.baseline;
   const span = (g) => (g.from === g.to ? g.from + " 秒" : `${g.from}～${g.to} 秒`) + (g.current ? "（现在）" : "");
   table("cRows", ["开场前几秒撤", "盈亏", base ? "比" + esc(base.name) : "差", "有成交", "双边", "成交份数", "可比场次"],
@@ -3113,7 +3129,7 @@ function download(kind, b) {
     xNote("已导出：" + name + (initData ? "。Telegram 里可能存不下来：发 /export csv 让机器人把文件发给你" : ""));
   });
 }
-for (const [id, kind] of [["csvMarkets", "markets"], ["csvDaily", "daily"], ["csvDetail", "detail"], ["csvQuotes", "quotes"], ["csvCancel", "cancel"]]) $(id).onclick = () => download(kind, $(id));
+for (const [id, kind] of [["csvMarkets", "markets"], ["csvDaily", "daily"], ["csvDetail", "detail"], ["csvQuotes", "quotes"], ["csvCancel", "cancel"], ["csvPunctual", "punctual"]]) $(id).onclick = () => download(kind, $(id));
 $("xlsxAll").onclick = () => exporting($("xlsxAll"), async () => {
   const r = await api("/api/journal.xlsx?" + shownQuery(), {timeout: 60000});
   if (r.status !== 200 || !(r.data instanceof Blob)) return xNote(refused(r), true);

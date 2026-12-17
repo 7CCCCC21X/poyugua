@@ -59,6 +59,7 @@ END_SLACK_S = 2.0         # a cancel confirmed this much earlier than a candidat
 APPROX_MAX = 0.3          # fills timed by a snapshot above this share of the replay's: low confidence, no recommendation
 LAG_MAX_S = 30.0          # a window's cancel lag (decided to confirmed) above this is taken as this in the replay
 CANCEL_LATE_S = 5.0       # a cancel confirmed this long after its time is pointed out (as the engine's CANCEL_LATE_WARN_S)
+LATE_LISTED = 200         # the page lists this many of the windows cancelled late, the latest first (the export: every window)
 
 
 def num(value: Any) -> D:
@@ -508,6 +509,22 @@ def unverified_text(j: dict[str, Any]) -> str:
             + ("…" if u["count"] > 3 else "") + "。请到 Polymarket 的成交记录核对；结算时能读到成交记录的会自动核实")
 
 
+def cancel_timing(q: dict) -> tuple[float, float] | None:
+    """(how long before its start a record closed at its cancel time was to be cancelled, how many seconds after that
+    the exchange confirmed it: 0 when on time) from its cancel_due (kept since 12-05) and cancel_lead; None for any other
+    record. The review's 撤单准时, the exports' two columns and the 撤单准时 sheet all read it."""
+    if q.get("reason") != "到点撤单" or q.get("cancel_due") is None or q.get("cancel_lead") is None:
+        return None
+    due = q["start"] - float(q["cancel_due"])
+    return due, max(0.0, due - float(q["cancel_lead"]))
+
+
+def cancel_columns(q: dict) -> list[float | None]:
+    """The exports' 设定撤单距开场(秒) and 撤单晚了(秒) of a record (blank unless it closed at its cancel time)."""
+    t = cancel_timing(q)
+    return [None, None] if t is None else [round(t[0], 1), round(t[1], 1)]
+
+
 def punctual_text(p: dict[str, Any] | None) -> str:
     """The review's line on how punctual the cancels were ("" before a record kept its cancel time: 12-05 on)."""
     if not p or not p.get("windows"):
@@ -516,6 +533,7 @@ def punctual_text(p: dict[str, Any] | None) -> str:
             f"最慢 {p['max']:.1f} 秒")
     if p["late5"]:
         line += (f"；{p['late5']} 场晚了 {CANCEL_LATE_S:.0f} 秒以上（" + "、".join(f"{w['window']} {w['late']:.0f} 秒" for w in p["worst"])
+                 + (f"；全部 {p['late5']} 场见导出 Excel 的「撤单准时」表" if p["late5"] > len(p["worst"]) else "")
                  + "），看那时「最近的问题」里交易所怎么说")
     if p["transit_fills"]:
         line += (f"；撤单在路上（过了撤单时间、还没确认）成交 {p['transit_fills']} 笔 {mk.fmt(D(str(round(p['transit_shares'], 2))))} 份，"
@@ -954,7 +972,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
             coins: Iterable[str] | None = None, cards: dict[str, dict[str, Any]] | None = None,
             market_limit: int | None = None, market_sort: str = "time", day_type: str = "all",
             cancel_times: dict[str, int] | None = None,
-            cancel_refused: Callable[[str, int], str] | None = None) -> dict[str, Any]:
+            cancel_refused: Callable[[str, int], str] | None = None, punctual_every: bool = False) -> dict[str, Any]:
     """The review: totals (CARDS: today, yesterday, 7 days, all: always the whole of `records`, unless `cards` brings them made
     elsewhere), and for the windows starting within `span` (all of them for None) of the coins named (all for None):
     their totals ("range"), by day, coin, starting hour, price, side (pairs and one-sided), how fast the first level
@@ -984,7 +1002,7 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
     takes = Takes()
     by_price: dict[D, dict[str, Any]] = {}
     by_price_mk: dict[str, dict[D, dict[str, Any]]] = {}   # the same, a market on its own (12-17: "这里可以各个市场单独看")
-    sides, replay, model, weekend = Sides(), Replay(now, current, cancel_times, cancel_refused), Model(), Weekend(now)
+    sides, replay, model, weekend = Sides(), Replay(now, current, cancel_times, cancel_refused, punctual_every), Model(), Weekend(now)
     markets: list[tuple] = []   # compact (market_tuple): months of windows are many
     detail: collections.deque = collections.deque(maxlen=DETAIL_SHOWN)
     detail_n = 0
@@ -1475,8 +1493,9 @@ class Replay:
     only its earliest cancel and its fills (lead, side, shares, price, won), so a long ledger replays in little memory."""
 
     def __init__(self, now: float, current: int | None, cancel_times: dict[str, int] | None = None,
-                 refused: Callable[[str, int], str] | None = None) -> None:
+                 refused: Callable[[str, int], str] | None = None, every: bool = False) -> None:
         self.now, self.current = now, current
+        self.every = every   # punctual() lists every window cancelled at its time (the export's 撤单准时 sheet)
         # each market's cancel time by its name ("" for any other: the global), for its replay on its own (by_market)
         self.cancel_times = cancel_times
         # why the settings would refuse a cancel time for a market (by its name; "" the whole), "" when they take it
@@ -1486,7 +1505,7 @@ class Replay:
         self.windows: list[tuple[float | None, list[tuple[float, str, D, D, bool]], int, int, str, float | None, bool]] = []
         self.waiting = 0
         self.after_start = self.after_cancel = 0
-        self.lates: list[tuple[float, str]] = []    # how long after its cancel time a window's cancel was confirmed
+        self.lates: list[dict[str, Any]] = []    # each window cancelled at its time: how late it was confirmed (punctuality)
         self.transit = [0, D(0), D(0), D(0)]        # fills, shares, cost, payout while a cancel was on its way
 
     def add(self, recs: list[tuple[dict, dict[str, D], tuple[dict, bool]]]) -> None:
@@ -1527,35 +1546,49 @@ class Replay:
         as cancel_due, since 12-05; older ones are not counted), the latest of its records; and the fills that came
         while it was on its way, after the cancel time and before the confirmation (exact fill times only): what the
         lateness cost."""
-        late = []
+        worst: tuple[float, float, float] | None = None   # (late, due, done) of the window's latest record
+        n, shares, cost, payout, exact = 0, D(0), D(0), D(0), True
         for q, _, (timed, quality) in recs:
-            if q.get("reason") != "到点撤单" or q.get("cancel_due") is None or q.get("cancel_lead") is None:
+            timing = cancel_timing(q)
+            if timing is None:
                 continue
-            due_lead, done_lead = q["start"] - float(q["cancel_due"]), float(q["cancel_lead"])
-            late.append(max(0.0, due_lead - done_lead))
+            due_lead, late = timing
+            done_lead = float(q["cancel_lead"])
+            if worst is None or late > worst[0]:
+                worst = (late, due_lead, done_lead)
             if quality != EXACT:
+                exact = False   # the window's fills on the way are not all known: its own count is left blank
                 continue
             price, result = num(q["price"]), q.get("result")
             for side, ev in timed.items():
                 for lead, sh in ev:
                     if done_lead - END_SLACK_S <= lead < due_lead:
-                        self.transit[0] += 1
-                        self.transit[1] += sh
-                        self.transit[2] += sh * price
-                        self.transit[3] += sh * mk.paid(result, side)
-        if late:
-            q = recs[0][0]
-            self.lates.append((max(late), mk.window_name(q["coin"], int(q["start"]))))
+                        n, shares, cost, payout = n + 1, shares + sh, cost + sh * price, payout + sh * mk.paid(result, side)
+        if worst is None:
+            return
+        for i, v in enumerate((n, shares, cost, payout)):
+            self.transit[i] += v
+        q = recs[0][0]
+        self.lates.append({"late": worst[0], "due": worst[1], "done": worst[2], "start": int(q["start"]), "coin": q["coin"],
+                           "slug": q.get("slug"), "transit": (n, shares, payout - cost) if exact else None})
 
     def punctual(self) -> dict[str, Any]:
-        """The cancels' punctuality for the review (punctual_text says it)."""
-        lates = sorted(self.lates)
+        """The cancels' punctuality for the review (punctual_text says it): the windows cancelled more than
+        CANCEL_LATE_S late listed, the latest first (LATE_LISTED of them; 12-17: the three latest were named, no more),
+        and with `every`, every window cancelled at its time (the export's 撤单准时 sheet)."""
+        lates = sorted(self.lates, key=lambda w: (-w["late"], -w["start"]))   # the latest first
+        values = sorted(w["late"] for w in lates)
+        late = [w for w in lates if w["late"] > CANCEL_LATE_S]
         n, shares, cost, payout = self.transit
-        return {"windows": len(lates), "median": round(lates[len(lates) // 2][0], 2) if lates else None,
-                "max": round(lates[-1][0], 2) if lates else None, "late2": sum(1 for l, _ in lates if l > 2),
-                "late5": sum(1 for l, _ in lates if l > CANCEL_LATE_S),
-                "worst": [{"window": w, "late": round(l, 1)} for l, w in reversed(lates[-3:]) if l > CANCEL_LATE_S],
-                "transit_fills": n, "transit_shares": float(shares), "transit_pnl": float(round(payout - cost, 4))}
+        out = {"windows": len(values), "median": round(values[len(values) // 2], 2) if values else None,
+               "max": round(values[-1], 2) if values else None, "late2": sum(1 for v in values if v > 2),
+               "late5": len(late),
+               "worst": [{"window": mk.window_name(w["coin"], w["start"]), "late": round(w["late"], 1)} for w in late[:3]],
+               "late_list": [late_row(w) for w in late[:LATE_LISTED]], "late_more": max(0, len(late) - LATE_LISTED),
+               "transit_fills": n, "transit_shares": float(shares), "transit_pnl": float(round(payout - cost, 4))}
+        if self.every:
+            out["every"] = [late_row(w) for w in lates]
+        return out
 
     def current_of(self, name: str) -> int | None:
         """A market's cancel time now (its own setting, else the global one); the whole's without the markets' list."""
@@ -1880,8 +1913,36 @@ def market_lines(markets: list[dict], say: Callable[[dict], str]) -> list[str]:
     return out
 
 
+def late_row(w: dict[str, Any]) -> dict[str, Any]:
+    """A window of Replay.punctual as the page and the 撤单准时 sheet list it (the fills on the way blank where the
+    window's fill times are not all exact)."""
+    t = w["transit"]
+    return {"window": mk.window_name(w["coin"], w["start"]), "when": mk.hm(w["start"]), "day": day_of(w["start"]),
+            "market": mk.name_of(w["coin"]), "slug": w["slug"], "due": round(w["due"], 1), "done": round(w["done"], 1),
+            "late": round(w["late"], 1), "transit_fills": t[0] if t else None,
+            "transit_shares": float(t[1]) if t else None, "transit_pnl": float(round(t[2], 4)) if t else None}
+
+
+def punctual_table(p: dict[str, Any] | None) -> list[list[Any]]:
+    """Every window cancelled at its time (Replay.punctual's `every`), the latest first: when it was to be cancelled,
+    when the exchange confirmed it, how late, and what filled after its cancel time (blank where the fill times are not
+    exact). 12-17: the review named the three latest only."""
+    rows: list[list[Any]] = [["场次（北京时间）", "日期", "市场", "设定撤单距开场(秒)", "确认撤掉距开场(秒)", "晚了(秒)",
+                              f"晚 {CANCEL_LATE_S:.0f} 秒以上", "过了撤单时间还成交(笔)", "过了撤单时间成交份数", "过了撤单时间成交盈亏$"]]
+    every = (p or {}).get("every") or []
+    rows += [[w["when"], w["day"], w["market"], w["due"], w["done"], w["late"], "是" if w["late"] > CANCEL_LATE_S else "",
+              w["transit_fills"], w["transit_shares"], w["transit_pnl"]] for w in every]
+    if not every:
+        rows.append(["没有到点撤单的场次（12-05 以前的记录没存设定的撤单时间，算不了）"])
+    return rows
+
+
+def punctual_csv(cancel: dict[str, Any]) -> str:
+    return to_csv(punctual_table(cancel.get("punctual")))
+
+
 def cancel_review(records: Iterable[dict], now: float, current: int | None = None,
-                  cancel_times: dict[str, int] | None = None) -> dict[str, Any]:
+                  cancel_times: dict[str, int] | None = None, every: bool = False) -> dict[str, Any]:
     """The cancel-time replay (Replay) of the windows among `records` whose story is over."""
     groups: dict[str, list] = defaultdict(list)
     for q in records:
@@ -1893,7 +1954,7 @@ def cancel_review(records: Iterable[dict], now: float, current: int | None = Non
         if q["start"] + mk.period_of(q["coin"]) > now:
             continue  # its story is not over
         groups[q["slug"]].append((q, f, fill_events(q) if any(f.values()) else ({}, EXACT)))
-    replay = Replay(now, current, cancel_times)
+    replay = Replay(now, current, cancel_times, every=every)
     for recs in groups.values():
         replay.add(recs)
     return replay.finish()
@@ -1986,6 +2047,7 @@ def detail_row(q: dict, whole: bool = True) -> dict[str, Any]:
         "pnl": q.get("pnl") if whole else None,
         "placed_lead_s": round(q["start"] - float(q["placed"])) if q.get("placed") else None,
         "cancel_lead_s": q.get("cancel_lead"),
+        **dict(zip(("cancel_set_s", "cancel_late_s"), cancel_columns(q))),   # 12-17: how late its cancel was confirmed
         "first_fill_lead_s": round(q["start"] - min(firsts)) if firsts else None,
         "redeem": q.get("redeem") or "",
         "up_times": fill_times_text(q, "up"), "down_times": fill_times_text(q, "down"),
@@ -2048,15 +2110,15 @@ def detail_table(records: Iterable[dict], limit: int | None = None) -> list[list
     """Every level of a window that filled, the latest first (the latest `limit` of them); a window waiting for a
     level's result waits whole (detail_row)."""
     rows = [["场次（北京时间）", "日期", "币种", "档", "价格¢", "份数", "第几次报价", "涨成交", "跌成交", "成本$", "结果", "盈亏$",
-             "挂上时距开场(秒)", "撤单确认距开场(秒)", "首次成交距开场(秒)", "涨成交时刻(开场前秒:份)", "跌成交时刻(开场前秒:份)",
-             "成交时刻精确", "领取", "成交核实"]]
+             "挂上时距开场(秒)", "撤单确认距开场(秒)", "设定撤单距开场(秒)", "撤单晚了(秒)", "首次成交距开场(秒)",
+             "涨成交时刻(开场前秒:份)", "跌成交时刻(开场前秒:份)", "成交时刻精确", "领取", "成交核实"]]
     for q, whole in filled_newest(records):
         if limit is not None and len(rows) > limit:
             break
         d = detail_row(q, whole)
         rows.append([d["when"], d["day"], d["coin"], d["level"], d["price"], d["shares"], d["attempt"], d["up"], d["down"],
                      round(d["cost"], 4), d["result"], None if d["pnl"] is None else round(float(d["pnl"]), 4), d["placed_lead_s"],
-                     d["cancel_lead_s"], d["first_fill_lead_s"], d["up_times"], d["down_times"],
+                     d["cancel_lead_s"], d["cancel_set_s"], d["cancel_late_s"], d["first_fill_lead_s"], d["up_times"], d["down_times"],
                      QUALITY_CN.get(d["exact"], d["exact"]), d["redeem"], d["check"]])
     return rows
 
@@ -2218,8 +2280,8 @@ def quotes_rows(records: Iterable[dict], limit: int | None = None) -> tuple[list
     """quotes_table, and how many quotes there were in all (past the limit too)."""
     total = 0
     rows = [["场次（北京时间）", "日期", "币种", "档", "第几次报价", "价格¢", "份数", "状态", "结束原因", "挂上时距开场(秒)",
-             "上架后几秒挂上", "开放下单后几秒挂上", "撤单确认距开场(秒)", "涨成交", "跌成交", "涨成交时刻(开场前秒:份)",
-             "跌成交时刻(开场前秒:份)", "结果", "盈亏$", "成交核实"]]
+             "上架后几秒挂上", "开放下单后几秒挂上", "撤单确认距开场(秒)", "设定撤单距开场(秒)", "撤单晚了(秒)", "涨成交", "跌成交",
+             "涨成交时刻(开场前秒:份)", "跌成交时刻(开场前秒:份)", "结果", "盈亏$", "成交核实"]]
     for q in newest_first(records):
         f = filled(q)
         if q.get("foreign") or (not q.get("placed") and not any(f.values())
@@ -2234,7 +2296,7 @@ def quotes_rows(records: Iterable[dict], limit: int | None = None) -> tuple[list
                      round(q["start"] - placed) if placed else None,
                      round(placed - float(q["listed"]), 1) if placed and q.get("listed") else None,
                      round(placed - float(q["opened"]), 2) if placed and q.get("opened") else None,
-                     q.get("cancel_lead"), float(f.get("up", 0)), float(f.get("down", 0)),
+                     q.get("cancel_lead"), *cancel_columns(q), float(f.get("up", 0)), float(f.get("down", 0)),
                      fill_times_text(q, "up"), fill_times_text(q, "down"), mk.RESULT_CN.get(str(q.get("result") or ""), ""),
                      None if q.get("pnl") is None else round(float(q["pnl"]), 4), check_text(q)])
     return rows, total

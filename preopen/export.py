@@ -35,6 +35,8 @@ GUIDE: tuple[tuple[str, str], ...] = (
     ("档位", "每个价格报价多少次、成交率、买到的那一边赢的比例。赢的比例低于保本比例（=价格）的价格在亏钱：降价或去掉这一档"),
     ("成交时刻", "成交离开场多久：越靠近开场越可能是知道方向的人在吃单。哪一行赢的比例低于保本，就把撤单提前到它之前"),
     ("撤单时间", "如果开场前 X 秒撤单会怎样（同一批场次重算），每一行和现在的设置比：★ 是最好的；还有可信度"),
+    ("撤单准时", "每一场到点撤单的：设定开场前几秒撤、交易所确认撤掉时是开场前几秒、晚了几秒（最晚的在最上面，晚 5 秒以上的标出来），"
+                 "过了撤单时间、还没确认时进来的成交和盈亏。12-05 以前的记录没存设定的撤单时间，不在里面"),
     ("方向", "配成对的份数（锁定价差）和单边多出来的份数分开算：单边那部分赢的比例低于保本，就是被知道方向的人吃了"),
     ("速度", "第一档开放后几秒挂上：挂得慢的那几档双边率低、亏钱，说明排队靠后只吃到单边"),
     ("改参对比", "每次改参数，改之前和改之后一样长的时间各自的成交率、双边率、成交额、盈亏"),
@@ -126,6 +128,9 @@ def overview(review: dict[str, Any], label: str, now: float, mode: str, quotes: 
         ["撤单时间", c["advice"]],
         *([["成交未核实", line]] if (line := journal.unverified_text(review)) else []),
         ["可信度", f"{(c.get('confidence') or {}).get('level', '低')}：{'；'.join((c.get('confidence') or {}).get('notes') or [])}"],
+        # how late the cancels were confirmed (every window in the 撤单准时 sheet, 12-17)
+        *([["撤单准时", line.split("撤单准时：", 1)[-1] + "（每一场见「撤单准时」表）"]]
+          if (line := journal.punctual_text(c.get("punctual"))) else []),
     ]
     for r in (review.get("weekend") or {}).get("split", []):
         if r["filled"]:
@@ -253,7 +258,7 @@ def build(records: Any, now: float, current: int | None, span: tuple[float, floa
         return [q for q in source if keep(q)] if isinstance(source, list) else (q for q in source if keep(q))
     with journal.quiet_gc():
         review = journal.journal(stream(), now, current, span, day_type=day_type, cancel_times=cancel_times,
-                                 cancel_refused=cancel_refused)
+                                 cancel_refused=cancel_refused, punctual_every=True)   # the 撤单准时 sheet: every window
         cancel = review["cancel"]
         changes = changes_for(records, now, settings_log, coins, day_type)
         quotes, quotes_all = journal.quotes_rows(stream(True, days=True), QUOTES_KEPT)
@@ -271,6 +276,7 @@ def build(records: Any, now: float, current: int | None, span: tuple[float, floa
         Sheet("档位", journal.price_table(review)),
         Sheet("成交时刻", journal.fill_time_table(cancel)),
         Sheet("撤单时间", replay_rows, bold=replay_bold),
+        Sheet("撤单准时", journal.punctual_table(cancel.get("punctual"))),
         Sheet("方向", journal.side_table(review)),
         Sheet("速度", journal.speed_table(review)),
         Sheet("改参对比", journal.changes_table(changes, {k: label for k, label, _ in config.CONTROL_KEYS})),

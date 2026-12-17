@@ -53,7 +53,7 @@ class TelegramCsvTest(unittest.TestCase):
             reply = main.export(e, ["csv", *config.KNOWN_MARKETS[:30]])
         self.assertTrue(callable(review.call_args.kwargs.get("cancel_refused")))
         names = [name for name, _ in reply.files]
-        self.assertEqual(len(names), 5)
+        self.assertEqual(len(names), 6)   # 撤单准时 too (12-17)
         for name in names:
             self.assertIn("等30个市场", name)
             self.assertLessEqual(len(name.encode("utf-8")), 200, name)

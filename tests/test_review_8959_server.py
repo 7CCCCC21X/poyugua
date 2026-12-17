@@ -64,8 +64,8 @@ class FirstFillTest(unittest.TestCase):
         q["orders"]["up"]["first_fill"] = T0 + 5                 # the snapshot saw it 5 s after the start
         d = journal.detail_row(q)
         self.assertEqual((d["up_times"], d["first_fill_lead_s"]), ("120.0:20", 120))      # was: -5
-        row = journal.detail_table([q])[1]
-        self.assertEqual((row[14], row[15]), (120, "120.0:20"))
+        head, row = journal.detail_table([q])[:2]
+        self.assertEqual((row[head.index("首次成交距开场(秒)")], row[head.index("涨成交时刻(开场前秒:份)")]), (120, "120.0:20"))
         self.assertEqual(journal.price_markets([q], T0 + 3600, 47)["rows"][0]["first_fill_lead_s"], 120)   # 按挂价's rows
 
     def test_kept_without_the_trades_the_snapshot_says_it(self):

@@ -351,6 +351,7 @@ class Console:
         refused = journal.cancel_check(self.engine.s, coins)
         tag = export.clip_name("".join(ch for ch in label.replace("～", "至") if ch.isalnum() or ch in "-_"),   # as file_name;
                                export.NAME_BYTES - len("preopen-cancel-review-.csv"))      # the longest name's room
+        every = kind == "punctual"   # 撤单准时 (12-17): every window cancelled at its time, the latest first
         lo, hi = span or (float("-inf"), float("inf"))
 
         def work(read: Callable[..., Any]) -> tuple[str, str]:
@@ -362,7 +363,9 @@ class Console:
             if kind == "detail":
                 return f"preopen-fills-{tag}.csv", journal.detail_csv(stream(True))
             review = journal.journal(stream(days=False), now, cancel_s, span, day_type=day, cancel_times=times,
-                                     cancel_refused=refused)
+                                     cancel_refused=refused, punctual_every=every)
+            if every:
+                return f"preopen-punctual-{tag}.csv", journal.punctual_csv(review["cancel"])
             if kind == "daily":
                 return f"preopen-daily-{tag}.csv", journal.daily_csv(review)
             if kind == "markets":
