@@ -360,3 +360,15 @@ def span(seconds: float) -> str:
         return f"{s // 60} 分"
     h, m = divmod(s // 60, 60)
     return f"{h} 小时" + (f" {m} 分" if m else "")
+
+
+def span_s(seconds: float) -> str:
+    """A duration to the second: 47 秒, 2 分 47 秒, 1 小时 5 分 3 秒."""
+    h, rest = divmod(int(round(abs(seconds))), 3600)
+    m, s = divmod(rest, 60)
+    return f"{h} 小时 {m} 分 {s} 秒" if h else f"{m} 分 {s} 秒" if m else f"{s} 秒"
+
+
+def lead_text(ahead: float) -> str:
+    """How long before the start (开场前 2 分 47 秒), or after it (开场后 5 秒: it read 开场前 -5 秒)."""
+    return f"开场前 {span_s(ahead)}" if round(ahead) >= 0 else f"开场后 {span_s(ahead)}"

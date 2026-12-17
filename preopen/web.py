@@ -1559,7 +1559,8 @@ $("loginBtn").onclick = async () => {
   $("loginBtn").disabled = true; $("loginMsg").textContent = "";
   try {
     const r = await fetch("/api/login", {method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"}, body: JSON.stringify({key: $("key").value})});
-    if (r.status === 200) { $("login").hidden = true; $("app").hidden = false; go(state.tab); }
+    // in: the key typed is not kept in the page (12-17: it stayed in the hidden field, readable for as long as the tab was open)
+    if (r.status === 200) { $("key").value = ""; $("login").hidden = true; $("app").hidden = false; go(state.tab); }
     else {
       // a wrong key says the operator hears of it (where a notice goes: the answer's `told`); a source shut out is
       // told for how long, and whether by its own wrong keys or by everyone's (`why`: someone who typed none was told

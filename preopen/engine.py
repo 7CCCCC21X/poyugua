@@ -3104,9 +3104,10 @@ class Engine:
                 seen.append([round(seen_at, 3), str(matched - before)])
             else:
                 seen[-1] = [round(seen_at, 3), str(dnum(seen[-1][1]) + matched - before)]
-            ahead = q["start"] - self.now()
+            # the lead to the second, from when the fill was seen (12-17: 开场前 3 分 read as anything from 3 to 4
+            # minutes; it was taken when the notice was written, and after the start read 开场前 -5 秒)
             self.fills_pending.append(f"{mk.window_name(q['coin'], q['start'])} {mk.SIDES_CN[side]} +{mk.fmt(matched - before)} 份"
-                                      f" @{mk.fmt(dnum(q['price']) * 100)}¢（开场前 {mk.span(ahead)}）")
+                                      f" @{mk.fmt(dnum(q['price']) * 100)}¢（{mk.lead_text(q['start'] - seen_at)}）")
             self.counters["fills"] += 1
 
     # ------------------------------------------------------------------ account

@@ -168,6 +168,12 @@ console.log(JSON.stringify(out));
         self.assertEqual(got[4], "")
 
 
+class LoginFieldTest(unittest.TestCase):
+    def test_the_key_typed_is_not_kept_once_in(self):
+        """Signed in, the WEB_KEY typed stayed in the hidden password field for as long as the tab was open."""
+        self.assertIn('if (r.status === 200) { $("key").value = ""; $("login").hidden = true;', PAGE)
+
+
 class PhoneFieldTest(unittest.TestCase):
     def test_the_ladder_field_takes_the_width_on_a_phone(self):
         self.assertIn("@media (max-width:640px) { .mladder .custom { flex-wrap:wrap; } .mladder textarea { flex:1 1 100%; }", PAGE)
