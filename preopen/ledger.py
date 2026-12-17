@@ -15,11 +15,14 @@ redeemed), so the working set the loops walk stays a couple of days long.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
 from pathlib import Path
 from typing import Iterator
+
+LOG = logging.getLogger("preopen")
 
 MAY_REST = {"prepared", "placing", "open", "unknown"}   # an order that may be resting on the book, for all we know
 ENDED = {"final", "rejected", "not_sent", "not_found"}   # nothing left to cancel or read
@@ -78,20 +81,66 @@ class Ledger:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.lock = threading.Lock()
-        self.conn = sqlite3.connect(path, check_same_thread=False)
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.execute("PRAGMA journal_size_limit=8388608")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS quotes (key TEXT PRIMARY KEY, slug TEXT, start INTEGER, phase TEXT, data TEXT NOT NULL)")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS archive (key TEXT PRIMARY KEY, start INTEGER, data TEXT NOT NULL)")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
-        # archived records whose winnings are still to be claimed by this bot (restored when it can claim them)
-        self.conn.execute("CREATE TABLE IF NOT EXISTS unclaimed (key TEXT PRIMARY KEY)")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS archive_start ON archive(start, key)")   # the review reads by time
-        self.conn.commit()
+        self.read_only = ""   # why the ledger is open for reading only ("": writable)
+        try:
+            self.conn = self.open_writable()
+        except sqlite3.OperationalError as error:
+            self.conn = self.open_read_only(error)
         self.rows: dict[str, dict] = {}
         for key, data in self.conn.execute("SELECT key, data FROM quotes"):
             self.rows[key] = json.loads(data)
+
+    def open_writable(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA journal_size_limit=8388608")
+            conn.execute("CREATE TABLE IF NOT EXISTS quotes (key TEXT PRIMARY KEY, slug TEXT, start INTEGER, phase TEXT, data TEXT NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS archive (key TEXT PRIMARY KEY, start INTEGER, data TEXT NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            # archived records whose winnings are still to be claimed by this bot (restored when it can claim them)
+            conn.execute("CREATE TABLE IF NOT EXISTS unclaimed (key TEXT PRIMARY KEY)")
+            conn.execute("CREATE INDEX IF NOT EXISTS archive_start ON archive(start, key)")   # the review reads by time
+            conn.commit()
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def open_read_only(self, error: sqlite3.OperationalError) -> sqlite3.Connection:
+        """A ledger that cannot be opened for writing (12-17: a full disk, the WAL's shared-memory file not to be made,
+        and every start ended here, the cancel loop never running): read as it is, every write refused (the engine
+        holds new orders and goes on cancelling) till one finds room (writable). With its -wal left by a process that
+        did not close it, read through it (mode=ro, its shared memory there already); else as the file is (immutable:
+        closed whole, its -wal folded in). Neither: the error as it was."""
+        if self.path == ":memory:" or not Path(self.path).exists():
+            raise error
+        uri = Path(self.path).resolve().as_uri()
+        wal = Path(self.path + "-wal")
+        for mode in ("mode=ro",) + (() if wal.exists() and wal.stat().st_size else ("immutable=1",)):
+            try:
+                conn = sqlite3.connect(f"{uri}?{mode}", uri=True, check_same_thread=False)
+                conn.execute("SELECT count(*) FROM quotes").fetchone()
+            except sqlite3.Error:
+                continue
+            self.read_only = str(error) or type(error).__name__
+            LOG.error("账本只能读、写不进去（%s）：磁盘满了？暂停新挂，撤单照常；腾出空间后自动恢复", self.read_only)
+            return conn
+        raise error
+
+    def writable(self) -> None:
+        """Opened for reading only: opened afresh for writing (raises while it still cannot be; the engine's write probe
+        every WRITE_RETRY_S tries, and its hold on new orders lifts once one works)."""
+        if not self.read_only:
+            return
+        with self.lock:
+            if not self.read_only:
+                return
+            conn = self.open_writable()
+            old, self.conn, self.read_only = self.conn, conn, ""
+            old.close()
+        LOG.warning("账本又能写了")
 
     def save(self, q: dict) -> None:
         self.save_many([q])
@@ -99,6 +148,7 @@ class Ledger:
     def save_many(self, quotes: list[dict]) -> None:
         if not quotes:
             return
+        self.writable()
         with self.lock, self.conn:   # one transaction: committed whole, or rolled back (audit 11-27)
             self.conn.executemany(
                 "INSERT INTO quotes(key, slug, start, phase, data) VALUES (?, ?, ?, ?, ?) "
@@ -108,6 +158,7 @@ class Ledger:
             self.rows[q["key"]] = q
 
     def delete(self, key: str) -> None:
+        self.writable()
         with self.lock, self.conn:
             self.conn.execute("DELETE FROM quotes WHERE key = ?", (key,))
         self.rows.pop(key, None)
@@ -120,6 +171,7 @@ class Ledger:
         old = [q for q in self.rows.values() if archivable(q, now - ARCHIVE_AFTER_S)]
         if not old:
             return 0
+        self.writable()
         with self.lock, self.conn:
             self.conn.executemany("INSERT OR REPLACE INTO archive(key, start, data) VALUES (?, ?, ?)",
                                   [(q["key"], int(q["start"]), json.dumps(q, separators=(",", ":"))) for q in old])
@@ -183,6 +235,7 @@ class Ledger:
         """改绑: every archived record is the other account's — counted nowhere in this one's review, claimed nowhere
         from here — and nothing archived is left to claim (audit 11-28: only the working set was marked; the archive
         kept counting, and an archived claim was restored and claimed by the new account). One transaction."""
+        self.writable()
         with self.lock, self.conn:
             n = self.conn.execute("UPDATE archive SET data = json_set(data, '$.foreign', json('true'))").rowcount
             self.conn.execute("UPDATE archive SET data = json_set(data, '$.redeem', 'none') "
@@ -195,6 +248,7 @@ class Ledger:
         claimed in the archive and off the unclaimed list. One transaction."""
         if not keys:
             return 0
+        self.writable()
         with self.lock, self.conn:
             n = self.conn.executemany(
                 "UPDATE archive SET data = json_set(data, '$.redeem', 'done', '$.redeem_tx', ?, '$.redeemed_at', ?, "
@@ -214,6 +268,7 @@ class Ledger:
 
     def restore_unclaimed(self) -> list[dict]:
         """The archived records with winnings still to claim, back in the working set (the bot can claim them now)."""
+        self.writable()
         with self.lock, self.conn:
             rows = self.conn.execute("SELECT a.key, a.data FROM unclaimed u JOIN archive a ON a.key = u.key").fetchall()
             back = [json.loads(data) for _, data in rows]
@@ -269,10 +324,12 @@ class Ledger:
         return row[0] if row else default
 
     def put(self, k: str, v: str) -> None:
+        self.writable()
         with self.lock, self.conn:
             self.conn.execute("INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
 
     def drop(self, k: str) -> None:
+        self.writable()
         with self.lock, self.conn:
             self.conn.execute("DELETE FROM kv WHERE k=?", (k,))
 

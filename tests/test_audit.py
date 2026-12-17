@@ -304,7 +304,7 @@ class RecordsTest(unittest.IsolatedAsyncioTestCase):
         lost = await settle_win(e, clock, pub, x, result=("0", "1"))   # -4.90, settled under the old account
         later = mk.window_starts(clock.t, e.s)[0]
         m2 = pub.list_window("btc", later)
-        await tick(e)
+        await tick(e, e.s.poll_s)   # 12-17: a window not about to be listed is asked at the normal pace (scan_front)
         (open_one,) = quotes(e, m2["slug"])
         x.fill(open_one["orders"]["up"]["id"], D("10"))
         await tick(e, 10)

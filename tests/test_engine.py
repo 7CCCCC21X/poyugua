@@ -70,11 +70,14 @@ class PlacementTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(pub.path_asked[-1]), sorted(mk.slug_of(c, nxt) for c in ("btc", "eth")))
         pub.list_window("btc", nxt, created=clock.t)
         clock.advance(0.5)
+        await e.discover()                   # its listing not expected now (fast_due): asked at the normal pace only
+        self.assertNotIn(mk.slug_of("btc", nxt), e.listings)
+        clock.advance(e.s.poll_s - 0.5)
         await e.discover()
         self.assertEqual(len(pub.asked), 1)  # no batched query between full scans
         self.assertIn(mk.slug_of("btc", nxt), e.listings)
         self.assertIn(mk.slug_of("btc", nxt), e.queued)
-        self.assertEqual(e.listing_lags[-1], 0.5)
+        self.assertEqual(e.listing_lags[-1], e.s.poll_s)
         # the coin's next unlisted window is asked from now on
         self.assertIn(mk.slug_of("btc", starts[1]), pub.path_asked[-1] + [mk.slug_of("btc", s) for s in e.frontier(clock.t).values()])
 

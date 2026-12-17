@@ -1913,8 +1913,10 @@ const STATE = {open:"挂着", placing:"发送中", unknown:"状态不明", gone:
 // or a stop; warn: look at it; info: how the bot works now). A tap opens what it is about under the strip, or goes to
 // where the page says it in full (the notices under it, 待处理). Nothing to look at: one calm line. What one cause
 // says twice is said once: the hold's own chip only when no other chip names its cause, the funds' when they are full.
+// 不再提醒 of the no-risk-limit chip, kept in this browser until a limit is set (taken off again: said again)
+const NO_LIMITS_KEY = "noLimitsHide";
 function healthItems(d) {
-  const out = [], add = (key, sev, label, more, go) => out.push({key, sev, label, more: more || "", go: go || ""});
+  const out = [], add = (key, sev, label, more, go, acts) => out.push({key, sev, label, more: more || "", go: go || "", acts: acts || []});
   if (d.blocked) add("blocked", d.starting ? "info" : "bad", d.starting ? "⏳ 启动中" : "⛔ 不工作", "", "blocked");
   if (d.paused && !d.blocked) add("paused", "warn", "⏸ 已暂停", "", "hold");
   if (d.risk) add("risk", "bad", "⛔ 风控：暂不新挂", d.risk);
@@ -1944,9 +1946,16 @@ function healthItems(d) {
   if (lim) add("slots", lim.room < 2 ? "warn" : "info", `📋 挂单数 ${lim.open}/${lim.limit}`,
     `交易所的挂单数上限按 ${lim.limit} 张算（${lim.at} 被拒时记下），现在 ${lim.open} 张，留 ${lim.margin} 张余量` +
     (lim.room < 2 ? "：没有空位了，开场最近的场次先挂，前面的撤单后再挂后面的" : `，还能挂 ${lim.room} 张`) + `；${lim.until} 后再试更多`);
+  // live with no risk limit at all (12-17): a reminder, low-key (the calm line stays), not a stop
+  const anyLimit = (d.limits && (d.limits.exposure || d.limits.daily_loss)) || (d.settings && d.settings.max_open);
+  if (anyLimit && store.get(NO_LIMITS_KEY, "") === "1") store.set(NO_LIMITS_KEY, "");
+  if (d.no_limits && store.get(NO_LIMITS_KEY, "") !== "1") add("limits", "info", "🛡 没设风控上限",
+    "实盘没设风控上限：挂单合计上限、持仓最坏亏损上限、日亏损上限都是 0（不限），行情异常或连着被单边吃单时机器人不会自己停下新挂。" +
+    "想留个兜底，可以在 参数 → 资金与风控 设一个日亏损上限：今天已结算的亏损到了这个数，就撤掉会加大单边风险的挂单、今天不再新挂，零点后自动恢复。",
+    "", [["去设置", "limits-go"], ["不再提醒", "limits-hide"]]);
   return out;
 }
-let healthHtml = "";
+let healthHtml = "", healthMoreHtml = "";
 function renderHealth(d) {
   const items = healthItems(d), calm = !d.blocked && !d.hold && !items.some((x) => x.sev !== "info");
   state.health = items;
@@ -1955,8 +1964,16 @@ function renderHealth(d) {
     `<button type="button" class="hitem ${x.sev}" data-h="${x.key}"${x.more ? ` aria-expanded="${x.key === state.healthOpen}"` : ""}>${esc(x.label)}${x.go ? " ›" : ""}</button>`).join("");
   if (html !== healthHtml) { $("health").innerHTML = html; healthHtml = html; }   // drawn again only when it changed
   const open = items.find((x) => x.key === state.healthOpen);
-  $("healthMore").hidden = !open; $("healthMore").textContent = open ? open.more : "";
+  const more = open ? esc(open.more) + open.acts.map(([t, a]) => ` <button type="button" class="chip" data-hact="${a}">${esc(t)}</button>`).join("") : "";
+  $("healthMore").hidden = !open;
+  if (more !== healthMoreHtml) { $("healthMore").innerHTML = more; healthMoreHtml = more; }   // the same buttons between redraws: a tap is not lost
 }
+$("healthMore").onclick = (e) => {
+  const b = e.target.closest("[data-hact]");
+  if (!b) return;
+  if (b.dataset.hact === "limits-hide") { store.set(NO_LIMITS_KEY, "1"); state.healthOpen = ""; renderHealth(state.report); }
+  if (b.dataset.hact === "limits-go") { state.jumpSec = "money"; go("settings", true); }   // the section, once the tab is drawn
+};
 $("health").onclick = (e) => {
   const b = e.target.closest("[data-h]"), x = b && (state.health || []).find((i) => i.key === b.dataset.h);
   if (!x) return;
@@ -2146,6 +2163,10 @@ function renderSettings() {
     if (target.tagName === "DETAILS") target.open = true;
     target.scrollIntoView({behavior: "smooth", block: "start"});
   };
+  if (state.jumpSec) {   // 去设置 from the overview's health strip: its section, drawn with the settings just read
+    const target = $("sec-" + state.jumpSec); state.jumpSec = "";
+    if (target) { target.scrollIntoView({block: "start"}); target.classList.add("flash"); setTimeout(() => target.classList.remove("flash"), 1600); }
+  }
   $("resetAll").disabled = !d.overrides;
   for (const el of document.querySelectorAll("[data-set]")) el.onclick = () => saveSetting(el.dataset.set, el.dataset.value);
   for (const el of document.querySelectorAll("[data-save]")) el.onclick = () => saveSetting(el.dataset.save, $("in-" + el.dataset.save).value);

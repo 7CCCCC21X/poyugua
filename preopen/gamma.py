@@ -58,10 +58,17 @@ def retry_after(response: httpx.Response, default: float = 10.0) -> float:
     return max(1.0, min(seconds, 600.0))
 
 
+MARKETS_AT_ONCE = 8   # markets() reads this many at a time (each coin's next window: up to 59 asked in one poll)
+KEEPALIVE_S = 30.0    # an idle connection is kept this long: the polls 5 s apart reuse it (httpx's 5 s default
+                      # dropped it between two polls: a new TLS handshake for nearly every read)
+
+
 class PublicApi:
     def __init__(self, timeout: float = 10.0, client: httpx.AsyncClient | None = None, clock=time.monotonic):
         self.http = client or httpx.AsyncClient(timeout=timeout, headers={"User-Agent": UA},
-                                                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10))
+                                                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10,
+                                                                    keepalive_expiry=KEEPALIVE_S))
+        self.gate = asyncio.Semaphore(MARKETS_AT_ONCE)
         self.clock = clock
         self.requests = 0
         self.blocked_until: dict[str, float] = {}       # host -> when its 429 lifts
@@ -149,7 +156,11 @@ class PublicApi:
         """Several markets by the direct path, side by side (each coin's next window). A slug whose read failed is
         left out (asked again at the next poll, never taken as unlisted for good); a 429 is raised for the caller to
         back off."""
-        answers = await asyncio.gather(*(self.market(s) for s in slugs), return_exceptions=True)
+        async def one(slug: str) -> dict | None:   # MARKETS_AT_ONCE at a time, in the order asked (the ones due first)
+            async with self.gate:
+                return await self.market(slug)
+
+        answers = await asyncio.gather(*(one(s) for s in slugs), return_exceptions=True)
         for a in answers:
             if isinstance(a, PublicThrottled):
                 raise a

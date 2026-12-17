@@ -60,6 +60,9 @@ DAY_S = 86400
 SKIP_RETRY_S = 60         # a listed window that is no candidate is read again this often
 FAST_BEFORE_S = 15        # poll fast from this long before a listing's expected moment...
 FAST_AFTER_S = 180        # ...to this long after (a listing can come minutes late: 11-13 02:52)
+FRESH_LISTING_S = 120     # a listing this young with fields still missing is asked again at the next fast poll
+GAMMA_BUDGET_10S = 240    # the direct-path reads of 10 s the polls keep within: Gamma takes 300 on /markets from an IP
+                          # (more are throttled: queued, every read of the bot's later); the rest for the other reads
 LEADS_KEPT = 5            # a coin's listings are expected by the median lead of its latest this many: a V2 market is
                           # created 23 h 59 min before its start, a CTF one 23 h 53 min. One median over every coin, as
                           # it was, had the other kind's listings found by the slow poll: 7 s after their creation, when
@@ -132,6 +135,8 @@ SWEEP_EVERY_S = 5         # a hash not answered for (an unknown order, a send ju
 GHOST_CANCEL_MAX = 50     # hashes of sends judged refused, cancelled at most this many a pass, the soonest windows first
                           # (12-16: after an exchange pause of 52 min, 606 went in one call of the cancel loop: 8.5 s at
                           # the bucket's 60 a second, and a window due meanwhile was cancelled 7 s late)
+UNSURE_SENDS = {"timed_out"}   # sends judged refused whose order may have reached the book all the same ("order timed
+                               # out", a 500 after the request was taken): its level waits for the hash's answer
 GHOST_READS_AT_ONCE = 4   # the answered ghosts read side by side, this many at once...
 GHOST_READ_S = 5          # ...each cut off after this (a failed read is tried again later, doubling)
 GHOST_READ_KEEP_S = 86400 # an answered ghost waits for its read this long past its window's start (unanswered: dropped at
@@ -363,6 +368,9 @@ class Engine:
         self.full_scan_at = 0.0
         self.shut_scan_at = 0.0   # the last full pass that also asked the windows of shut hours (SHUT_SCAN_S)
         self.sweep_at = 0.0
+        self.front_all_at = 0.0   # the last poll that asked every coin's next window (the ones due are asked at each)
+        self.coming: dict[str, float] = {}   # slug -> when seen listed with fields still missing (asked again at once)
+        self.front_asked: dict[str, float] = {}   # slug -> when the direct path last asked it (the ones due, in turn)
         self.swept: dict[str, float] = {}
         self.lead = float(settings.publish_lead_s)   # the coins' leads' median: for the reports, and a coin never seen
         self.leads: dict[str, collections.deque] = {}   # coin -> start - createdAt of its latest listings
@@ -426,6 +434,8 @@ class Engine:
         self.undeleted: set[str] = set()      # records forgotten while the ledger could not be written: deleted then
         self.write_retry_at = 0.0             # when a write is tried again while they fail (retry_writes)
         self.write_error = ""                 # why the last write failed ("" while writes work): no new order meanwhile
+        if getattr(ledger, "read_only", ""):  # opened for reading only (a full disk): held from the start, the write
+            self.write_error = clip(ledger.read_only, 200)   # probed at the first hold() (12-17)
         self.clock_at = 0.0                   # when the clock was last checked against the CLOB's
         self.trades: dict[str, tuple[float, dict[str, D]]] = {}   # condition id -> (read at, order id -> shares bought)
         self.trades_failed: dict[str, dict[str, D]] = {}   # condition id -> (order id -> shares of FAILED trades), the same read
@@ -1352,6 +1362,10 @@ class Engine:
             return False
         if have <= 0 or need <= 0:
             return False
+        # against the exchange's own balance, in dollars (its figures pUSD, or millionths of it: told apart by the bot's
+        # balance). 12-17 review: divided by the bot's, read every 30 s, a burst of fills since left it far above the
+        # exchange's, and this market's own check read as the account's: the funds were taken for shared for a day
+        balance = have / (D(1_000_000) if have > self.balance * 1000 else D(1))
         order = dnum(q["price"]) * dnum(q["shares"])
         # the request's answers applied so far (apply_placed) are not saved yet: reserved() worked out afresh, as
         # market_rests() is (audit f5e3843: as kept from before them, it counted this order, refused, as being placed and
@@ -1359,8 +1373,8 @@ class Engine:
         # refused, read as twice this market's, as if the exchange had other markets' orders to count; with the
         # exchange's balance below the bot's, the funds were taken for shared on one market's refusal, for a day)
         self.version += 1
-        market = (self.market_rests(q["slug"]) + self.unmanaged_usd(q["condition_id"]) + order) / self.balance
-        account = (self.reserved() + self.unmanaged_usd() + order) / self.balance
+        market = (self.market_rests(q["slug"]) + self.unmanaged_usd(q["condition_id"]) + order) / balance
+        account = (self.reserved() + self.unmanaged_usd() + order) / balance
         seen = need / have   # in the exchange's own units on both sides: what it counted, in balances
         if account < 2 * market or seen * seen < market * account:   # not told apart, or nearer this market's own
             return False
@@ -1371,7 +1385,7 @@ class Engine:
         if now - said >= FUNDS_SAY_S:
             self.funds["said"] = now
             self.problem(f"交易所现在按整个账户核对余额（新交易所 NEX）：所有挂单加起来不能超过余额。这次拒单时它算的需要是余额的 "
-                         f"{seen:.1f} 倍（本程序挂单合计 ${self.reserved():.2f}，余额 ${self.balance:.2f}）。机器人改成各场分着用余额："
+                         f"{seen:.1f} 倍（本程序挂单合计 ${self.reserved():.2f}，交易所说余额 ${balance:.2f}）。机器人改成各场分着用余额："
                          "所有挂单合计不超过余额，开场最近的先挂，挂不下的等前面的场次撤单后再挂。想多挂场次：充值，或在网页「参数」里减少市场、档位或"
                          "提前挂单的时间", key="funds-shared")
         self.put("funds_shared", json.dumps(self.funds))
@@ -1477,12 +1491,25 @@ class Engine:
         coming = self.next_listing(front)
         return f"下一场 {mk.hm(coming[0])} 预计 {mk.hms(coming[1])} 发布" if coming else "范围内都已发布"
 
+    def fast_due(self, coin: str, t: int, now: float) -> bool:
+        """Whether the coin's next window (starting at t) is about to be listed: polled fast, FAST_BEFORE_S before its
+        coin's listings come to FAST_AFTER_S after."""
+        expected = t - self.lead_of(coin)
+        if expected - FAST_BEFORE_S <= now <= expected + FAST_AFTER_S:
+            return True
+        seen = self.coming.get(mk.slug_of(coin, t))   # seen listed, not all its fields there yet: being listed now
+        return seen is not None and now - seen < FRESH_LISTING_S
+
+    def fast_cap(self, watched: int) -> int:
+        """How many windows due one fast poll asks at most: GAMMA_BUDGET_10S less every watched coin's at the normal
+        pace, over the fast polls of 10 s (59 markets: 6 a poll, each due window asked every ~2 s when 30 are due)."""
+        normal = watched * 10 / max(self.s.poll_s, 0.1)
+        return max(1, int((GAMMA_BUDGET_10S - normal) * max(self.s.fast_poll_s, 0.05) / 10))
+
     def poll_wait(self) -> float:
         now = self.now()
-        for coin, t in self.frontier(now).items():
-            expected = t - self.lead_of(coin)
-            if expected - FAST_BEFORE_S <= now <= expected + FAST_AFTER_S:
-                return self.s.fast_poll_s
+        if any(self.fast_due(coin, t, now) for coin, t in self.frontier(now).items()):
+            return self.s.fast_poll_s
         return self.s.poll_s
 
     async def discover(self) -> None:
@@ -1509,10 +1536,23 @@ class Engine:
             self.full_note = f"{mk.hms(now)} 全量扫描 {len(ask)} 场，新发现 {found} 场"
 
     async def scan_front(self) -> None:
-        """Every poll, each coin's next window by the direct path GET /markets/slug/<slug>, which answers within a
-        second of the listing (the batched query lags ~88 s, and the crowd with it); then the sweep."""
+        """Each coin's next window by the direct path GET /markets/slug/<slug>, which answers within a second of the
+        listing (the batched query lags ~88 s, and the crowd with it): the ones about to be listed (fast_due) at every
+        poll, every coin's at the normal pace (poll_s), the ones due first; then the sweep. 12-17: every coin's was
+        asked at every poll, half a second apart while any one coin's was due, nearly always with many markets: 59
+        markets were ~1180 requests in 10 s, where Gamma takes 300 on /markets (more are throttled: queued, every read
+        of the bot's later, the listings' and the settlements')."""
         now = self.now()
-        front = [mk.slug_of(c, t) for c, t in self.frontier(now).items()]
+        frontier = self.frontier(now)
+        front = [mk.slug_of(c, t) for c, t in frontier.items() if self.fast_due(c, t, now)]
+        cap = self.fast_cap(len(frontier))
+        if len(front) > cap:   # many listed at once (the hour's): in turn, the longest unasked first
+            front = sorted(front, key=lambda slug: self.front_asked.get(slug, 0.0))[:cap]
+        if now - self.front_all_at >= self.s.poll_s:
+            self.front_all_at = now
+            front += [mk.slug_of(c, t) for c, t in frontier.items() if mk.slug_of(c, t) not in front]
+        for slug in front:
+            self.front_asked[slug] = now
         if front:
             got = await self.pub.markets(front)
             found = self.take(front, got)
@@ -1540,8 +1580,10 @@ class Engine:
             listing, why = mk.parse_listing(m, coin, start, seen)
             if listing is None:
                 created = mk.iso_ts(m.get("createdAt"))
-                if not (created and seen - created < 120 and ("缺" in why)):
+                if not (created and seen - created < FRESH_LISTING_S and ("缺" in why)):
                     self.skipped[slug] = (seen, why)
+                else:
+                    self.coming[slug] = seen   # asked again at the next fast poll (fast_due)
                 continue
             new += 1
             self.skipped.pop(slug, None)
@@ -1567,6 +1609,10 @@ class Engine:
             del self.listings[slug]
         for slug in [s for s in self.skipped if (mk.parse_slug(s) or ("", 0))[1] < first]:
             del self.skipped[slug]
+        for slug in [s for s, seen in self.coming.items() if now - seen >= FRESH_LISTING_S or s in self.listings]:
+            del self.coming[slug]
+        for slug in [s for s, at in self.front_asked.items() if now - at >= 3600 or s in self.listings]:
+            del self.front_asked[slug]
 
     def prune_memory(self) -> None:
         """What the bot remembers per market or window, for windows long gone (audit 11-27: these only ever grew, a
@@ -1751,8 +1797,24 @@ class Engine:
                 continue
             if self.failures(listing.slug, i) >= self.s.max_attempts:
                 continue
+            if self.unsure_ghost(listing.slug, i):
+                continue
             out.append(i)
         return out
+
+    def unsure_ghost(self, slug: str, level: int) -> bool:
+        """Whether a send of this level that timed out (UNSURE_SENDS: judged refused, yet it may rest) is not answered for
+        yet: its hash is cancelled till the exchange says what became of it (ghost_pass, every SWEEP_EVERY_S). The level
+        is not placed again meanwhile (12-17 review: placed again after the hold, a second order could rest beside the
+        first till its cancel was answered). The refusals said before any processing (a 429, the market not open yet)
+        hold nothing: placed again as soon as they may."""
+        for g in self.ghosts.values():
+            if g.get("answered") or g.get("slug") != slug:
+                continue
+            rec = g.get("record") or {}
+            if int(rec.get("level", -1)) == level and ((rec.get("orders") or {}).get(g.get("side")) or {}).get("code") in UNSURE_SENDS:
+                return True
+        return False
 
     def requotable(self, q: dict) -> bool:
         if q["phase"] in ("active", "closing"):
@@ -2158,9 +2220,24 @@ class Engine:
 
     def still_quoted(self, ref: str) -> bool:
         """Whether an order waiting to be sent (`ref`: its record's key / side) is still wanted: its record active. One
-        withdrawn meanwhile (by hand, new settings, the risk limits, its cancel time), or gone, is not sent."""
+        withdrawn meanwhile (by hand, new settings, the risk limits, its cancel time), or gone, is not sent. Nor one
+        whose cancel time has come, or that a risk limit reached withdraws, before the cancel pass got to it (it runs a
+        second apart at most, and a slow one later still: 12-17, such an order went out and rested until the pass):
+        its record is closed here as the pass would close it (at its cancel time: cancel_due), and the answer handled
+        as for any record withdrawn while its orders waited."""
         q = self.ledger.rows.get(ref.rpartition("/")[0])
-        return q is not None and q["phase"] == "active"
+        if q is None or q["phase"] != "active":
+            return False
+        cancel_at = q["start"] - self.ms(q["coin"]).cancel_s
+        if self.now() >= cancel_at:
+            q["cancel_due"] = cancel_at
+            self.close(q, "到点撤单", free=True, save=False)
+            return False
+        why = self.risk_hold()
+        if why and any(r is q for r in self.risk_withdrawals(q["slug"])):
+            self.close(q, "风控：" + why.split("：")[0], free=True, save=False)
+            return False
+        return True
 
     def ghost_sent(self, q: dict) -> bool:
         """Every side of a record judged refused before processing and sent (not a byte of an order a stop or an earlier
@@ -3825,7 +3902,8 @@ class Engine:
                     self.withdrawn["reasons"][gone] += 1
         if closed:
             self.save(*closed)
-        self.full_scan_at = self.sweep_at = self.shut_scan_at = 0.0  # new coins, a wider range: looked for at the next poll
+        self.full_scan_at = self.sweep_at = self.shut_scan_at = self.front_all_at = 0.0  # new coins, a wider range: looked
+                                                                                          # for at the next poll
         self.version += 1
         return changed
 
@@ -4651,6 +4729,8 @@ class Engine:
             "pause_detail": self.pause_detail() if self.paused else "",
             "exposure": float(self.exposure()), "day_pnl": float(self.day_pnl()), "risk": self.risk_hold(),
             "limits": {"exposure": float(self.s.max_exposure_usd), "daily_loss": float(self.s.max_daily_loss_usd)},
+            # live with none of the three risk limits set (12-17): the overview's health strip reminds, not forcing
+            "no_limits": bool(self.x.live) and not (self.s.max_open_usd or self.s.max_exposure_usd or self.s.max_daily_loss_usd),
             "key_exclusive": self.s.key_exclusive,
             "balance_age": round(now - self.balance_at, 1) if self.balance_at else None,
             "cooldown": self.cooldown_reason if now < self.cooldown_until else "",

@@ -845,7 +845,12 @@ class LiveExchange:
             # a record withdrawn while its orders waited is not sent for (audit 96203d7: they reached the book at the
             # old price, past the risk limits or the cancel time, and rested until the next cancel pass). A record's two
             # sides are never in different requests (batches): they are kept back together
-            withdrawn = [(spec, o, h) for spec, o, h in batch if self.wanted is not None and not self.wanted(spec.ref)]
+            kept: dict[str, bool] = {}   # asked once a record: its two sides go, or stay, together (its cancel time
+            for spec, _, _ in batch:      # could come between the two questions)
+                record = spec.ref.rpartition("/")[0]
+                if record not in kept:
+                    kept[record] = self.wanted is None or self.wanted(spec.ref)
+            withdrawn = [(spec, o, h) for spec, o, h in batch if not kept[spec.ref.rpartition("/")[0]]]
             if withdrawn:
                 for spec, o, h in withdrawn:
                     out[spec.ref] = Placed(spec.ref, "not_sent", code="withdrawn", message="等发的时候这一档已撤回，没发",

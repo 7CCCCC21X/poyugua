@@ -235,10 +235,12 @@ def acquire_lock(ledger_path: str):
         holder = f.read().strip()
         f.close()
         raise InstanceLocked(f"账本 {ledger_path} 正被另一个进程使用（{holder or '未知'}）：同一个账本只能跑一个实例，这个实例退出")
-    f.seek(0)
-    f.truncate()
-    f.write(f"pid {os.getpid()} @ {socket.gethostname()} since {time.strftime('%Y-%m-%d %H:%M:%S')}")
-    f.flush()
+    try:   # who holds it, for the next one turned away; written past the text buffer (a failed flush is not tried again
+        f.seek(0)   # at the close)
+        f.truncate()
+        os.write(f.fileno(), f"pid {os.getpid()} @ {socket.gethostname()} since {time.strftime('%Y-%m-%d %H:%M:%S')}".encode())
+    except OSError as error:   # a full disk (12-17: every start ended here, the cancel loop never running): the lock is
+        LOG.error("锁文件写不进去（%s）：磁盘满了？照常启动（锁已拿到）", error)   # held all the same (flock)
     return f
 
 

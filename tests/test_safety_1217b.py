@@ -611,9 +611,9 @@ const api = async (path, opts) => {
     def test_the_health_strip(self):
         script = "\n".join([
             js(r"\nconst esc = .*?;\n"), js(r"\nconst money = .*?;\n"), js(r"\nfunction secs\(v\) \{.*?\n\}\n"),
-            js(r"\nfunction healthItems\(d\) \{.*?\n\}\n"), js(r"\nlet healthHtml = \"\";\nfunction renderHealth\(d\) \{.*?\n\}\n"),
+            js(r"\nfunction healthItems\(d\) \{.*?\n\}\n"), js(r"\nlet healthHtml = \"\", healthMoreHtml = \"\";\nfunction renderHealth\(d\) \{.*?\n\}\n"),
             """
-const els = {health: {innerHTML: ""}, healthMore: {hidden: true, textContent: ""}}, $ = (id) => els[id], state = {healthOpen: ""};
+const els = {health: {innerHTML: ""}, healthMore: {hidden: true, innerHTML: ""}}, $ = (id) => els[id], state = {healthOpen: ""};
 const fine = {blocked: "", hold: "", paused: false, risk: "", cooldown: "", refused: "", refused_hour: 0, v2: "", twins: 0,
   unknown: 0, balance_stale: false, snapshot_stale: false, feed_down: null, rate: {limited_hour: 0}, budget_note: "",
   funds_shared: false, shared_room: null, order_limit: null, feed: ""};
@@ -636,7 +636,7 @@ out.blocked = keys({blocked: "账本属于另一个账户", hold: "账本属于�
 renderHealth(Object.assign({}, fine, {blocked: "正在启动", starting: true, hold: "正在启动"})); out.starting = els.health.innerHTML;
 const risky = Object.assign({}, fine, {risk: "今天已亏 $60，超过上限", hold: "今天已亏 $60，超过上限"});
 renderHealth(risky); state.healthOpen = "risk"; renderHealth(risky);
-out.open = {more: els.healthMore.textContent, hidden: els.healthMore.hidden};
+out.open = {more: els.healthMore.innerHTML, hidden: els.healthMore.hidden};
 renderHealth(fine); out.closed = {hidden: els.healthMore.hidden, open: state.healthOpen};
 console.log(JSON.stringify(out));
 """])
