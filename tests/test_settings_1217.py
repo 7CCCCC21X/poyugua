@@ -174,6 +174,11 @@ class LoginFieldTest(unittest.TestCase):
         self.assertIn('if (r.status === 200) { $("key").value = ""; $("login").hidden = true;', PAGE)
 
 
+class CancelCardTest(unittest.TestCase):
+    def test_a_cancel_confirmed_after_the_start_reads_so(self):
+        self.assertIn('(d.lags.cancel < 0 ? "开场后 " + -d.lags.cancel : "开场前 " + d.lags.cancel) + " 秒"', PAGE)
+
+
 class PhoneFieldTest(unittest.TestCase):
     def test_the_ladder_field_takes_the_width_on_a_phone(self):
         self.assertIn("@media (max-width:640px) { .mladder .custom { flex-wrap:wrap; } .mladder textarea { flex:1 1 100%; }", PAGE)
