@@ -20,6 +20,8 @@ RAW_PART_BYTES = 40 * 2**20   # a raw export's file at most this (Telegram takes
 RAW_PARTS_MAX = 3             # files of it at most: a longer span is cut short, and said
 RAW_FLUSH_EVERY = 1000        # rows between flushes of the compressor: its output measured that often
 FILLS_KEPT = 50_000       # the 成交明细 sheet: the latest this many filled levels
+NAME_BYTES = 200          # a file's name at most this many bytes of UTF-8 (filesystems and Telegram take 255)
+MARKETS_NAMED = 3         # an export's name names this many of the markets chosen, then how many (等 N 个市场)
 
 GUIDE: tuple[tuple[str, str], ...] = (
     ("每日", "每天的成交量（份数、成交额）和盈亏：变好还是变坏；改参数前后对比（改的时间在「参数」表）"),
@@ -45,10 +47,24 @@ GUIDE: tuple[tuple[str, str], ...] = (
 )
 
 
+def markets_tag(coins: list[str]) -> str:
+    """The markets chosen, as an export's name says them: all of them up to MARKETS_NAMED, else the first ones and how
+    many (12-17 review: 30 of 59 made a name of 325 bytes)."""
+    names = [mk.name_of(c) for c in coins]
+    return "".join(names) if len(names) <= MARKETS_NAMED else "".join(names[:MARKETS_NAMED]) + f"等{len(names)}个市场"
+
+
+def clip_name(text: str, size: int) -> str:
+    """`text` cut to at most `size` bytes of UTF-8, at the end of a character."""
+    return text.encode("utf-8")[:max(0, size)].decode("utf-8", "ignore")
+
+
 def file_name(label: str, now: float, head: str = "复盘", ext: str = "xlsx") -> str:
-    """复盘_近7天_20261121-0930.xlsx: a name every system accepts."""
+    """复盘_近7天_20261121-0930.xlsx: a name every system accepts, NAME_BYTES at most (the label cut to fit)."""
     tag = re.sub(r"[\\/:*?\"<>|\s]+", "", label.replace("～", "至").replace(":", "")) or "全部"
-    return f"{head}_{tag}_{mk.dt.datetime.fromtimestamp(now, mk.BEIJING).strftime('%Y%m%d-%H%M')}.{ext}"
+    stamp = mk.dt.datetime.fromtimestamp(now, mk.BEIJING).strftime("%Y%m%d-%H%M")
+    tag = clip_name(tag, NAME_BYTES - len(f"{head}__{stamp}.{ext}".encode("utf-8")))
+    return f"{head}_{tag}_{stamp}.{ext}"
 
 
 def jsonl_gz(rows: Any) -> tuple[list[bytes], int, bool]:
@@ -220,10 +236,12 @@ def balance_table(balances: list[dict], review: dict[str, Any], span: tuple[floa
 def build(records: Any, now: float, current: int | None, span: tuple[float, float] | None, label: str, *,
           refusal_log: list[dict], settings: dict[str, str], settings_log: list[dict], mode: str,
           coins: list[str] | None = None, versions: list[dict] | None = None, day_type: str = "all",
-          balances: list[dict] | None = None, cancel_times: dict[str, int] | None = None) -> tuple[bytes, dict[str, Any]]:
+          balances: list[dict] | None = None, cancel_times: dict[str, int] | None = None,
+          cancel_refused: Any = None) -> tuple[bytes, dict[str, Any]]:
     """The workbook of the windows starting within `span` (all of them for None) of the coins named, and their totals.
     `records`: a list, or the engine's reader read(lo, hi, newest_first) (each part reads what it needs: the review in
-    start order, the latest quotes and fills the newest first; the ledger never sits in memory whole)."""
+    start order, the latest quotes and fills the newest first; the ledger never sits in memory whole).
+    `cancel_refused` (journal.cancel_check): the replay recommends only a cancel time the settings take."""
     lo, hi = span or (float("-inf"), float("inf"))
     wanted = set(coins or [])
 
@@ -234,7 +252,8 @@ def build(records: Any, now: float, current: int | None, span: tuple[float, floa
         keep = (lambda q: (not wanted or q["coin"] in wanted) and (not days or journal.day_ok(q["start"], day_type)))
         return [q for q in source if keep(q)] if isinstance(source, list) else (q for q in source if keep(q))
     with journal.quiet_gc():
-        review = journal.journal(stream(), now, current, span, day_type=day_type, cancel_times=cancel_times)
+        review = journal.journal(stream(), now, current, span, day_type=day_type, cancel_times=cancel_times,
+                                 cancel_refused=cancel_refused)
         cancel = review["cancel"]
         changes = changes_for(records, now, settings_log, coins, day_type)
         quotes, quotes_all = journal.quotes_rows(stream(True, days=True), QUOTES_KEPT)
@@ -275,5 +294,6 @@ def from_engine(engine: Any, span: tuple[float, float] | None, label: str, read:
     data, totals = build(read, now, engine.current_cancel(coins), span, label, refusal_log=list(engine.refusal_log),
                          settings=config.current_values(engine.s), settings_log=list(engine.settings_log), mode=engine.s.mode(),
                          coins=coins, versions=list(getattr(engine, "version_log", [])), day_type=day_type,
-                         balances=list(getattr(engine, "balance_log", [])), cancel_times=engine.cancel_times())
+                         balances=list(getattr(engine, "balance_log", [])), cancel_times=engine.cancel_times(),
+                         cancel_refused=journal.cancel_check(engine.s, coins))   # the page's button's limits
     return file_name(label, now), data, totals

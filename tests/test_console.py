@@ -340,8 +340,8 @@ class WindowCountTest(unittest.TestCase):
     def test_each_fill_goes_to_its_own_time(self):
         t = T0 - 3600
         q = settled("btc", t, "up", {"up": [(1000, 1), (5, 9)]})       # 1 share 1000 s before the start, 9 shares 5 s before
-        lead = {b["bucket"]: (b["fills"], b["shares"]) for b in journal.journal([q], T0)["by_lead"]}
-        self.assertEqual(lead, {"5～30 分钟": (1, 1.0), "开场前 1 分钟内": (1, 9.0)})
+        lead = {t["bucket"]: t["shares"] for t in journal.journal([q], T0)["cancel"]["by_fill_time"]}
+        self.assertEqual(lead, {"15 分钟以上": 1.0, "开场前 0～15 秒": 9.0})
 
 
 class TimeFilterTest(unittest.TestCase):
@@ -460,7 +460,7 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
         # 10 up and 4 down: 4 pairs (+0.08 locked) and 6 up alone (won: +3.06), adding up to the day's +3.14
         self.assertEqual([(r["shares"], r["pnl"]) for r in review["by_side"]], [(4.0, 0.08), (6.0, 3.06), (0.0, 0.0), (0.0, None)])
         self.assertAlmostEqual(sum(r["pnl"] for r in review["by_side"][:3]), day["pnl"])
-        self.assertEqual([(b["bucket"], b["fills"]) for b in review["by_lead"]], [("5～30 分钟", 2)])  # seen at the snapshot after the fills
+        self.assertEqual([(t["bucket"], t["shares"]) for t in review["cancel"]["by_fill_time"]], [("15 分钟以上", 14.0)])  # seen at the snapshot after the fills
         detail = review["detail"][0]
         self.assertEqual((detail["coin"], detail["result"], detail["up"], detail["down"]), ("BTC", "涨", 10.0, 4.0))
         self.assertIsNotNone(detail["cancel_lead_s"])

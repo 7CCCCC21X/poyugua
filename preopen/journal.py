@@ -27,8 +27,6 @@ from .redact import redact
 PHASES = {"active": "挂着", "closing": "撤单中", "closed": "已撤，待结算", "settled": "已结束"}
 STATES = {"open": "挂着", "placing": "发送中", "unknown": "状态不明", "gone": "已撤/核对中", "final": "已结束", "rejected": "被拒",
           "not_sent": "没发出", "not_found": "没挂上", "prepared": "准备中"}
-LEAD_BUCKETS = ((60, "开场前 1 分钟内"), (300, "1～5 分钟"), (1800, "5～30 分钟"), (7200, "30 分钟～2 小时"), (21600, "2～6 小时"),
-                (float("inf"), "6 小时以上"))
 TABS = ("open", "filled", "closed", "all")
 CANCEL_CHOICES = (10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 420, 600, 900, 1800)   # seconds before the start
 FILL_TIMES = ((0, "开场之后（不该有）"), (15, "开场前 0～15 秒"), (30, "15～30 秒"), (60, "30～60 秒"), (120, "1～2 分钟"),
@@ -37,6 +35,9 @@ RANGES = {"all": "全部", "today": "今天", "yesterday": "昨天", "7d": "近 
 UPDATE_WORDS = ("更新", "上次更新", "上次更新起", "更新起", "update")   # Telegram's word for the span since the last update
 COIN_RHO = 0.62           # the coins' results of one window go together: two of them agreed in 81% of 36,288 pairs
                           # (11-20 to 11-25, seven coins), a correlation of 0.62. The luck of a start's fills counts it.
+RHO_GROUP = "加密"         # ...among the markets of the coins' group (config.ASSETS) alone, where it was measured: a
+                          # commodity, an index or a stock is luck of its own, beside the coins and each other (12-17
+                          # review: four markets of four groups had their deviation made 1.69 times as big, hiding z -2)
 RESULTS = (*mk.SIDES, mk.SPLIT)   # a settled record's result: a side won, or the market paid 50/50
 DAY_TYPES = {"all": "全部", "weekend": "仅周末", "weekday": "仅工作日"}   # the review's day filter
 DAY_WORDS = {"周末": "weekend", "weekend": "weekend", "工作日": "weekday", "平日": "weekday", "weekday": "weekday"}
@@ -329,13 +330,6 @@ def span_args(args: list[str], now: float,
     return span, label, rest
 
 
-def lead_bucket(seconds: float) -> str:
-    for limit, name in LEAD_BUCKETS:
-        if seconds < limit:
-            return name
-    return LEAD_BUCKETS[-1][1]
-
-
 def row_of(q: dict, now: float) -> dict[str, Any]:
     f = filled(q)
     placed = q.get("placed")
@@ -468,7 +462,7 @@ def _speed_blank(name: str) -> dict[str, Any]:
 
 def _window(q: dict, started: bool, inside: bool, buckets: list[dict]) -> dict[str, Any]:
     return {"buckets": buckets, "sides": set(), "cost": D(0), "payout": D(0), "settled": True, "started": started,
-            "inside": inside, "q": q, "levels": set(), "result": "", "volume": D(0), "recs": [], "priced": {},
+            "inside": inside, "q": q, "levels": set(), "result": "", "volume": D(0), "recs": [], "priced": {}, "sped": {},
             "shares": {side: D(0) for side in mk.SIDES}, "paid": {side: D(0) for side in mk.SIDES}}
 
 
@@ -722,7 +716,8 @@ class Model:
     bought U up and D down shares for C dollars expects 0.5 x (U + D) - C, whatever happens. What it gets is U or D,
     so its luck (one standard deviation) is half of |U - D|: nothing for a pair, the whole stake for one side alone.
     The coins of one start go the same way more often than not (COIN_RHO), and so do their fills: a start's variance is
-    0.25 x ((1 - rho) x the sum of the squares of its windows' U - D + rho x the square of their sum).
+    0.25 x ((1 - rho) x the sum of the squares of its coins' windows' U - D + rho x the square of their sum), plus the
+    squares of its other markets' (RHO_GROUP: a commodity, an index, a stock, each taken as luck of its own).
     Actual far under the plan (z below -2) is not bad luck: the side bought wins less than half the time, which is
     what being picked off by takers who know more looks like."""
 
@@ -734,7 +729,7 @@ class Model:
     def add(self, start: float, windows: Iterable[dict[str, Any]], key: str = "inside") -> None:
         """The windows of one start (every coin's), complete; those with `key` set (inside the review's filter, or
         "scoped": in its time and coins whatever the day, for the weekend's comparison)."""
-        nets, expected, actual = [], 0.0, 0.0
+        nets, alone, expected, actual = [], [], 0.0, 0.0
         for w in windows:
             if not w.get(key) or not w["sides"]:
                 continue
@@ -749,11 +744,12 @@ class Model:
             c[0] += 1
             for i, v in enumerate((up + down, cost, ev, pnl, 0.25 * net * net), 1):
                 c[i] += v
-            nets.append(net)
+            asset = config.ASSETS.get(mk.coin_of(w["q"]["coin"]))
+            (nets if asset is not None and asset.group == RHO_GROUP else alone).append(net)
             expected += ev
             actual += pnl
-        if nets:
-            variance = 0.25 * ((1 - COIN_RHO) * sum(n * n for n in nets) + COIN_RHO * sum(nets) ** 2)
+        if nets or alone:
+            variance = 0.25 * ((1 - COIN_RHO) * sum(n * n for n in nets) + COIN_RHO * sum(nets) ** 2 + sum(n * n for n in alone))
             self.starts.append((start, actual, expected, variance))
 
     @staticmethod
@@ -851,7 +847,9 @@ class Weekend:
 
     def finish(self) -> dict[str, Any]:
         split = [self.row("weekday", "工作日"), self.row("weekend", "周末")]
-        parts = [self.row(k, name) for k, name in WEEKEND_PARTS]
+        # the four stretches when the weekend has a window here (12-17 review: four rows of zeros, and the page's
+        # 这段时间没有周末的场次 never showed)
+        parts = [self.row(k, name) for k, name in WEEKEND_PARTS] if "weekend" in self.rows else []
         each = []
         for key in sorted((k for k in self.rows if k.startswith("each:")), reverse=True):
             sat = dt.date.fromisoformat(key[5:])
@@ -955,14 +953,16 @@ def add_cards(*parts: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
 def journal(records: Iterable[dict], now: float, current: int | None = None, span: tuple[float, float] | None = None,
             coins: Iterable[str] | None = None, cards: dict[str, dict[str, Any]] | None = None,
             market_limit: int | None = None, market_sort: str = "time", day_type: str = "all",
-            cancel_times: dict[str, int] | None = None) -> dict[str, Any]:
+            cancel_times: dict[str, int] | None = None,
+            cancel_refused: Callable[[str, int], str] | None = None) -> dict[str, Any]:
     """The review: totals (CARDS: today, yesterday, 7 days, all: always the whole of `records`, unless `cards` brings them made
     elsewhere), and for the windows starting within `span` (all of them for None) of the coins named (all for None):
     their totals ("range"), by day, coin, starting hour, price, side (pairs and one-sided), how fast the first level
-    rested after the opening, how long before the start the fills came, every window traded with its P&L (by_market),
-    the latest fills one by one and the cancel-time replay. Windows are counted as windows (its levels and attempts
-    together); the money adds up record by record; each fill goes to the time it came. Another account's records (an
-    old one, after the ledger was bound anew) are left out. Records in start order (by_start): each window is closed
+    rested after the opening, every window traded with its P&L (by_market), the latest fills one by one and the
+    cancel-time replay (`cancel_refused`, cancel_check: why the settings would refuse a cancel time; the replay then
+    recommends only one they take). Windows are counted as windows (its levels and attempts together); the money adds
+    up record by record; each fill goes to the time it came. Another account's records (an old one, after the ledger
+    was bound anew) are left out. Records in start order (by_start): each window is closed
     as the starts move past it, so the work's memory is the summaries', not the ledger's. The markets are sorted
     (market_sort: time, loss, gain) over all of them and the first `market_limit` listed (market_count: how many).
     `day_type` (DAY_TYPES) narrows everything to the weekend or the weekdays, except the weekend's comparison
@@ -979,13 +979,12 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
     by_day: dict[str, dict] = defaultdict(_blank)
     by_coin: dict[str, dict] = defaultdict(_blank)
     by_hour: dict[int, dict] = defaultdict(_blank)
-    by_lead: dict[str, dict] = {name: {"bucket": name, "fills": 0, "shares": D(0), "cost": D(0), "won": D(0)} for _, name in LEAD_BUCKETS}
     by_speed = {name: _speed_blank(name) for name in [n for _, n in SPEED] + [SPEED_LATE]}
     by_push = {name: _speed_blank(name) for name in [n for _, n in PUSH_SPEED] + [PUSH_LATE]}
     takes = Takes()
     by_price: dict[D, dict[str, Any]] = {}
     by_price_mk: dict[str, dict[D, dict[str, Any]]] = {}   # the same, a market on its own (12-17: "这里可以各个市场单独看")
-    sides, replay, model, weekend = Sides(), Replay(now, current, cancel_times), Model(), Weekend(now)
+    sides, replay, model, weekend = Sides(), Replay(now, current, cancel_times, cancel_refused), Model(), Weekend(now)
     markets: list[tuple] = []   # compact (market_tuple): months of windows are many
     detail: collections.deque = collections.deque(maxlen=DETAIL_SHOWN)
     detail_n = 0
@@ -1045,9 +1044,9 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         if price is None:
             price = prices[raw] = num(raw)
         level = int(q["level"])
-        pb = pm = sb = xb = None
+        pb = pm = None
         seen: set[str] = set()
-        timed = None
+        sped: list[tuple[dict[str, Any], set[str]]] = []   # its speed rows, each with the sides its window bought there
         if inside:
             pb = by_price.setdefault(price, _price_blank())
             pm = by_price_mk.setdefault(q["coin"], {}).setdefault(price, _price_blank())   # a window is one market's
@@ -1060,12 +1059,16 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
                 b["levels"].add(level + 1)
             if level == 0 and started and q.get("placed"):  # the race for the queue is the first level's
                 lag = float(q["placed"]) - float(q["opened"]) if q.get("opened") else None
-                sb = by_speed[next((name for limit, name in SPEED if lag is not None and lag < limit), SPEED_LATE)]
-                sb["quotes"] += 1
+                tables = [("speed", by_speed[next((name for limit, name in SPEED if lag is not None and lag < limit), SPEED_LATE)])]
                 if lag is not None and q.get("pushed"):   # the announcement of its market was heard
                     behind = float(q["placed"]) - float(q["pushed"])
-                    xb = by_push[next((name for limit, name in PUSH_SPEED if behind < limit), PUSH_LATE)]
-                    xb["quotes"] += 1
+                    tables.append(("push", by_push[next((name for limit, name in PUSH_SPEED if behind < limit), PUSH_LATE)]))
+                for table, b in tables:   # a window counts once in a row, a first level placed again with it, as at a price
+                    got = w["sped"].get((table, b["bucket"]))   # (12-17 review: 2 报价, 双边 0 beside 按挂价's 1 and 1)
+                    if got is None:
+                        got = w["sped"][(table, b["bucket"])] = set()
+                        b["quotes"] += 1
+                    sped.append((b, got))
             if start + mk.period_of(q["coin"]) <= now:  # its story is over: the replay takes it, with its fill times
                 timed = fill_events(q) if any(f.values()) else ({}, EXACT)
                 w["recs"].append((q, f, timed))
@@ -1092,26 +1095,15 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
                 b["won"] += won
                 b["settled"] += shares
         seen |= bought
-        for b in (sb, xb):
-            if b is not None:
-                b["filled"] += 1
-                b["both"] += 1 if all(f.values()) else 0
-                b["shares"] += shares
-                if settled:
-                    b["cost"] += cost
-                    b["payout"] += payout
-        for side, events in (timed or fill_events(q))[0].items():
-            o = q["orders"][side]
-            if not (o.get("fills_at") or o.get("first_fill") or o.get("gone")):
-                continue  # no time known for its fills
-            for ahead, sh in events:
-                lead = by_lead[lead_bucket(ahead)]
-                lead["fills"] += 1
-                lead["shares"] += sh
-                if settled:
-                    lead["cost"] += sh * price
-                    lead["won"] += sh * mk.paid(result, side)
-        detail.append(detail_row(q))
+        for b, got in sped:
+            b["filled"] += 0 if got else 1
+            b["both"] += 1 if len(got) < len(mk.SIDES) <= len(got | bought) else 0
+            got |= bought
+            b["shares"] += shares
+            if settled:
+                b["cost"] += cost
+                b["payout"] += payout
+        detail.append(detail_row(q, whole))
         detail_n += 1
 
     def flush() -> None:
@@ -1140,10 +1132,6 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         pending.append((q, f))
     flush()
 
-    def money(x: dict) -> dict:
-        return {**x, **{k: float(round(v, 4)) for k, v in x.items() if isinstance(v, D)},
-                "pnl": float(round(x["won"] - x["cost"], 4))}
-
     def speed(x: dict) -> dict:
         pnl = x["payout"] - x["cost"]
         return {"bucket": x["bucket"], "quotes": x["quotes"], "filled": x["filled"], "both": x["both"],
@@ -1164,7 +1152,6 @@ def journal(records: Iterable[dict], now: float, current: int | None = None, spa
         "by_take": takes.rows(), "take_verdict": takes_verdict(takes.rows()),
         "by_speed": [speed(v) for v in by_speed.values() if v["quotes"]],
         "by_push": [speed(v) for v in by_push.values() if v["quotes"]],
-        "by_lead": [money(v) for v in by_lead.values() if v["fills"]],
         "by_market": [market_dict(t) for t in sort_markets(markets, market_sort)[:market_limit]],
         "market_count": len(markets),
         "market_waiting": sum(1 for t in markets if t[-1] is None),
@@ -1483,10 +1470,14 @@ class Replay:
     Fed one window at a time (add: the window's records, their fills and fill times) and finished once; a window keeps
     only its earliest cancel and its fills (lead, side, shares, price, won), so a long ledger replays in little memory."""
 
-    def __init__(self, now: float, current: int | None, cancel_times: dict[str, int] | None = None) -> None:
+    def __init__(self, now: float, current: int | None, cancel_times: dict[str, int] | None = None,
+                 refused: Callable[[str, int], str] | None = None) -> None:
         self.now, self.current = now, current
         # each market's cancel time by its name ("" for any other: the global), for its replay on its own (by_market)
         self.cancel_times = cancel_times
+        # why the settings would refuse a cancel time for a market (by its name; "" the whole), "" when they take it
+        # (cancel_check): a time they refuse is said, never recommended (None: every time taken)
+        self.refused = refused
         # (earliest cancel, fills, records timed by a snapshot, fills so timed, coin, cancel lag, fills of unknown time)
         self.windows: list[tuple[float | None, list[tuple[float, str, D, D, bool]], int, int, str, float | None, bool]] = []
         self.waiting = 0
@@ -1568,6 +1559,32 @@ class Replay:
             return self.current
         return self.cancel_times.get(name, self.cancel_times.get("", self.current))
 
+    def fit(self, name: str, cands: list[int], pnls: list[D], current: int | None) -> tuple[list[int], dict[int, str]]:
+        """The candidates the settings take for `name` within a cent of the best they take (the ones to choose from,
+        as the ties of the best), and those they refuse on the way down from the best P&L, each with why. The time in
+        force is taken. 12-17 review: 30 分 recommended with PREOPEN_AHEAD_MINUTES=15, and its one-click change
+        refused (PREOPEN_AHEAD_MINUTES=15 太小)."""
+        ok: list[int] = []
+        refused: dict[int, str] = {}
+        for i in sorted(range(len(cands)), key=lambda i: -pnls[i]):
+            if ok and pnls[ok[0]] - pnls[i] > TIE_USD:
+                break
+            why = "" if self.refused is None or cands[i] == current else self.refused(name, cands[i])
+            if why:
+                refused[i] = why
+            else:
+                ok.append(i)
+        return ok, refused
+
+    @staticmethod
+    def limit(cands: list[int], pnls: list[D], j: int, ok: list[int], refused: dict[int, str], base: D) -> dict[str, Any] | None:
+        """The best time the settings refuse, when it beats the best they take (`j`; the baseline when they take none)
+        by more than a cent: its time, by how much, why."""
+        i, top = (j, base) if not ok else (max(refused, key=lambda x: pnls[x], default=None), pnls[j])
+        if i is None or pnls[i] - top <= TIE_USD:
+            return None
+        return {"cancel_s": cands[i], "gain": float(round(pnls[i] - top, 4)), "why": refused[i]}
+
     def by_market(self, typical: float) -> list[dict[str, Any]]:
         """The replay of each market on its own (several of them only): its own windows, from its own base (a market
         whose cancels are earlier than the others' is replayed from its own time, not left out), against the cancel time
@@ -1627,10 +1644,11 @@ class Replay:
             cur = cands.index(current) if current is not None and current in cands else None
             base_pnl, base_filled = (pnls[cur], fills[cur]) if cur is not None else (actual, filled)
             base_name = f"现在的开场前 {secs_label(current)}" if cur is not None else "实际"
-            top_pnl = max(pnls)
-            tied = [i for i in range(k) if top_pnl - pnls[i] <= TIE_USD]
+            ok, refused = self.fit(name, cands, pnls, current)   # (none taken: the best said, never offered)
+            tied = ok or [i for i in range(k) if max(pnls) - pnls[i] <= TIE_USD]
             j = cur if cur in tied else min(tied, key=lambda i: (abs(cands[i] - current) if current is not None else 0, cands[i]))
             best, gain = cands[j], pnls[j] - base_pnl
+            limit = self.limit(cands, pnls, j, ok, refused, base_pnl)
             share = events_approx / events_all if events_all else 0.0
             recommend = None
             if filled < CANCEL_SAMPLE:
@@ -1640,21 +1658,27 @@ class Replay:
                 advice = f"{name} 的{verdict}"
             elif j == cur or gain <= TIE_USD:
                 state, verdict = "keep", "不用改"
-                advice = (f"{name} 不用改（{base_name}已经最好：{len(windows)} 场 {base_pnl:+.2f}）" if cur is not None else
-                          f"{name} 不用改（比当时撤得早都不更好，{len(windows)} 场 {actual:+.2f}）")
+                advice = (f"{name} 不用改（{base_name}已经{'是设置允许的里' if limit else ''}最好：{len(windows)} 场 {base_pnl:+.2f}）"
+                          if cur is not None else
+                          f"{name} 不用改（比当时撤得早{'、设置允许的' if limit else ''}都不更好，{len(windows)} 场 {actual:+.2f}）")
             elif fills[j] == 0:
                 state, verdict = "losing", "什么时候撤都不赚"
                 advice = f"{name} 什么时候撤都不赚（最好是一场都不成交）：问题不在撤单时间"
+            elif not ok:
+                state, verdict = "blocked", "现在的设置改不了"
+                advice = f"{name} 开场前 {secs_label(best)}撤最好（{len(windows)} 场比{base_name}多 {gain:.2f}），但现在的设置改不了：{limit['why']}"
             else:
                 state, recommend, verdict = "change", best, f"改成开场前 {secs_label(best)}"
                 advice = (f"{name} {verdict}（{len(windows)} 场比{base_name}多 {gain:.2f}，"
                           f"有成交的从 {base_filled} 场变成 {fills[j]} 场）")
+            if limit and ok and state in ("keep", "change"):
+                advice += f"；开场前 {secs_label(limit['cancel_s'])}撤还能多 {limit['gain']:.2f}，但现在的设置改不了（{limit['why']}）"
             out.append({"market": name, "windows": len(windows), "filled": filled, "actual": float(round(actual, 4)),
                         "current": current, "current_pnl": float(round(pnls[cur], 4)) if cur is not None else None,
                         "baseline": base_name, "base": base, "cands": cands,
                         "pnls": [float(round(x, 4)) for x in pnls], "fills": fills, "best": best,
                         "best_pnl": float(round(pnls[j], 4)), "best_filled": fills[j], "gain": float(round(gain, 4)),
-                        "state": state, "recommend": recommend, "verdict": verdict, "advice": advice})
+                        "state": state, "recommend": recommend, "verdict": verdict, "advice": advice, "limit": limit})
         return sorted(out, key=lambda m: (-m["windows"], m["market"]))
 
     def finish(self) -> dict[str, Any]:
@@ -1664,7 +1688,7 @@ class Replay:
                                "state": "thin", "gain": 0.0,
                                "excluded": 0, "waiting": self.waiting, "approx": 0, "approx_share": 0.0, "filled": 0,
                                "after_start": 0, "after_cancel": 0, "losses": [], "punctual": self.punctual(),
-                               "by_market": [], "split": False, "market_advice": "", "cands": [],
+                               "by_market": [], "split": False, "market_advice": "", "cands": [], "limit": None,
                                "confidence": {"level": "低", "notes": ["还没有结束的场次"]}}
         if not self.windows:
             out["advice"] = "还没有结束的场次可以复盘"
@@ -1738,11 +1762,14 @@ class Replay:
         base_row = by_c.get(current) if current is not None else None
         baseline = {"name": f"现在的开场前 {secs_label(current)}" if base_row else "实际",
                     "cancel_s": current if base_row else None, "pnl": (base_row or actual)["pnl"]}
-        top = max(r["pnl"] for r in rows)
-        tied = [r for r in rows if top - r["pnl"] <= TIE_USD]
+        pnls = [r["pnl"] for r in rows]
+        ok, refused = self.fit("", cands, pnls, current)   # the times the settings take (none: the best said, not offered)
+        top = max(pnls)
+        tied = [rows[i] for i in ok] or [r for r in rows if top - r["pnl"] <= TIE_USD]
         best = current if base_row is not None and base_row in tied else min(
             tied, key=lambda r: (abs(r["cancel_s"] - (current if current is not None else r["cancel_s"])), r["cancel_s"]))["cancel_s"]
         gain = by_c[best]["pnl"] - baseline["pnl"]
+        limit = self.limit(cands, pnls, cands.index(best), ok, refused, baseline["pnl"])
         filled_n = actual["filled"]
         share = events_approx / events_all if events_all else 0.0
         # the best time leaves no window with a fill: every time that fills lost, and "the best" is not to trade. That
@@ -1750,7 +1777,7 @@ class Replay:
         empty = by_c[best]["filled"] == 0 and best != current and gain > TIE_USD
         # never on times mostly guessed: a change is recommended only from fills timed by the trades for the most part
         recommend = (best if filled_n >= CANCEL_SAMPLE and share <= APPROX_MAX and best != current and gain > TIE_USD
-                     and not empty else None)
+                     and not empty and ok else None)
         for r in rows:
             r["delta"] = r["pnl"] - baseline["pnl"]
             r["best"] = r["cancel_s"] == best
@@ -1791,6 +1818,10 @@ class Replay:
             state = "losing"
             advice = (f"这些记录里什么时候撤都不赚：最好的是开场前 {secs_label(best)}就撤，那样一场都不成交"
                       f"（比{baseline['name']}少亏 {gain:.2f}）。问题不在撤单时间，先看价格、份数和市场")
+        elif not ok and limit:
+            state = "blocked"
+            advice = (f"开场前 {secs_label(best)}撤单最好（这 {len(common)} 场比{baseline['name']}多 {gain:.2f}），"
+                      f"但现在的设置改不了：{limit['why']}")
         elif recommend is not None:
             state = "change"
             then, now_n = by_c[recommend]["filled"], (base_row or actual)["filled"]
@@ -1802,11 +1833,13 @@ class Replay:
         elif base_row is not None:
             state = "keep"
             same = [secs_label(r["cancel_s"]) for r in tied if r["cancel_s"] != current]
-            advice = (f"现在的撤单时间（开场前 {secs_label(current)}）已经是这些记录里最好的（{len(common)} 场 {base_row['pnl']:+.2f} 美元）"
-                      + (f"；开场前 {'、'.join(same)}一样好，不用改" if same else ""))
+            advice = (f"现在的撤单时间（开场前 {secs_label(current)}）已经是{'设置允许的里' if limit else '这些记录里'}最好的"
+                      f"（{len(common)} 场 {base_row['pnl']:+.2f} 美元）" + (f"；开场前 {'、'.join(same)}一样好，不用改" if same else ""))
         else:
             state = "none"
-            advice = f"没有比实际更好的撤单时间（实际 {actual['pnl']:+.2f} 美元）"
+            advice = f"{'设置允许的撤单时间里' if limit else ''}没有比实际更好的{'' if limit else '撤单时间'}（实际 {actual['pnl']:+.2f} 美元）"
+        if limit and ok and state in ("change", "keep", "none"):
+            advice += f"；开场前 {secs_label(limit['cancel_s'])}撤还能多 {limit['gain']:.2f} 美元，但现在的设置改不了（{limit['why']}）"
 
         markets = self.by_market(typical)
         split = [m for m in markets if m["filled"] >= CANCEL_SAMPLE and m["recommend"] != recommend]
@@ -1822,7 +1855,7 @@ class Replay:
         out.update(windows=len(common), base=base, excluded=len(self.windows) - len(common), early=early, lumped=lumped, approx=approx,
                    approx_share=round(share, 3), filled=filled_n, best=best, recommend=recommend, advice=advice,
                    state=state, gain=float(round(gain, 4)), by_market=markets, split=bool(split), market_advice=market_advice,
-                   cands=cands,
+                   cands=cands, limit=limit,
                    after_start=self.after_start, after_cancel=self.after_cancel, by_fill_time=by_time_f,
                    losses=sorted((t for t in by_time_f if t["pnl"] < 0), key=lambda t: t["pnl"])[:3],
                    by_coin=[floats(c) for c in sorted(({**c, "pnl": c["won"] - c["cost"]} for c in coins.values() if c["filled"]),
@@ -1851,21 +1884,90 @@ def cancel_review(records: Iterable[dict], now: float, current: int | None = Non
     return replay.finish()
 
 
+def cancel_values(s: Any, seconds: int) -> dict[str, str]:
+    """The settings a cancel time is applied with (the review's 改成开场前 X 秒撤单; `s`: the settings of what it
+    changes, a market's or the global ones): no new order within 60 s more than it, and the orders' own expiry close
+    behind it (as far behind as it is now, 1 to 5 s, where the rules allow), so an order whose cancel fails still dies
+    soon after."""
+    entry = max(s.entry_s, seconds + 60)
+    gap = min(max(s.cancel_s - s.expiry_s, config.CANCEL_GAP_MIN_S), 5)   # 12-08: a 1 s gap chosen is kept
+    expiry = max(0, min(seconds - gap, entry - 150))
+    return {"PREOPEN_CANCEL_SECONDS": str(seconds), "PREOPEN_ENTRY_SECONDS": str(entry), "PREOPEN_EXPIRY_SECONDS": str(expiry)}
+
+
+def cancel_refused(s: Any, seconds: int, market: str = "") -> str:
+    """Why the settings would refuse a cancel time applied as cancel_values() applies it ("" when they take it): to a
+    market (its own values over the global ones), or to the global settings (which every market's own values go over,
+    each checked so): config's rules, in a refused change's words (12-17 review: 30 分 recommended with
+    PREOPEN_AHEAD_MINUTES=15, and the one-click change refused)."""
+    target = s.for_market(market) if market else s
+    values = {**config.current_values(target), **cancel_values(target, seconds)}
+    checks = [(market, values)] if market else [("", values)] + [(k, {**values, **own}) for k, own in s.market_settings.items()]
+    for key, v in checks:
+        try:
+            config.parse_strategy(v.get)
+        except config.ConfigError as error:
+            return f"{config.market_label(key)} 的单独设置：{error}" if key else str(error)
+    return ""
+
+
+def cancel_target(s: Any, coins: list[str]) -> str | None:
+    """What the review's 改成开场前 X 秒撤单 changes: one market chosen, its own cancel time; none chosen, the global one
+    (when no quoted market has a cancel time of its own); else nothing (several markets, no single setting)."""
+    if len(coins) == 1:
+        return coins[0]
+    if coins:
+        return None
+    own = [k for k in s.coins if "PREOPEN_CANCEL_SECONDS" in s.market_settings.get(k, {})]
+    return None if own else ""
+
+
+def cancel_check(s: Any, coins: Iterable[str] | None = None) -> Callable[[str, int], str]:
+    """The replay's `refused` for a review of these markets (all for none) under the settings `s`: by a market's name,
+    why its own change would be refused; for "" (the whole), the change its one-click button makes (cancel_target;
+    several markets: no button, nothing refused). "" when taken. Each answer worked out once."""
+    coins = list(coins or [])
+    whole = cancel_target(s, coins)
+    keys = {mk.name_of(k): k for k in [*config.KNOWN_MARKETS, *s.coins, *s.market_settings, *coins]}
+    memo: dict[tuple[str, int], str] = {}
+
+    def refused(name: str, seconds: int) -> str:
+        key = whole if name == "" else keys.get(name)
+        if key is None:
+            return ""
+        if (key, seconds) not in memo:
+            memo[(key, seconds)] = cancel_refused(s, seconds, key)
+        return memo[(key, seconds)]
+    return refused
+
+
 def fill_times_text(q: dict, side: str) -> str:
     """A side's fills as "seconds before the start:shares" for the CSVs (exact times when known)."""
     events, _ = fill_events(q)
     return ";".join(f"{lead:.1f}:{mk.fmt(sh)}" for lead, sh in sorted(events.get(side, []), reverse=True))
 
 
-def detail_row(q: dict) -> dict[str, Any]:
+def first_fill_at(o: dict) -> float | None:
+    """When an order's first fill came: its earliest trade (fills_at, the trades' own times) when they were read, else
+    when a snapshot first saw it (first_fill: written by a snapshot, seconds or more after the trade; 12-17 review:
+    首次成交距开场 -5 秒 on the row of a fill 120 s before the start)."""
+    times = [float(t) for t, _ in o.get("fills_at") or []]
+    return min(times) if times else float(o["first_fill"]) if o.get("first_fill") else None
+
+
+def detail_row(q: dict, whole: bool = True) -> dict[str, Any]:
+    """A filled record as 成交明细 lists it. `whole`: its window counts whole (none of its filled records waits for its
+    result); else it waits with its window, as in every other table (12-17 review: 涨 +$10.60 here beside 待结算 in
+    按市场, a level settled and another of the window not yet)."""
     f = filled(q)
     price = num(q["price"])
-    firsts = [float(o["first_fill"]) for o in q["orders"].values() if o.get("first_fill")]
+    firsts = [t for t in map(first_fill_at, q["orders"].values()) if t is not None]
     return {
         "when": mk.hm(q["start"]), "day": day_of(q["start"]), "coin": mk.name_of(q["coin"]), "level": int(q["level"]) + 1,
         "price": float(price * 100), "shares": float(num(q["shares"])), "attempt": int(q.get("attempt") or 0) + 1,
         "up": float(f.get("up", 0)), "down": float(f.get("down", 0)), "cost": float(sum((v * price for v in f.values()), D(0))),
-        "result": mk.RESULT_CN.get(str(q.get("result") or ""), "待结算"), "pnl": q.get("pnl"),
+        "result": mk.RESULT_CN.get(str(q.get("result") or ""), "待结算") if whole else "待结算",
+        "pnl": q.get("pnl") if whole else None,
         "placed_lead_s": round(q["start"] - float(q["placed"])) if q.get("placed") else None,
         "cancel_lead_s": q.get("cancel_lead"),
         "first_fill_lead_s": round(q["start"] - min(firsts)) if firsts else None,
@@ -1908,17 +2010,34 @@ def newest_first(records: Iterable[dict]) -> Iterator[dict]:
     yield from sorted(group, key=lambda x: (x["coin"], x["level"]))
 
 
+def filled_newest(records: Iterable[dict]) -> Iterator[tuple[dict, bool]]:
+    """newest_first()'s records that filled (not another account's: in no total, so in no list), each with whether its
+    window counts whole (journal()'s rule: no filled record of it waits for its result). A start's records come
+    together."""
+    group: list[tuple[dict, dict[str, D]]] = []
+    for q in newest_first(records):
+        f = filled(q)
+        if q.get("foreign") or not any(f.values()):
+            continue
+        if group and q["start"] != group[0][0]["start"]:
+            waiting = waiting_windows(group)
+            yield from ((p, p["slug"] not in waiting) for p, _ in group)
+            group = []
+        group.append((q, f))
+    waiting = waiting_windows(group)
+    yield from ((p, p["slug"] not in waiting) for p, _ in group)
+
+
 def detail_table(records: Iterable[dict], limit: int | None = None) -> list[list[Any]]:
-    """Every level of a window that filled, the latest first (the latest `limit` of them)."""
+    """Every level of a window that filled, the latest first (the latest `limit` of them); a window waiting for a
+    level's result waits whole (detail_row)."""
     rows = [["场次（北京时间）", "日期", "币种", "档", "价格¢", "份数", "第几次报价", "涨成交", "跌成交", "成本$", "结果", "盈亏$",
              "挂上时距开场(秒)", "撤单确认距开场(秒)", "首次成交距开场(秒)", "涨成交时刻(开场前秒:份)", "跌成交时刻(开场前秒:份)",
              "成交时刻精确", "领取", "成交核实"]]
-    for q in newest_first(records):
-        if q.get("foreign") or not any(filled(q).values()):  # another account's (改绑): in no total, so in no list
-            continue
+    for q, whole in filled_newest(records):
         if limit is not None and len(rows) > limit:
             break
-        d = detail_row(q)
+        d = detail_row(q, whole)
         rows.append([d["when"], d["day"], d["coin"], d["level"], d["price"], d["shares"], d["attempt"], d["up"], d["down"],
                      round(d["cost"], 4), d["result"], None if d["pnl"] is None else round(float(d["pnl"]), 4), d["placed_lead_s"],
                      d["cancel_lead_s"], d["first_fill_lead_s"], d["up_times"], d["down_times"],
@@ -2038,8 +2157,9 @@ def model_table(review: dict) -> tuple[list[list[Any]], set[int]]:
                                          "模型 EV = 0.5 ×（涨的份数 + 跌的份数）− 成本。实际 = 赢的那一边的份数 − 成本。"],
                              ["z 值", "（实际 − 模型）÷ 运气的一个标准差。在 ±2 以内：差距是运气能解释的；低于 −2："
                                       "买到的那一边赢得明显比五五开少（被知道方向的人吃单）；高于 +2：比五五开好。"],
-                             ["运气怎么算", f"一场只买到一边时，要么全赢要么全输，标准差 = 份数的一半；配成对的没有运气。同一场各个币的结果"
-                                           f"往往同方向（相关系数 {m.get('rho', COIN_RHO)}），合计时算进去了，所以合计的标准差比各币平方和开根号大。"],
+                             ["运气怎么算", f"一场只买到一边时，要么全赢要么全输，标准差 = 份数的一半；配成对的没有运气。同一场各个加密币的结果"
+                                           f"往往同方向（相关系数 {m.get('rho', COIN_RHO)}），合计时算进去了，所以合计的标准差比各币平方和开根号大；"
+                                           "商品、指数、美股没测过，按各自独立算。"],
                              []]
     bold = {len(rows)}
 

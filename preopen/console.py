@@ -116,14 +116,8 @@ class Console:
         return out
 
     def cancel_target(self, coins: list[str]) -> str | None:
-        """What the review's 改成开场前 X 秒撤单 changes: one market chosen, its own cancel time; none chosen, the global one
-        (when no quoted market has a cancel time of its own); else nothing (several markets, no single setting)."""
-        if len(coins) == 1:
-            return coins[0]
-        if coins:
-            return None
-        own = [k for k in self.engine.s.coins if "PREOPEN_CANCEL_SECONDS" in self.engine.s.market_settings.get(k, {})]
-        return None if own else ""
+        """What the review's 改成开场前 X 秒撤单 changes (journal.cancel_target)."""
+        return journal.cancel_target(self.engine.s, coins)
 
     async def orders(self, tab: str, coin: str, limit: int = 300) -> dict[str, Any]:
         """The order list: the open tab from the working set; the others with the archive, read in a thread. The open
@@ -261,6 +255,7 @@ class Console:
             return hit[1]
         now, cancel_s, times = self.engine.now(), self.engine.current_cancel(coins), self.engine.cancel_times()
         target = self.cancel_target(coins)
+        refused = journal.cancel_check(self.engine.s, coins)   # the times its button could not apply, said, not offered
         log = list(self.engine.settings_log)
         # the settings changes' before-and-after do not depend on the time filter: worked out once for its markets and
         # days, kept CHANGES_CACHE_S (audit 96203d7: every review read the ledger once more per change, 3 s on 30 days)
@@ -274,7 +269,8 @@ class Console:
 
         def work(read: Callable[..., Any]) -> dict[str, Any]:
             out = journal.journal(read(lo, hi), now, cancel_s, span, coins or None, cards=cards,
-                                  market_limit=journal.MARKETS_SHOWN, market_sort=how, day_type=day, cancel_times=times)
+                                  market_limit=journal.MARKETS_SHOWN, market_sort=how, day_type=day, cancel_times=times,
+                                  cancel_refused=refused)
             changes = kept if kept is not None else journal.change_effects(read, now, log, coins or None, day_type=day)
             changed = {c[0] for entry in changes for c in entry["changes"]}
             names = {k: label for k, label, _ in config.CONTROL_KEYS}
@@ -311,7 +307,7 @@ class Console:
         span, info = self.span(query)
         coins = self.coins(query)
         day = self.day_type(query)
-        return span, ((info.get("label") or "全部") + ("_" + "".join(mk.name_of(c) for c in coins) if coins else "")
+        return span, ((info.get("label") or "全部") + ("_" + export.markets_tag(coins) if coins else "")
                       + ("_" + journal.DAY_TYPES[day].removeprefix("仅") if day != "all" else "")), coins
 
     async def xlsx(self, query: dict[str, str] | None = None) -> tuple[str, bytes]:
@@ -352,7 +348,9 @@ class Console:
         span, label, coins = self.label(query)
         day = self.day_type(query)
         now, cancel_s, times = self.engine.now(), self.engine.current_cancel(coins), self.engine.cancel_times()
-        tag = "".join(ch for ch in label if ch.isalnum() or ch in "-_")
+        refused = journal.cancel_check(self.engine.s, coins)
+        tag = export.clip_name("".join(ch for ch in label if ch.isalnum() or ch in "-_"),   # the longest name's room
+                               export.NAME_BYTES - len("preopen-cancel-review-.csv"))
         lo, hi = span or (float("-inf"), float("inf"))
 
         def work(read: Callable[..., Any]) -> tuple[str, str]:
@@ -363,7 +361,8 @@ class Console:
                 return f"preopen-quotes-{tag}.csv", journal.quotes_csv(stream(True))
             if kind == "detail":
                 return f"preopen-fills-{tag}.csv", journal.detail_csv(stream(True))
-            review = journal.journal(stream(days=False), now, cancel_s, span, day_type=day, cancel_times=times)
+            review = journal.journal(stream(days=False), now, cancel_s, span, day_type=day, cancel_times=times,
+                                     cancel_refused=refused)
             if kind == "daily":
                 return f"preopen-daily-{tag}.csv", journal.daily_csv(review)
             if kind == "markets":
@@ -388,13 +387,11 @@ class Console:
                 return False, f"没有这个市场：{market}"
             market = key
         s = self.engine.ms(market) if market else self.engine.s
-        entry = max(s.entry_s, seconds + 60)
-        gap = min(max(s.cancel_s - s.expiry_s, config.CANCEL_GAP_MIN_S), 5)   # 12-08: a 1 s gap chosen is kept
-        expiry = max(0, min(seconds - gap, entry - 150))
+        values = journal.cancel_values(s, seconds)   # as the review checked them (journal.cancel_refused)
+        entry, expiry = int(values["PREOPEN_ENTRY_SECONDS"]), int(values["PREOPEN_EXPIRY_SECONDS"])
         whose = f"{mk.name_of(market)} " if market else ""
         if (s.cancel_s, s.entry_s, s.expiry_s) == (seconds, entry, expiry):
             return True, f"{whose}已经是开场前 {journal.secs_label(seconds)}撤单了"
-        values = {"PREOPEN_CANCEL_SECONDS": str(seconds), "PREOPEN_ENTRY_SECONDS": str(entry), "PREOPEN_EXPIRY_SECONDS": str(expiry)}
         what = f"{whose}开场前 {journal.secs_label(seconds)}撤单"
         before = self.engine.s
         ok, text = await (self.change_market(market, values, what, via) if market else self.change_many(values, what, via))

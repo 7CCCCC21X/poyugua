@@ -271,7 +271,7 @@ class FillTimesTest(unittest.TestCase):
         q["orders"]["up"]["fills_at"] = [[T0 - 200, "10"], [T0 - 100, "5"]]   # 15 listed, 10 bought
         j = journal.journal([q], T0 + 500, 60)
         self.assertEqual(j["cancel"]["actual"]["shares"], 10.0)    # was: 15
-        self.assertEqual(sum(b["shares"] for b in j["by_lead"]), 10.0)
+        self.assertEqual(sum(t["shares"] for t in j["cancel"]["by_fill_time"]), 10.0)
         self.assertEqual(j["totals"]["range"]["shares"], 10.0)
 
     def test_9_without_the_trades_each_fill_keeps_the_time_it_was_seen(self):
