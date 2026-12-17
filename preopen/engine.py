@@ -4594,6 +4594,10 @@ class Engine:
                          "entry_s": self.s.entry_s, "weekend": self.s.weekend, "weekend_text": self.s.weekend_text(),
                          "max_open": float(self.s.max_open_usd)},
             "reserved": float(self.reserved()), "balance": float(self.balance) if self.balance is not None else None,
+            # the funds checked account-wide (learn_funds): the overview says so, and the room left, in place of the
+            # one-window texts (12-17: it said 同一笔余额每场都能用 under a note that all the orders shared the balance)
+            "funds_shared": self.funds_shared(),
+            "shared_room": float(self.shared_room()) if self.funds_shared() and self.balance is not None else None,
             "buffer": float(self.balance - high) if self.balance is not None else None,
             "refused": self.refused_reason if now < self.refused_until else "",
             "coverage": self.coverage(),
@@ -4685,7 +4689,9 @@ class Engine:
         lines = [
             f"📌 Polymarket 涨跌预挂 · {self.s.mode()}" + (f" · ⏸ 已暂停（{self.pause_text()}）" if self.paused else ""),
             f"市场：{' '.join(mk.name_of(x) for x in self.s.coins) or '无'}",
-            f"每边：{self.s.levels_text()}（post-only GTD）；每场占用 ${self.s.window_usd:.2f}（同一笔余额每场都能用，一场的挂单合计不超过余额就能挂）",
+            f"每边：{self.s.levels_text()}（post-only GTD）；每场占用 ${self.s.window_usd:.2f}"
+            + ("（交易所按整个账户核对余额：所有挂单合计不超过余额，开场最近的先挂）" if self.funds_shared()
+               else "（同一笔余额每场都能用，一场的挂单合计不超过余额就能挂）"),
             f"时间：开场前 {self.s.ahead_s // 60} 分钟内的场次；开场前 {self.s.cancel_s} 秒撤单，{self.s.expiry_s} 秒到期，"
             f"{self.s.entry_s} 秒内不新挂" + self.s.weekend_text(),
             *(f"单独设置：{mk.name_of(k)} {self.own_text(k)}" for k in self.s.coins if k in self.s.per_market),
@@ -4829,6 +4835,11 @@ class Engine:
             lines.append(f"⚠️ 余额：${self.balance:.2f}，" + ("不够挂满一场" if self.balance < low else
                          f"不够 {'、'.join(short[:3])}{f' 等 {len(short)} 个市场' if len(short) > 3 else ''} 挂满一场")
                          + f"（每场 {each}{'，看市场' if low != high else ''}）：每场放得下几档挂几档，其余的等余额够了再挂")
+        elif self.funds_shared():   # every open order within the balance: the room left, not one window's buffer
+            room = self.shared_room()
+            lines.append(f"✅ 余额：${self.balance:.2f}（{now - self.balance_at:.0f} 秒前读到），每场 {each}"
+                         f"{'（看市场）' if low != high else ''}，所有挂单合计不超过余额；"
+                         + (f"还能再挂 ${room:.2f}" if room > 0 else "挂单已占满余额，开场最近的先挂，其余等前面的场次撤单"))
         else:
             lines.append(f"✅ 余额：${self.balance:.2f}（{now - self.balance_at:.0f} 秒前读到），每场 {each}"
                          f"{'（看市场）' if low != high else ''}，同一笔余额每场都能用；成交缓冲 ${self.balance - high:.2f}"

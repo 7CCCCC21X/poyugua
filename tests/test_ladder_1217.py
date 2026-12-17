@@ -220,7 +220,7 @@ class LadderPageTest(unittest.TestCase):
                      'bindLadder($("glad"), $("gladNote"), el, ladderLim("PREOPEN_LEVELS"), (text) => change({ladder: text}))',
                      "ladderNow(v)", "单独设了的市场，那几项不跟这里：",
                      # a ladder typed and refused stays to be fixed; saved, the field shows the levels as saved
-                     "(over === null || el.defaultValue === over)", "el.value = el.defaultValue;"):
+                     "if (el.defaultValue === over) el.value = v; else delete drafts[id];", "el.value = el.defaultValue;"):
             self.assertIn(text, SCRIPT)
 
     @unittest.skipUnless(NODE, "node not installed")
@@ -228,7 +228,8 @@ class LadderPageTest(unittest.TestCase):
         lim = config.CONTROL_FORMS["PREOPEN_MARKET_SETTINGS"]["ladder"]
         texts = [t for t, _, _ in CASES]
         js = "\n".join([js_line("const esc = "), js_line("const money = "), js_line("const ladderNum = "), js_line("const ladderNow = "),
-                        js_function("parseLadder"), js_function("ladderNote")]) + f"""
+                        js_function("parseLadder"), js_function("ladderNote"), "const state = {report: null};",
+                        js_function("ladderFunds")]) + f"""
 const lim = {json.dumps(lim)};
 const texts = {json.dumps(texts, ensure_ascii=False)};
 console.log(JSON.stringify({{

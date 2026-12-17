@@ -1265,6 +1265,7 @@ select { font:inherit; padding:5px 8px; border-radius:8px; border:1px solid var(
 .mladder .head { display:flex; justify-content:space-between; gap:8px; align-items:baseline; flex-wrap:wrap; margin-bottom:6px; }
 .mladder .name { font-weight:600; font-size:13px; } .mladnote { margin-top:6px; line-height:1.5; }
 .mladder .custom { align-items:flex-start; } .mladder textarea { flex:1; min-width:0; padding:6px 8px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); font:inherit; resize:vertical; line-height:1.4; }
+@media (max-width:640px) { .mladder .custom { flex-wrap:wrap; } .mladder textarea { flex:1 1 100%; } .mladder .custom button { margin-left:auto; } }   /* a phone: the field the whole width (it had 209 px beside its button) */
 .mform .head { display:flex; justify-content:space-between; gap:8px; align-items:baseline; flex-wrap:wrap; margin-bottom:4px; }
 .mform .name { font-weight:600; font-size:13px; } .mform .val { font-weight:600; color:var(--accent); }
 .help.clamp { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; cursor:pointer; }
@@ -1702,8 +1703,9 @@ function renderOverview(d) {
   $("cards").innerHTML = [
     card("挂着", `${d.windows} 场`, `${d.resting - (d.withdrawing || 0)} 张单，合计 ${money(d.reserved - (d.withdrawing_usd || 0))}` + (d.unknown ? `，<span class="warn">${d.unknown} 张状态不明</span>` : "") +
       (d.withdrawing ? `<br><span class="muted">另有 ${d.withdrawing} 张正在撤（${money(d.withdrawing_usd)}），撤完就不算了</span>` : "")),
-    card("余额", money(d.balance), `每场占用 ${perWindow(d)}，同一笔余额每场都能用` + (d.buffer == null ? "" :
-      d.buffer < 0 ? `<br><span class="warn">${someShort(d) ? "有的市场不够挂满一场，放得下几档挂几档" : "不够挂满一场，放得下几档挂几档"}</span>` : `<br>成交缓冲 ${money(d.buffer)}`) +
+    card("余额", money(d.balance), (d.funds_shared ? `每场占用 ${perWindow(d)}，交易所按整个账户核对：所有挂单合计不超过余额` : `每场占用 ${perWindow(d)}，同一笔余额每场都能用`) + (d.buffer == null ? "" :
+      d.buffer < 0 ? `<br><span class="warn">${someShort(d) ? "有的市场不够挂满一场，放得下几档挂几档" : "不够挂满一场，放得下几档挂几档"}</span>` :
+      d.funds_shared ? (d.shared_room == null ? "" : d.shared_room > 0 ? `<br>还能再挂 ${money(d.shared_room)}` : `<br><span class="warn">挂单已占满余额：开场最近的先挂，其余等前面的场次撤单</span>`) : `<br>成交缓冲 ${money(d.buffer)}`) +
       (d.settings.max_open ? `<br>挂单合计上限 ${money(d.settings.max_open)}` : "")),
     card("今天成交", `${t.fills || 0} 场`, `双边 ${t.both || 0}，已结算 ${t.settled || 0}`),
     card("今天盈亏", signed(t.pnl || 0), "已结算部分"),
@@ -1715,7 +1717,7 @@ function renderOverview(d) {
   const s = d.settings;
   const nxt = d.next_listing ? `${d.next_listing.start}（预计 ${d.next_listing.expected} 发布）` : "范围内都已发布";
   $("info").innerHTML = [
-    ["市场", d.coins.join(" ") || "无"], ["每边", d.levels + `（每场占用 ${money(d.window_usd)}；同一笔余额每场都能用，一场的挂单合计不超过余额就能挂）`],
+    ["市场", d.coins.join(" ") || "无"], ["每边", d.levels + (d.funds_shared ? `（每场占用 ${money(d.window_usd)}；交易所按整个账户核对余额：所有挂单合计不超过余额，开场最近的先挂）` : `（每场占用 ${money(d.window_usd)}；同一笔余额每场都能用，一场的挂单合计不超过余额就能挂）`)],
     ["范围内", d.coverage ? d.coverage.text : "—"],
     ["时间", `开场前 ${s.ahead_min} 分钟内的场次；开场前 ${s.cancel_s} 秒撤单、${s.expiry_s} 秒到期、${s.entry_s} 秒内不新挂` + (s.weekend_text ?? (s.weekend ? "" : "；周末不挂"))],
     ...(d.own || []).map((o) => ["单独设置", `${o.market}：${o.text}`]),
@@ -1759,6 +1761,7 @@ const GROUP_SECTION = {"运行": "run", "预挂": "time", "资金": "money", "�
 const WIDE = new Set(["PREOPEN_MARKETS", "PREOPEN_MARKET_SETTINGS"]);   // a section of their own: the section is the card
 
 let settingsData = null, settingsText = "";
+const drafts = {};   // what was typed and not saved, by the field's id: [the text, the value it was typed over]
 // The settings as the server has them: when the tab opens, and then with each refresh (`quiet`) while the form is idle,
 // drawn again only when something changed there. They were read once: a read that failed (a deploy's restart, a
 // proxy's 502) left the tab empty until it was tapped again, and after a mode switch the old mode stayed on it.
@@ -1820,10 +1823,14 @@ function wideBody(it) {   // 挂哪些市场, 按市场单独设置: the help an
     (reset ? `<div class="reset">${reset.replace(/^ · /, "")}</div>` : "") + settingControl(it);
 }
 function renderSettings() {
-  // a redraw (after any save) keeps what was typed and not saved, the 高级 section unfolded, the helps opened
-  // a whole ladder typed (a textarea) is kept while the levels it was typed over stand (refused, another value saved): once
-  // its own save changed them, the field shows them as saved
-  const typed = {}; for (const el of document.querySelectorAll("#settingsBody input, #settingsBody textarea")) if (el.value !== el.defaultValue) typed[el.id] = [el.value, el.tagName === "TEXTAREA" ? el.defaultValue : null];
+  // a redraw (after any save, another market chosen) keeps what was typed and not saved, the 高级 section unfolded, the
+  // helps opened. What was typed is kept while the value it was typed over stands (refused, another value saved); once
+  // that value changed (its own save, normalized as 46-44x20; a preset tapped; another save that set it too) the field
+  // shows it as saved (UI-1, 12-17: an <input>'s draft came back over its own save, and held the refresh off for good). A
+  // market's fields wait in `drafts` while another market is shown (they were dropped when another market was chosen).
+  for (const el of document.querySelectorAll("#settingsBody input, #settingsBody textarea")) {
+    if (el.id && el.value !== el.defaultValue) drafts[el.id] = [el.value, el.defaultValue]; else delete drafts[el.id];
+  }
   const advOpen = !!($("sec-adv") && $("sec-adv").open);
   const opened = new Set(Array.from(document.querySelectorAll("#settingsBody .help.clamp.open")).map((el) => el.dataset.help));
   const d = settingsData, named = new Set(SECTIONS.flatMap((x) => x[3]));
@@ -1839,7 +1846,15 @@ function renderSettings() {
       : `<section id="sec-${key}" class="sec"><h2>${title}</h2>${body}</section>`;
   }
   $("settingsBody").innerHTML = html;
-  for (const [id, [v, over]] of Object.entries(typed)) { const el = $(id); if (el && (over === null || el.defaultValue === over)) el.value = v; }
+  for (const [id, [v, over]] of Object.entries(drafts)) {
+    const el = $(id);
+    if (!el) continue;   // another market's, kept till that market is shown again
+    if (el.defaultValue === over) el.value = v; else delete drafts[id];
+  }
+  for (const el of document.querySelectorAll("[data-mkt]")) {   // the markets with something typed and not saved
+    const k = el.dataset.mkt;
+    if (Object.keys(drafts).some((id) => id === "mlad-" + k || id.startsWith("min-" + k + "-"))) { el.textContent += " ✎"; el.title = "有没保存的输入"; }
+  }
   if (advOpen && $("sec-adv")) $("sec-adv").open = true;
   for (const el of document.querySelectorAll(".help.clamp")) {
     if (opened.has(el.dataset.help)) el.classList.add("open");
@@ -1952,7 +1967,15 @@ function ladderNote(r) {
   const usd = 2 * r.levels.reduce((s, [p, n]) => s + p * n / 100, 0);
   const deep = rest.length ? `深档 ${rest.length} 档：${rest.slice(0, 4).map(one).join("、")}${rest.length > 4 ? " … " + one(rest[rest.length - 1]) : ""}` : "没有深档（只挂第一档）";
   return `识别为 ${r.levels.length} 档：第一档 <b>${one(first)}</b>；${esc(deep)}；每场占用 <b>${money(usd)}</b>（两边）` +
-    (r.notes.length ? `<br><span class="muted">${esc(r.notes.join("；"))}</span>` : "");
+    ladderFunds(usd) + (r.notes.length ? `<br><span class="muted">${esc(r.notes.join("；"))}</span>` : "");
+}
+// the last balance read against a window's levels as typed: short of one window, the first levels rest and the deeper
+// wait (as the bot does); with the exchange checking the account's orders together, about how many windows it fills
+function ladderFunds(usd) {
+  const d = state.report, b = d ? d.balance : null;
+  if (b == null || !(usd > 0)) return "";
+  if (usd > b) return `<br><span class="warn">⚠️ 余额 ${money(b)} 不够挂满一场（要 ${money(usd)}）：每场放得下几档挂几档，深档等余额够了再挂</span>`;
+  return d.funds_shared ? `<br><span class="muted">交易所按整个账户核对余额：余额 ${money(b)} 约够挂满 ${Math.floor(b / usd)} 场，开场最近的先挂</span>` : "";
 }
 function marketsCard(it) {
   // 按市场单独设置: a market chosen (those on, and those with values of their own), its values one by one
