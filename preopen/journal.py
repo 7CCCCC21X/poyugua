@@ -525,11 +525,66 @@ def cancel_columns(q: dict) -> list[float | None]:
     return [None, None] if t is None else [round(t[0], 1), round(t[1], 1)]
 
 
+def signed_end(q: dict) -> float | None:
+    """When a record's orders stopped living by their signature: the CLOB ends a GTD order GTD_THRESHOLD_S before the
+    expiration signed into it (q["expiration"]). None when the record has none that reads as a moment (missing, 0, not
+    a number)."""
+    try:
+        stated = float(q["expiration"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return stated - config.GTD_THRESHOLD_S if math.isfinite(stated) and stated > 0 else None
+
+
+def signed_lead(q: dict) -> float | None:
+    """The exports' 签名到期距开场(秒) of a record: how long before its start its orders stopped living by their signature
+    (after the start: negative), said as 设定撤单距开场(秒) is; blank without a readable expiration (12-17)."""
+    end = signed_end(q)
+    return None if end is None else round(q["start"] - end, 1)
+
+
+def overdue_where(q: dict) -> dict[str, Any]:
+    """A record as the lists of what came past its time name it: its window, market, level and attempt (12-17)."""
+    return {"window": mk.window_name(q["coin"], int(q["start"])), "when": mk.hm(q["start"]), "day": day_of(q["start"]),
+            "market": mk.name_of(q["coin"]), "slug": q.get("slug"), "level": int(q["level"]) + 1,
+            "attempt": int(q.get("attempt") or 0) + 1}
+
+
+def lead_words(lead: float) -> str:
+    """开场前 66 秒, 开场后 3.2 秒: a lead to the tenth of a second, as the exports' columns have it."""
+    return f"开场后 {mk.fmt(round(-lead, 1))} 秒" if lead < 0 else f"开场前 {mk.fmt(round(lead, 1))} 秒"
+
+
+def overdue_text(p: dict[str, Any], named: bool = True) -> str:
+    """How many orders rested at or after their cancel time and how many fills came after their order's signed expiry,
+    said even when none (12-17, the user: whether any order was later than the times signed into it); each one that is
+    not none with ⚠️ and (`named`) its first three."""
+    def part(n: int, words: str, rows: list[dict[str, Any]], say: Callable[[dict[str, Any]], str]) -> str:
+        if not n:
+            return words
+        if not named or not rows:
+            return f"⚠️ {words}"
+        more = "；全部见导出 Excel 的「撤单准时」表" if len(rows) > 3 else ""
+        return f"⚠️ {words}（" + "；".join(say(r) for r in rows[:3]) + more + "）"
+    placed, expired = int(p.get("placed_late") or 0), int(p.get("expired_fills") or 0)
+    return (part(placed, f"过了撤单时间才挂上 {placed} 张", p.get("placed_list") or [],
+                 lambda r: f"{r['window']} 第{r['level']}档 {lead_words(r['placed'])}挂上，设定{lead_words(r['due'])}撤")
+            + " · " +
+            part(expired, f"签名到期后还成交 {expired} 笔", p.get("expired_list") or [],
+                 lambda r: f"{r['window']} 第{r['level']}档{r['side']}方 {lead_words(r['fill'])}成交 {mk.fmt(r['shares'])} 份，"
+                           f"签名{lead_words(r['signed'])}到期"))
+
+
 def punctual_text(p: dict[str, Any] | None) -> str:
-    """The review's line on how punctual the cancels were ("" before a record kept its cancel time: 12-05 on)."""
-    if not p or not p.get("windows"):
+    """The review's line on how punctual the cancels were ("" before a record kept its cancel time: 12-05 on, unless a
+    fill came after its order's signed expiry), and (12-17) whether an order rested past its cancel time or filled
+    after its signed expiry (overdue_text)."""
+    odd = bool(p and (p.get("placed_late") or p.get("expired_fills")))
+    if not p or not (p.get("windows") or odd):
         return ""
-    line = (("⚠️" if p["late5"] else "✅") + f" 撤单准时：{p['windows']} 场到点撤单，确认比设定晚中位 {p['median']:.1f} 秒、"
+    if not p.get("windows"):   # no record kept its cancel time, and a fill came after its order's signed expiry
+        return "⚠️ 撤单准时：" + overdue_text(p)
+    line = (("⚠️" if p["late5"] or odd else "✅") + f" 撤单准时：{p['windows']} 场到点撤单，确认比设定晚中位 {p['median']:.1f} 秒、"
             f"最慢 {p['max']:.1f} 秒")
     if p["late5"]:
         line += (f"；{p['late5']} 场晚了 {CANCEL_LATE_S:.0f} 秒以上（" + "、".join(f"{w['window']} {w['late']:.0f} 秒" for w in p["worst"])
@@ -538,7 +593,7 @@ def punctual_text(p: dict[str, Any] | None) -> str:
     if p["transit_fills"]:
         line += (f"；撤单在路上（过了撤单时间、还没确认）成交 {p['transit_fills']} 笔 {mk.fmt(D(str(round(p['transit_shares'], 2))))} 份，"
                  f"盈亏 {p['transit_pnl']:+.2f}")
-    return line
+    return line + "；" + overdue_text(p)
 
 
 def settled_record(q: dict) -> bool:
@@ -1507,6 +1562,10 @@ class Replay:
         self.after_start = self.after_cancel = 0
         self.lates: list[dict[str, Any]] = []    # each window cancelled at its time: how late it was confirmed (punctuality)
         self.transit = [0, D(0), D(0), D(0)]        # fills, shares, cost, payout while a cancel was on its way
+        # (seconds past, start, row): the records that rested at or after their cancel time, the fills after their
+        # order's signed expiry (12-17: normally none)
+        self.placed_late: list[tuple[float, int, dict[str, Any]]] = []
+        self.expired: list[tuple[float, int, dict[str, Any]]] = []
 
     def add(self, recs: list[tuple[dict, dict[str, D], tuple[dict, bool]]]) -> None:
         """One window whose story is over: its records (rested or filled), their fills and fill_events."""
@@ -1545,15 +1604,31 @@ class Replay:
         """How late the window's cancel at its time was confirmed (its records closed at the cancel time keep that time
         as cancel_due, since 12-05; older ones are not counted), the latest of its records; and the fills that came
         while it was on its way, after the cancel time and before the confirmation (exact fill times only): what the
-        lateness cost."""
+        lateness cost. Also (12-17) any record that rested at or after its cancel time (its placed, as 挂上时距开场(秒)
+        has it, against cancel_timing's), and any fill matched after its order's signed expiry (signed_end; exact fill
+        times only: a snapshot's can be later than the trade)."""
         worst: tuple[float, float, float] | None = None   # (late, due, done) of the window's latest record
         n, shares, cost, payout, exact = 0, D(0), D(0), D(0), True
         for q, _, (timed, quality) in recs:
+            end = signed_end(q)
+            if quality == EXACT and end is not None:
+                end_lead = q["start"] - end
+                for side, ev in timed.items():
+                    for lead, sh in ev:
+                        if lead < end_lead:
+                            self.expired.append((end_lead - lead, int(q["start"]), {
+                                **overdue_where(q), "side": mk.SIDES_CN.get(side, side), "signed": round(end_lead, 1),
+                                "fill": round(lead, 1), "shares": float(sh)}))
             timing = cancel_timing(q)
             if timing is None:
                 continue
             due_lead, late = timing
             done_lead = float(q["cancel_lead"])
+            placed_lead = q["start"] - float(q["placed"]) if q.get("placed") else None
+            if placed_lead is not None and placed_lead <= due_lead:   # both sides rested (placed) past the cancel time
+                self.placed_late.append((due_lead - placed_lead, int(q["start"]), {
+                    **overdue_where(q), "sides": len(q.get("orders") or {}), "placed": round(placed_lead, 1),
+                    "due": round(due_lead, 1)}))
             if worst is None or late > worst[0]:
                 worst = (late, due_lead, done_lead)
             if quality != EXACT:
@@ -1575,7 +1650,9 @@ class Replay:
     def punctual(self) -> dict[str, Any]:
         """The cancels' punctuality for the review (punctual_text says it): the windows cancelled more than
         CANCEL_LATE_S late listed, the latest first (LATE_LISTED of them; 12-17: the three latest were named, no more),
-        and with `every`, every window cancelled at its time (the export's 撤单准时 sheet)."""
+        and with `every`, every window cancelled at its time (the export's 撤单准时 sheet). 12-17: the order sides that
+        rested at or after their cancel time (placed_late) and the fills after their order's signed expiry
+        (expired_fills), each listed the furthest past first (LATE_LISTED of them; with `every`, all)."""
         lates = sorted(self.lates, key=lambda w: (-w["late"], -w["start"]))   # the latest first
         values = sorted(w["late"] for w in lates)
         late = [w for w in lates if w["late"] > CANCEL_LATE_S]
@@ -1588,6 +1665,10 @@ class Replay:
                "transit_fills": n, "transit_shares": float(shares), "transit_pnl": float(round(payout - cost, 4))}
         if self.every:
             out["every"] = [late_row(w) for w in lates]
+        placed, expired = ([r for _, _, r in sorted(x, key=lambda t: (-t[0], -t[1]))] for x in (self.placed_late, self.expired))
+        cap = max(LATE_LISTED, len(placed), len(expired)) if self.every else LATE_LISTED
+        out.update(placed_late=sum(r["sides"] for r in placed), placed_list=placed[:cap], placed_more=max(0, len(placed) - cap),
+                   expired_fills=len(expired), expired_list=expired[:cap], expired_more=max(0, len(expired) - cap))
         return out
 
     def current_of(self, name: str) -> int | None:
@@ -1934,6 +2015,23 @@ def punctual_table(p: dict[str, Any] | None) -> list[list[Any]]:
               w["transit_fills"], w["transit_shares"], w["transit_pnl"]] for w in every]
     if not every:
         rows.append(["没有到点撤单的场次（12-05 以前的记录没存设定的撤单时间，算不了）"])
+    return rows + overdue_rows(p or {})
+
+
+def overdue_rows(p: dict[str, Any]) -> list[list[Any]]:
+    """The 撤单准时 sheet's end (12-17): how many order sides rested at or after their cancel time and how many fills came
+    after their order's signed expiry, said even when none (⚠️ when not), and each of them, the furthest past first."""
+    rows: list[list[Any]] = [[], [overdue_text(p, named=False)]]
+    if p.get("placed_list"):
+        rows += [[], ["过了撤单时间才挂上的报价（挂上时已经过了设定的撤单时间；一条报价是涨跌两张单）"],
+                 ["场次（北京时间）", "日期", "市场", "档", "第几次报价", "挂上时距开场(秒)", "设定撤单距开场(秒)", "张数"]]
+        rows += [[r["when"], r["day"], r["market"], r["level"], r["attempt"], r["placed"], r["due"], r["sides"]]
+                 for r in p["placed_list"]]
+    if p.get("expired_list"):
+        rows += [[], [f"签名到期后还成交的（成交时刻是交易所成交记录里的；订单在签名的到期时间前 {config.GTD_THRESHOLD_S} 秒失效）"],
+                 ["场次（北京时间）", "日期", "市场", "档", "第几次报价", "方向", "签名到期距开场(秒)", "成交距开场(秒)", "份数"]]
+        rows += [[r["when"], r["day"], r["market"], r["level"], r["attempt"], r["side"], r["signed"], r["fill"], r["shares"]]
+                 for r in p["expired_list"]]
     return rows
 
 
@@ -2048,6 +2146,7 @@ def detail_row(q: dict, whole: bool = True) -> dict[str, Any]:
         "placed_lead_s": round(q["start"] - float(q["placed"])) if q.get("placed") else None,
         "cancel_lead_s": q.get("cancel_lead"),
         **dict(zip(("cancel_set_s", "cancel_late_s"), cancel_columns(q))),   # 12-17: how late its cancel was confirmed
+        "signed_end_s": signed_lead(q),   # 12-17: when its orders stopped living by their signature
         "first_fill_lead_s": round(q["start"] - min(firsts)) if firsts else None,
         "redeem": q.get("redeem") or "",
         "up_times": fill_times_text(q, "up"), "down_times": fill_times_text(q, "down"),
@@ -2110,7 +2209,7 @@ def detail_table(records: Iterable[dict], limit: int | None = None) -> list[list
     """Every level of a window that filled, the latest first (the latest `limit` of them); a window waiting for a
     level's result waits whole (detail_row)."""
     rows = [["场次（北京时间）", "日期", "币种", "档", "价格¢", "份数", "第几次报价", "涨成交", "跌成交", "成本$", "结果", "盈亏$",
-             "挂上时距开场(秒)", "撤单确认距开场(秒)", "设定撤单距开场(秒)", "撤单晚了(秒)", "首次成交距开场(秒)",
+             "挂上时距开场(秒)", "撤单确认距开场(秒)", "设定撤单距开场(秒)", "撤单晚了(秒)", "签名到期距开场(秒)", "首次成交距开场(秒)",
              "涨成交时刻(开场前秒:份)", "跌成交时刻(开场前秒:份)", "成交时刻精确", "领取", "成交核实"]]
     for q, whole in filled_newest(records):
         if limit is not None and len(rows) > limit:
@@ -2118,8 +2217,8 @@ def detail_table(records: Iterable[dict], limit: int | None = None) -> list[list
         d = detail_row(q, whole)
         rows.append([d["when"], d["day"], d["coin"], d["level"], d["price"], d["shares"], d["attempt"], d["up"], d["down"],
                      round(d["cost"], 4), d["result"], None if d["pnl"] is None else round(float(d["pnl"]), 4), d["placed_lead_s"],
-                     d["cancel_lead_s"], d["cancel_set_s"], d["cancel_late_s"], d["first_fill_lead_s"], d["up_times"], d["down_times"],
-                     QUALITY_CN.get(d["exact"], d["exact"]), d["redeem"], d["check"]])
+                     d["cancel_lead_s"], d["cancel_set_s"], d["cancel_late_s"], d["signed_end_s"], d["first_fill_lead_s"],
+                     d["up_times"], d["down_times"], QUALITY_CN.get(d["exact"], d["exact"]), d["redeem"], d["check"]])
     return rows
 
 
@@ -2280,8 +2379,8 @@ def quotes_rows(records: Iterable[dict], limit: int | None = None) -> tuple[list
     """quotes_table, and how many quotes there were in all (past the limit too)."""
     total = 0
     rows = [["场次（北京时间）", "日期", "币种", "档", "第几次报价", "价格¢", "份数", "状态", "结束原因", "挂上时距开场(秒)",
-             "上架后几秒挂上", "开放下单后几秒挂上", "撤单确认距开场(秒)", "设定撤单距开场(秒)", "撤单晚了(秒)", "涨成交", "跌成交",
-             "涨成交时刻(开场前秒:份)", "跌成交时刻(开场前秒:份)", "结果", "盈亏$", "成交核实"]]
+             "上架后几秒挂上", "开放下单后几秒挂上", "撤单确认距开场(秒)", "设定撤单距开场(秒)", "撤单晚了(秒)", "签名到期距开场(秒)",
+             "涨成交", "跌成交", "涨成交时刻(开场前秒:份)", "跌成交时刻(开场前秒:份)", "结果", "盈亏$", "成交核实"]]
     for q in newest_first(records):
         f = filled(q)
         if q.get("foreign") or (not q.get("placed") and not any(f.values())
@@ -2296,7 +2395,7 @@ def quotes_rows(records: Iterable[dict], limit: int | None = None) -> tuple[list
                      round(q["start"] - placed) if placed else None,
                      round(placed - float(q["listed"]), 1) if placed and q.get("listed") else None,
                      round(placed - float(q["opened"]), 2) if placed and q.get("opened") else None,
-                     q.get("cancel_lead"), *cancel_columns(q), float(f.get("up", 0)), float(f.get("down", 0)),
+                     q.get("cancel_lead"), *cancel_columns(q), signed_lead(q), float(f.get("up", 0)), float(f.get("down", 0)),
                      fill_times_text(q, "up"), fill_times_text(q, "down"), mk.RESULT_CN.get(str(q.get("result") or ""), ""),
                      None if q.get("pnl") is None else round(float(q["pnl"]), 4), check_text(q)])
     return rows, total

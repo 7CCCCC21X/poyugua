@@ -1636,7 +1636,7 @@ section h2 .hint { font-size:12px; font-weight:400; color:var(--muted); margin-r
       <section class="sec" id="s-hour"><h2>按开场时段（北京时间几点）</h2><div class="scroll"><table id="jHour"></table></div><p class="muted small" id="jHourNote"></p></section>
 
       <div class="grp sec" id="g-tune" role="heading" aria-level="2">调参<span>撤单时间、排队、改完有没有变好</span></div>
-      <section class="sec" id="s-cancel"><h2>撤单时间回放：开场前几秒撤单最好</h2><p id="cAdvice"></p><p class="small" id="cConf"></p><div id="cLate" hidden></div><div class="scroll"><table id="cRows"></table></div>
+      <section class="sec" id="s-cancel"><h2>撤单时间回放：开场前几秒撤单最好</h2><p id="cAdvice"></p><p class="small" id="cConf"></p><div id="cLate" hidden></div><div id="cOdd" hidden></div><div class="scroll"><table id="cRows"></table></div>
         <details class="how" id="cByMarket" hidden><summary>各市场回放的数字</summary><p class="muted small">按市场分开回放：每个市场按它自己的场次各算一遍，和它现在设的撤单时间比（那个时间算不出来时，和当时实际比）。每个市场的建议也在「结果」的「按市场」表里（撤单建议一列）。</p><div class="scroll"><table id="cMarkets"></table></div></details>
         <details class="how"><summary>怎么看</summary><p class="muted small" id="cNote"></p></details></section>
       <section class="sec" id="s-times"><h2>什么时候成交的（按成交时刻）</h2><div class="scroll"><table id="cTimes"></table></div>
@@ -3272,11 +3272,36 @@ function renderChanges(list, labels) {
 }
 function punctualLine(p) {
   // how late the cancels at their time were confirmed (records from 12-05 on keep their cancel time), and what came
-  // while a cancel was on its way
-  if (!p || !p.windows) return "";
+  // while a cancel was on its way; and (12-17) the orders that rested past their cancel time and the fills after
+  // their order's signed expiry, said even when none (⚠️ when not: listed under it)
+  const odd = !!(p && (p.placed_late || p.expired_fills));
+  if (!p || !(p.windows || odd)) return "";
+  const count = (n, text) => n ? `<span class="warn">⚠️ ${text}</span>` : `<span class="muted">${text}</span>`;
+  const overdue = count(p.placed_late, `过了撤单时间才挂上 ${Number(p.placed_late || 0)} 张`) + '<span class="muted"> · </span>' +
+    count(p.expired_fills, `签名到期后还成交 ${Number(p.expired_fills || 0)} 笔`) + (odd ? '<span class="warn">（列在下面）</span>' : "");
+  if (!p.windows) return `<br><span class="muted">撤单准时：</span>${overdue}`;
   const late = p.late5 ? `；<span class="warn">${p.late5} 场晚了 5 秒以上（最晚的：${esc(p.worst.map((w) => `${w.window} ${w.late.toFixed(0)} 秒`).join("、"))}；全部列在下面）</span>` : "";
   const transit = p.transit_fills ? `；撤单在路上（过了撤单时间、还没确认）成交 ${p.transit_fills} 笔 ${shares(p.transit_shares)} 份，盈亏 ${signed(p.transit_pnl)}` : "";
-  return `<br><span class="muted">撤单准时：${p.windows} 场到点撤单，确认比设定晚中位 ${p.median.toFixed(1)} 秒、最慢 ${p.max.toFixed(1)} 秒</span>${late}<span class="muted">${transit}；每一场见导出的「撤单准时」表</span>`;
+  return `<br><span class="muted">撤单准时：${p.windows} 场到点撤单，确认比设定晚中位 ${p.median.toFixed(1)} 秒、最慢 ${p.max.toFixed(1)} 秒</span>${late}<span class="muted">${transit}；</span>${overdue}<span class="muted">；每一场见导出的「撤单准时」表</span>`;
+}
+// the orders that rested at or after their cancel time and the fills matched after their order's signed expiry
+// (12-17: normally none), the furthest past first, each with what finds it in the exports: its window, level, times
+function overdueList(p) {
+  const P = (p && p.placed_list) || [], E = (p && p.expired_list) || [];
+  if (!P.length && !E.length) return "";
+  const at = (v) => v < 0 ? `开场后 ${esc(-v)} 秒` : `开场前 ${esc(v)} 秒`;
+  const where = (r) => `<td>${r.slug ? marketLink(r.slug, r.window) : esc(r.window)}</td><td>第 ${esc(r.level)} 档${r.attempt > 1 ? `（第 ${esc(r.attempt)} 次报价）` : ""}</td>`;
+  const more = (n) => n ? `<p class="muted small">还有 ${esc(n)} 条没列出：导出 Excel 的「撤单准时」表里有全部</p>` : "";
+  const placed = P.length ? `<p class="small warn">⚠️ 过了撤单时间才挂上 ${esc(p.placed_late)} 张（一条报价是涨跌两张单）</p><div class="scroll"><table>` +
+    "<thead><tr><th>场次</th><th>档</th><th>挂上</th><th>设定撤单</th><th>张数</th></tr></thead><tbody>" +
+    P.map((r) => `<tr>${where(r)}<td class="warn">${at(r.placed)}</td><td>${at(r.due)}</td><td>${esc(r.sides)}</td></tr>`).join("") +
+    `</tbody></table></div>${more(p.placed_more)}` : "";
+  const expired = E.length ? `<p class="small warn">⚠️ 签名到期后还成交 ${esc(p.expired_fills)} 笔（交易所成交记录里的时刻；订单在签名的到期时间前 60 秒失效）</p><div class="scroll"><table>` +
+    "<thead><tr><th>场次</th><th>档</th><th>方向</th><th>签名到期</th><th>成交</th><th>份数</th></tr></thead><tbody>" +
+    E.map((r) => `<tr>${where(r)}<td>${esc(r.side)}</td><td>${at(r.signed)}</td><td class="warn">${at(r.fill)}</td><td>${shares(r.shares)}</td></tr>`).join("") +
+    `</tbody></table></div>${more(p.expired_more)}` : "";
+  const what = [P.length ? `过了撤单时间才挂上的 ${esc(p.placed_late)} 张` : "", E.length ? `签名到期后还成交的 ${esc(p.expired_fills)} 笔` : ""].filter(Boolean).join("、");
+  return `<details class="how"><summary class="warn">⚠️ ${what}：是哪几条</summary>${placed}${expired}</details>`;
 }
 // every window whose cancel was confirmed more than 5 s after its time, the latest first (12-17: the three latest were
 // named, no more); the export's 撤单准时 sheet has every window cancelled at its time
@@ -3324,6 +3349,9 @@ function renderReplay(C) {
   const lateHtml = lateList(C.punctual), lateBox = $("cLate"), lateOpen = !!lateBox.querySelector("details[open]");
   lateBox.innerHTML = lateHtml; lateBox.hidden = !lateHtml;
   if (lateOpen && lateBox.querySelector("details")) lateBox.querySelector("details").open = true;   // kept open over a refresh
+  const oddHtml = overdueList(C.punctual), oddBox = $("cOdd"), oddOpen = !!oddBox.querySelector("details[open]");
+  oddBox.innerHTML = oddHtml; oddBox.hidden = !oddHtml;
+  if (oddOpen && oddBox.querySelector("details")) oddBox.querySelector("details").open = true;
   const A = C.actual, base = C.baseline;
   const span = (g) => (g.from === g.to ? g.from + " 秒" : `${g.from}～${g.to} 秒`) + (g.current ? "（现在）" : "");
   table("cRows", ["开场前几秒撤", "盈亏", base ? "比" + esc(base.name) : "差", "有成交", "双边", "成交份数", "可比场次"],

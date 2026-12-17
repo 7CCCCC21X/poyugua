@@ -101,8 +101,9 @@ class SheetTest(unittest.TestCase):
         p = journal.journal(windows(), LATER, 66, punctual_every=True)["cancel"]["punctual"]
         rows = journal.punctual_table(p)
         self.assertEqual(rows[0][3:7], ["设定撤单距开场(秒)", "确认撤掉距开场(秒)", "晚了(秒)", "晚 5 秒以上"])
-        self.assertEqual([r[5] for r in rows[1:]], [12.0, 7.5, 6.0, 3.4, 0.2, 0.1])   # every one, the latest first
-        self.assertEqual([r[6] for r in rows[1:]], ["是", "是", "是", "", "", ""])
+        self.assertEqual([r[5] for r in rows[1:7]], [12.0, 7.5, 6.0, 3.4, 0.2, 0.1])   # every one, the latest first
+        self.assertEqual([r[6] for r in rows[1:7]], ["是", "是", "是", "", "", ""])
+        self.assertEqual(rows[7:], [[], ["过了撤单时间才挂上 0 张 · 签名到期后还成交 0 笔"]])   # 12-17: the sheet's end
         self.assertEqual(rows[2][7:], [1, 10.0, 5.3])
         self.assertEqual(rows[1][7:], [None, None, None])
         self.assertEqual(journal.punctual_table({"windows": 0})[1][0][:9], "没有到点撤单的场次")
@@ -111,7 +112,7 @@ class SheetTest(unittest.TestCase):
         data, _ = export.build(windows(), LATER, 66, None, "全部", refusal_log=[], settings={}, settings_log=[], mode="paper")
         rows = sheet(data, "撤单准时")
         self.assertEqual(rows[0][:3], ["场次（北京时间）", "日期", "市场"])
-        self.assertEqual(len(rows), 7)
+        self.assertEqual(len(rows), 9)   # six windows, then a blank row and 12-17's line on what came past its time
         over = sheet(data, "总览")
         line = next(r for r in over if r and r[0] == "撤单准时")
         self.assertTrue(line[1].startswith("6 场到点撤单"), line)
@@ -124,7 +125,7 @@ class SheetTest(unittest.TestCase):
         name = next(n for n in files if n.startswith("撤单准时_"))
         self.assertIn("设定撤单距开场(秒)", files[name].decode("utf-8"))
         book = main.export(e, ["全部"]).files[0][1]
-        self.assertEqual(len(sheet(book, "撤单准时")), 7)
+        self.assertEqual(len(sheet(book, "撤单准时")), 9)
 
 
 class PageTest(unittest.IsolatedAsyncioTestCase):
@@ -132,7 +133,7 @@ class PageTest(unittest.IsolatedAsyncioTestCase):
         c = console_on(self, {"PREOPEN_MARKETS": "btc", "PREOPEN_CANCEL_SECONDS": "66"}, windows())
         name, text = await c.csv("punctual", {"range": "all"})
         self.assertTrue(name.startswith("preopen-punctual-"), name)
-        self.assertEqual(text.count("\n"), 7)
+        self.assertEqual(text.count("\n"), 9)
         self.assertIn(",是,", text)
 
     def test_the_page_lists_them(self):
